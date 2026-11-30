@@ -25,7 +25,7 @@ func DefaultSettings() Settings {
 		Retries:            4,
 		BackoffInitial:     "400ms",
 		BackoffMax:         "10s",
-		StallTimeout:       "60s",
+		StallTimeout:       "20s",
 	}
 }
 
@@ -45,7 +45,7 @@ func TestDefaultSettings(t *testing.T) {
 		{"Retries", cfg.Retries, 4},
 		{"BackoffInitial", cfg.BackoffInitial, "400ms"},
 		{"BackoffMax", cfg.BackoffMax, "10s"},
-		{"StallTimeout", cfg.StallTimeout, "60s"},
+		{"StallTimeout", cfg.StallTimeout, "20s"},
 	}
 
 	for _, tt := range tests {

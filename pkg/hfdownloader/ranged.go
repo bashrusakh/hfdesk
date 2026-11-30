@@ -1687,6 +1687,18 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 	attempt := 0
 	ceiling := absoluteAttemptCeiling(attempts)
 	var lastErr error
+	// freshClient carries the retry-only client for the current attempt: each
+	// retry after a stalled or truncated body must run on a cloned transport
+	// with an empty connection pool. The previous retry client is closed at the
+	// top of the next attempt and the final one when this range returns.
+	var freshClient *http.Client
+	closeFreshClient := func() {
+		if freshClient != nil {
+			freshClient.CloseIdleConnections()
+			freshClient = nil
+		}
+	}
+	defer closeFreshClient()
 	// pos is this run's added prefix; hwm prevents duplicate progress refunds.
 	pos := int64(0)
 	hwm := int64(0)
@@ -1703,6 +1715,7 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 	}
 
 	for {
+		closeFreshClient()
 		select {
 		case <-partCtx.Done():
 			return nil
@@ -1721,11 +1734,23 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 		addAuth(rq, d.token)
 		rq.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", wantStart, wantEnd))
 
+		// A retry after a stalled or truncated body must not attach to the
+		// connection that carried the failed attempt, even while sibling
+		// streams keep it active: it runs on a client whose cloned transport
+		// has an empty connection pool.
+		attemptClient := d.httpc
+		if retryNeedsFreshConnection(lastErr) {
+			if fresh := freshRetryClient(d.httpc); fresh != nil {
+				attemptClient = fresh
+				freshClient = fresh
+			}
+		}
+
 		preHwm := hwm
 		var waitResp *http.Response
 		taskErr := error(nil)
 
-		rs, err := d.httpc.Do(rq)
+		rs, err := attemptClient.Do(rq)
 		switch {
 		case err != nil:
 			taskErr = err
@@ -1854,12 +1879,17 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 		}
 		remaining--
 		attempt++
-		d.emit(ProgressEvent{Event: "retry", Path: d.it.RelativePath, Attempt: attempt, Message: lastErr.Error()})
+		// The next attempt resumes from the durable committed prefix; pos is
+		// updated only after the attempt's checkpoint flush succeeded.
+		nextStart := task.from + pos
+		d.emit(ProgressEvent{Event: "retry", Path: d.it.RelativePath, Attempt: attempt, Message: fmt.Sprintf("retry from byte %d: %s", nextStart, lastErr)})
 		downloadLog.Warn("download retry",
 			"repo", d.job.Repo,
 			"path", d.it.RelativePath,
 			"part", task.idx,
 			"attempt", attempt,
+			"offset", nextStart,
+			"failure", retryFailureKind(lastErr),
 			"error", lastErr,
 		)
 		wait := NextRetryWait(waitResp, retry.Next(), DefaultMaxRetryAfter, time.Now())

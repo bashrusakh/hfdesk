@@ -1336,8 +1336,8 @@ func TestStallTimeoutSetting(t *testing.T) {
 			t.Errorf("stallTimeout(%q) = %v, want %v", tc.setting, got, tc.want)
 		}
 	}
-	if DefaultSettings().StallTimeout != "60s" {
-		t.Errorf("DefaultSettings().StallTimeout = %q, want 60s", DefaultSettings().StallTimeout)
+	if DefaultSettings().StallTimeout != "20s" {
+		t.Errorf("DefaultSettings().StallTimeout = %q, want 20s", DefaultSettings().StallTimeout)
 	}
 }
 

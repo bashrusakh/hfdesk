@@ -315,6 +315,96 @@ sudo chown -R 1026:100 "$PWD/hfdesk-data"
 With `docker-compose.yml`, use the PUID/PGID set there (shipped default
 `1000:1000`) and the `hfdesk-data` directory next to the compose file instead.
 
+## Reverse proxy
+
+The UI keeps job state live over a WebSocket at `/api/ws`. Behind a reverse
+proxy or TLS terminator, normal HTTP requests can work while the WebSocket
+keeps failing: after three consecutive failed socket attempts the header shows
+`Live updates unavailable — reverse-proxy setup` (or `Offline` if HFDesk is
+unreachable), while the socket keeps retrying in the background. Two things
+must be right:
+
+- **Upgrade over HTTP/1.1.** `/api/ws` is a real WebSocket upgrade. TLS and
+  the client-side HTTP version are terminated at the proxy; its connection to
+  HFDesk must be HTTP/1.1, and it must forward the hop-by-hop `Upgrade` and
+  `Connection` headers. A proxy that drops those headers leaves the UI retrying
+  even though the rest of the API works.
+- **Pass the browser's `Host` through.** HFDesk allows an empty `Origin`
+  (native clients) or an `Origin` whose host and port exactly match the request
+  `Host`; anything else is rejected with `403 Forbidden`. A proxy that rewrites
+  `Host` to `127.0.0.1:8080` fails the handshake even with WebSockets support
+  enabled.
+
+There is no origin allowlist to configure today. The internal `AllowedOrigins`
+field (used by the WebSocket check and the CORS middleware) is not set by any
+config-file key, environment variable, or Settings API field, and nothing in
+the server assigns it outside tests. Adding the public domain to a list is not
+a workaround.
+
+**Nginx Proxy Manager (NPM).** Edit the proxy host, enable **Websockets
+Support**, and save. NPM 2.17.1 and later forwards the browser's `Host`,
+including a non-standard port, by default. NPM 2.17.0 works with its shipped
+`nginx.conf`. A carried-over 2.16 `nginx.conf` has no `$forward_host` map, so
+nginx fails to start (unknown variable) for every proxy host on any port;
+replace it with the shipped file or add the map. NPM 2.17.1 keeps the map in
+`conf.d/include/proxy-variables.conf`, but a carried-over old `nginx.conf`
+still needs updating. A custom map that falls back to `$host` starts but drops
+the port, so only a non-standard port returns `403`. NPM 2.16 and earlier
+forwards `$host`; upgrade NPM to 2.17.1 or later if the public URL uses a
+non-standard port. An Advanced-tab `proxy_set_header Host` override does not
+help: NPM renders Advanced at server level, and its generated `location /`
+sets `Host` itself, so nginx does not inherit the override.
+
+**nginx.** In the `http` block:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+In the `server` block:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`$http_host` is the raw `Host` header, so it keeps the browser's port. When the
+browser's `Host` carries a port, `$host` drops it and the `Origin` check above
+then rejects the upgrade.
+
+**Verify.** Run this through the proxy, not against `localhost`; both
+`hfdesk.example.com` occurrences must be the public host and port the browser
+uses:
+
+```bash
+curl -i --http1.1 --max-time 3 \
+  -H 'Connection: Upgrade' \
+  -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  -H 'Origin: https://hfdesk.example.com' \
+  https://hfdesk.example.com/api/ws
+```
+
+`HTTP/1.1 101 Switching Protocols` means the proxy is forwarding the upgrade
+correctly. curl keeps the upgraded socket open, so it ends at `--max-time` with
+`curl: (28)`; that timeout after the `101` is expected.
+
+- `400 Bad Request` — HFDesk did not receive a valid upgrade; the proxy did not
+  forward `Connection`/`Upgrade` or stripped the `Sec-WebSocket-*` headers.
+- `403 Forbidden` — the request's `Origin` host and port did not match the
+  `Host` HFDesk received, usually because the proxy rewrote `Host`.
+
 ## Documentation
 
 - [docs/API.md](docs/API.md) — HTTP API reference

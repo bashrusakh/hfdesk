@@ -1485,7 +1485,7 @@ Download reliability settings:
 
 - `verify` — the post-download verification mode, applied to LFS files as well: `none` performs no post-download content hash (HTTP and ranged-response validation still apply during the transfer); `size` (the default) checks the exact expected size and complete validated transfer coverage on both the multipart and single-request paths and performs no full-file SHA-256 reread on the normal transfer path (the pre-download skip check, an inherited single-path `.part` proof, an unpinned-identity proof, and a known digest with no known expected size may still hash); `sha256` verifies the full file against the known digest with at most one full-file read, always before the destination/blob is published when a known digest exists, so a mismatch never publishes corrupt bytes and the staging data is discarded (a retry re-downloads from scratch); when `sha256` has no known digest, the HEAD-ETag fallback remains a post-publication check; `etag` proves a known SHA-256 digest with that same single pre-publication pass, while non-LFS ETag-only files keep the historical no-post-check behavior. A known digest is never hashed only after publication. Resume state from an older or unsupported format is not migrated: only a valid version-4 ranged record, or a single-request `.part` with a matching pinned identity sidecar, is resumed (an exactly-sized partial is published without a request only when clean response framing is also recorded); the file is otherwise re-downloaded from zero while already-published content is untouched, while an unfenced older/unsupported record that cannot be proven dead is refused as unproven and preserved. The detailed proof and resume rules are in `pkg/hfdownloader/doc.go`.
 - `retries` — the non-progress retry budget per file/part request. A non-truncating attempt that advances the on-disk resume offset strictly beyond the highest offset reached refunds this budget and resets the backoff. For a single-file transfer, a response that ignores Range with `200 OK` restarts the partial and does not refund the budget, even if that attempt writes beyond the previous high-water mark; the new high-water mark is still recorded, so a later bodyless failure earns no refund. Multipart transfers still require `206 Partial Content` and do not accept `200` as a part. Progress refunds can increase the number of retries, but a separate lifetime retry-count ceiling limits retries after individual attempts return. That ceiling does not bound the duration or bytes of a single request that continues delivering data.
-- `stallTimeout` — a duration string (`"60s"`, `"2m"`). A body read that delivers no bytes for this long is aborted and retried from the current on-disk offset instead of hanging the job. An explicit `"0"` or `"0s"` disables the watchdog; empty preserves the current value. Invalid durations are rejected with `400` and are not persisted.
+- `stallTimeout` — a duration string (`"20s"`, `"2m"`). A body read that delivers no bytes for this long is aborted and retried from the current on-disk offset instead of hanging the job. An explicit `"0"` or `"0s"` disables the watchdog; empty preserves the current value. Invalid durations are rejected with `400` and are not persisted.
 - The obsolete record-age `StaleTimeout` library setting is removed (`Settings.StaleTimeout`, `HFCache.StaleTimeout` and `DefaultStaleTimeout` no longer exist, and the cache constructors no longer take it): ownership is fenced by the destination ownership domain and a record's age never authorizes a takeover, so there is no replacement setting.
 - Retry backoff defaults to 400ms initially and 10s maximum. Library callers may override these values; the Settings API does not expose them. When a `429`/`503` response carries a `Retry-After` header or the Hub `RateLimit` header, the downloader waits the larger of that server-requested time and its local backoff, capped at 5 minutes. Retries include `429` and all `5xx`; other `4xx` responses are terminal for that file, while `401`, `403`, and `404` fail the whole job with an actionable message (accept the repository terms / use a token with access, or file not found). Optional verification `HEAD` metadata failures are ignored; the actual file request remains authoritative.
 - A completed cache blob is placed with a no-replace primitive, so an existing `blobs/<known-sha>` is not replaced by a domain participant; on a filesystem without hard links the placement is a check-then-rename performed while the blob key's ownership domain is held exclusively. If placement fails (for example a cross-device move), the cache store copies the payload to a staging file in the destination directory under the same domain and renames it into place; that final rename is not a no-replace primitive, and the fallback provides no crash durability or rollback guarantees. A writer that loses the race discards its own staging pair and reports the item complete. Every writer of one blob key, including both transfer routes and the exported `FinalizeBlob`, shares that one domain. The detailed publication tiers are in `pkg/hfdownloader/doc.go`.
@@ -2265,7 +2265,11 @@ job `hubDir`, not legacy job `outputDir` (R).
 GET /api/ws
 ```
 
-Messages use:
+The UI opens a WebSocket to the same host and port it was served from, deriving
+`ws://` or `wss://` from the page URL. The endpoint is an HTTP upgrade; there is
+no second WebSocket port or setting.
+
+Each server message is one JSON object:
 
 ```json
 {
@@ -2274,8 +2278,26 @@ Messages use:
 }
 ```
 
-Known message types:
+The server sends exactly two message types:
 
-- `job_update`
-- `event`
-- `status`
+- `init` — sent once per connection after the upgrade. `data.jobs` is the
+  current job list and `data.version` is a fixed string (`"1.0.1"` today):
+
+  ```json
+  {
+    "type": "init",
+    "data": {
+      "jobs": [],
+      "version": "1.0.1"
+    }
+  }
+  ```
+
+- `job_update` — a job changed; `data` is the full job object.
+  It is the only other message type broadcast on this socket.
+
+Clients do not send commands over this socket; incoming messages are read and
+discarded, so it is server-to-client only.
+
+Behind a reverse proxy or TLS terminator, preserve `Host` and forward the
+WebSocket upgrade headers; see [Reverse proxy](../README.md#reverse-proxy).

@@ -24,6 +24,16 @@
     settingsEndpointResolved: false,
     wsConnected: false,
     ws: null,
+    // wsEpoch increments on every successful open, so a health probe that
+    // started in an earlier connection session cannot rewrite a newer one.
+    wsEpoch: 0,
+    // wsFailCount tracks consecutive failed socket attempts; used to switch
+    // from "Reconnecting..." to an actionable failure state once a threshold
+    // is crossed. Reset to 0 on a successful open.
+    wsFailCount: 0,
+    // wsStatusMode mirrors the last rendered connection-status mode so the DOM
+    // (and any aria-live announcement) is only rewritten on an actual change.
+    wsStatusMode: 'connecting',
     currentPage: 'analyze',
     speedLimitLoaded: false,
     // settingsLoadFailed is set only when the Settings metadata fetch fails.
@@ -213,6 +223,11 @@
   // WebSocket
   // =========================================
 
+  // Consecutive failed socket attempts before the header stops showing an
+  // unqualified "Reconnecting..." and instead distinguishes a refused handshake
+  // (health reachable) from the app being fully offline (health unreachable).
+  const WS_FAIL_THRESHOLD = 3;
+
   function initWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/api/ws`;
@@ -222,14 +237,14 @@
 
       state.ws.onopen = () => {
         state.wsConnected = true;
-        updateConnectionStatus(true);
+        state.wsEpoch += 1;
+        state.wsFailCount = 0;
+        updateConnectionStatus('connected');
       };
 
       state.ws.onclose = () => {
         state.wsConnected = false;
-        updateConnectionStatus(false);
-        // Reconnect after 3 seconds
-        setTimeout(initWebSocket, 3000);
+        handleWSFailure();
       };
 
       state.ws.onmessage = (event) => {
@@ -246,21 +261,75 @@
       };
     } catch (e) {
       console.error('WS connection failed:', e);
-      setTimeout(initWebSocket, 3000);
+      state.wsConnected = false;
+      handleWSFailure();
     }
   }
 
-  function updateConnectionStatus(connected) {
+  // Shared handler for a failed socket attempt (close or constructor throw):
+  // increments the consecutive-failure counter, advances the rendered state,
+  // and schedules the reconnect. /api/health is probed exactly once when the
+  // threshold is first crossed, never on a timer and never on later retries.
+  function handleWSFailure() {
+    state.wsFailCount += 1;
+
+    if (state.wsFailCount < WS_FAIL_THRESHOLD) {
+      updateConnectionStatus('reconnecting');
+    } else if (state.wsFailCount === WS_FAIL_THRESHOLD) {
+      const epoch = state.wsEpoch;
+      probeHealth().then((healthy) => {
+        if (state.wsConnected || state.wsEpoch !== epoch) return;
+        updateConnectionStatus(healthy ? 'unavailable' : 'offline');
+      });
+    }
+    // Beyond the threshold we are already in a failure state: do not re-probe
+    // or re-announce, just keep retrying.
+
+    setTimeout(initWebSocket, 3000);
+  }
+
+  // A proxy can accept the connection without ever sending response headers;
+  // bound the one threshold probe so the status settles without polling.
+  const WS_HEALTH_TIMEOUT_MS = 3000;
+
+  function probeHealth() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WS_HEALTH_TIMEOUT_MS);
+    return fetch('/api/health', { signal: controller.signal })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => clearTimeout(timer));
+  }
+
+  function updateConnectionStatus(mode) {
+    if (mode === state.wsStatusMode) return;
+
     const indicator = $('.status-indicator');
     const text = $('.status-text');
+    if (!text) return;
 
-    if (connected) {
-      indicator?.classList.add('connected');
-      if (text) text.textContent = 'Connected';
-    } else {
-      indicator?.classList.remove('connected');
-      if (text) text.textContent = 'Reconnecting...';
+    state.wsStatusMode = mode;
+    indicator?.classList.toggle('connected', mode === 'connected');
+
+    if (mode === 'unavailable') {
+      const link = document.createElement('a');
+      link.textContent = 'reverse-proxy setup';
+      link.href = 'https://github.com/bashrusakh/hfdesk/blob/main/README.md#reverse-proxy';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      text.replaceChildren(document.createTextNode('Live updates unavailable — '), link);
+      return;
     }
+
+    let label;
+    switch (mode) {
+      case 'connected': label = 'Connected'; break;
+      case 'connecting': label = 'Connecting...'; break;
+      case 'reconnecting': label = 'Reconnecting...'; break;
+      case 'offline': label = 'Offline'; break;
+      default: return;
+    }
+    text.textContent = label;
   }
 
   // Jobs scheduled to be auto-moved into History so we don't double-schedule.
@@ -7750,9 +7819,13 @@ async function loadRepositoryDetails(entry) {
     if (!isFilePreview()) {
       initWebSocket();
     } else {
-      updateConnectionStatus(false);
-      const statusText = $('#connectionStatus .status-text');
-      if (statusText) statusText.textContent = 'Preview';
+      const indicator = $('.status-indicator');
+      if (indicator) indicator.classList.remove('connected');
+      const statusText = $('.status-text');
+      if (statusText) {
+        statusText.textContent = 'Preview';
+        state.wsStatusMode = 'preview';
+      }
     }
     initModelsPage();      // unified: analyze + search + download
     initCachePage();
