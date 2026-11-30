@@ -258,12 +258,19 @@ Run as your own user (NAS/homelab):
 ```bash
 docker run --rm -p 8080:8080 \
   -e PUID=1026 -e PGID=100 -e UMASK=002 \
-  -v /mnt/user/appdata/hfdesk:/data \
+  -v "$PWD/hfdesk-data":/data \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
 - `PUID` / `PGID` — UID/GID the app runs as (default `1000`).
 - `UMASK` — file creation mask (default `022`).
+
+`docker run -v` requires an absolute host path and rejects a relative one,
+which is why the bind-mount examples in this section use
+`"$PWD/hfdesk-data"`. `docker compose` is different: a relative `./` source
+resolves against the compose file's directory, independent of the caller's
+working directory, which is why `docker-compose.yml` keeps
+`./hfdesk-data:/data`.
 
 Hardened non-root startup — pass `--user` (Kubernetes: `runAsUser` /
 `runAsGroup`, `allowPrivilegeEscalation: false`) and the entrypoint execs the
@@ -291,7 +298,7 @@ mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 If an existing volume was written by a different UID, fix ownership once:
 
 ```bash
-sudo chown -R 1026:100 /mnt/user/appdata/hfdesk
+sudo chown -R 1026:100 "$PWD/hfdesk-data"
 ```
 
 ## Documentation

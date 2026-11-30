@@ -14,7 +14,7 @@
 # Run as a specific UID/GID (NAS/homelab):
 #   docker run --rm -p 8080:8080 \
 #     -e PUID=1026 -e PGID=100 -e UMASK=002 \
-#     -v /mnt/user/appdata/hfdesk:/data \
+#     -v "$PWD/hfdesk-data":/data \
 #     hfdesk
 #
 # Run as an arbitrary UID without using the image user (non-root/k8s):
