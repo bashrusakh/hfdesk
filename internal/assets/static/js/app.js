@@ -24,6 +24,9 @@
     settingsEndpointResolved: false,
     wsConnected: false,
     ws: null,
+    // wsEpoch increments on every successful open, so a health probe that
+    // started in an earlier connection session cannot rewrite a newer one.
+    wsEpoch: 0,
     // wsFailCount tracks consecutive failed socket attempts; used to switch
     // from "Reconnecting..." to an actionable failure state once a threshold
     // is crossed. Reset to 0 on a successful open.
@@ -234,6 +237,7 @@
 
       state.ws.onopen = () => {
         state.wsConnected = true;
+        state.wsEpoch += 1;
         state.wsFailCount = 0;
         updateConnectionStatus('connected');
       };
@@ -272,8 +276,9 @@
     if (state.wsFailCount < WS_FAIL_THRESHOLD) {
       updateConnectionStatus('reconnecting');
     } else if (state.wsFailCount === WS_FAIL_THRESHOLD) {
+      const epoch = state.wsEpoch;
       probeHealth().then((healthy) => {
-        if (state.wsConnected) return; // reconnected while probing
+        if (state.wsConnected || state.wsEpoch !== epoch) return;
         updateConnectionStatus(healthy ? 'unavailable' : 'offline');
       });
     }
@@ -283,10 +288,17 @@
     setTimeout(initWebSocket, 3000);
   }
 
+  // A proxy can accept the connection without ever sending response headers;
+  // bound the one threshold probe so the status settles without polling.
+  const WS_HEALTH_TIMEOUT_MS = 3000;
+
   function probeHealth() {
-    return fetch('/api/health')
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WS_HEALTH_TIMEOUT_MS);
+    return fetch('/api/health', { signal: controller.signal })
       .then((res) => res.ok)
-      .catch(() => false);
+      .catch(() => false)
+      .finally(() => clearTimeout(timer));
   }
 
   function updateConnectionStatus(mode) {
@@ -305,7 +317,7 @@
       link.href = 'https://github.com/bashrusakh/hfdesk/blob/main/README.md#reverse-proxy';
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      text.replaceChildren(document.createTextNode('Live updates unavailable '), link);
+      text.replaceChildren(document.createTextNode('Live updates unavailable — '), link);
       return;
     }
 
@@ -7810,7 +7822,10 @@ async function loadRepositoryDetails(entry) {
       const indicator = $('.status-indicator');
       if (indicator) indicator.classList.remove('connected');
       const statusText = $('.status-text');
-      if (statusText) statusText.textContent = 'Preview';
+      if (statusText) {
+        statusText.textContent = 'Preview';
+        state.wsStatusMode = 'preview';
+      }
     }
     initModelsPage();      // unified: analyze + search + download
     initCachePage();
