@@ -291,22 +291,21 @@
 
   function updateConnectionStatus(mode) {
     if (mode === state.wsStatusMode) return;
-    state.wsStatusMode = mode;
 
     const indicator = $('.status-indicator');
     const text = $('.status-text');
     if (!text) return;
 
+    state.wsStatusMode = mode;
     indicator?.classList.toggle('connected', mode === 'connected');
 
     if (mode === 'unavailable') {
-      text.textContent = 'Live updates unavailable ';
       const link = document.createElement('a');
       link.textContent = 'reverse-proxy setup';
       link.href = 'https://github.com/bashrusakh/hfdesk/blob/main/README.md#reverse-proxy';
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      text.appendChild(link);
+      text.replaceChildren(document.createTextNode('Live updates unavailable '), link);
       return;
     }
 
