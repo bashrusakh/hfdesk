@@ -321,16 +321,18 @@ the server assigns it outside tests. Adding the public domain to a list is not
 a workaround.
 
 **Nginx Proxy Manager (NPM).** Edit the proxy host, enable **Websockets
-Support**, and save. With NPM 2.17.1 and later, the default `Host` forwarding
-passes the browser's `Host`, including a non-standard port, through to HFDesk.
-NPM 2.17.0 works with its shipped `nginx.conf`; a carried-over or custom
-`nginx.conf` without the port-preserving `$forward_host` map fails on a
-non-standard port, so use 2.17.1 or later to avoid carrying the map yourself.
-NPM 2.16 and earlier forwards `$host`, which drops the port; if the public URL
-uses a non-standard port, upgrade NPM to 2.17.1 or later. An Advanced-tab
-`proxy_set_header Host` override does not help there: NPM renders Advanced
-at server level, and its generated `location /` sets `Host` itself, so nginx
-does not inherit the override.
+Support**, and save. NPM 2.17.1 and later forwards the browser's `Host`,
+including a non-standard port, by default. NPM 2.17.0 works with its shipped
+`nginx.conf`. A carried-over 2.16 `nginx.conf` has no `$forward_host` map, so
+nginx fails to start (unknown variable) for every proxy host on any port;
+replace it with the shipped file or add the map. NPM 2.17.1 keeps the map in
+`conf.d/include/proxy-variables.conf`, but a carried-over old `nginx.conf`
+still needs updating. A custom map that falls back to `$host` starts but drops
+the port, so only a non-standard port returns `403`. NPM 2.16 and earlier
+forwards `$host`; upgrade NPM to 2.17.1 or later if the public URL uses a
+non-standard port. An Advanced-tab `proxy_set_header Host` override does not
+help: NPM renders Advanced at server level, and its generated `location /`
+sets `Host` itself, so nginx does not inherit the override.
 
 **nginx.** In the `http` block:
 

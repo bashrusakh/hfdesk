@@ -2293,8 +2293,8 @@ The server sends exactly two message types:
   }
   ```
 
-- `job_update` — a job changed; `data` is the full job object. It is the only
-  type broadcast after the initial state.
+- `job_update` — a job changed; `data` is the full job object.
+  It is the only other message type broadcast on this socket.
 
 Clients do not send commands over this socket; incoming messages are read and
 discarded, so it is server-to-client only.
