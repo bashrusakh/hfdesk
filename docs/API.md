@@ -314,7 +314,7 @@ POST /api/plan
 | `exactMatch` | Exact filter matching; no substring widening. |
 | `strictFiles` | Treat filters as exact file paths. |
 | `branchVariant` | Whole EXL2/EXL3 branch selected by revision. |
-| `appendFilterSubdir` | Prefix matching files with the winning filter directory. |
+| `appendFilterSubdir` | Apply the winning filter directory to real-download flat/friendly-view destinations; `/api/plan` stays repository-relative. |
 | `shardRanges` | Narrow selected shard families to ranges. |
 | `routeKey` | Closed configured download-route key. |
 | `localDir`, `localRepo` | Destination override and folder-name override where supported. |
