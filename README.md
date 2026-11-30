@@ -265,11 +265,12 @@ docker run --rm -p 8080:8080 \
 - `PUID` / `PGID` — UID/GID the app runs as (default `1000`).
 - `UMASK` — file creation mask (default `022`).
 
-`docker run -v` requires an absolute host path and rejects a relative one,
-which is why the bind-mount examples in this section use
-`"$PWD/hfdesk-data"`. `docker compose` is different: a relative `./` source
-resolves against the compose file's directory, independent of the caller's
-working directory, which is why `docker-compose.yml` keeps
+Docker Engine 23 and later accept a relative host path in `docker run -v`,
+resolved against the caller's working directory; older engines require an
+absolute path. The bind-mount example uses `"$PWD/hfdesk-data"` because that
+works on every engine and from any directory. `docker compose` resolves a
+relative `./` source against the compose file's directory, independent of the
+caller's working directory, which is why `docker-compose.yml` keeps
 `./hfdesk-data:/data`.
 
 Hardened non-root startup — pass `--user` (Kubernetes: `runAsUser` /
@@ -295,10 +296,14 @@ mkdir -p /path/to/your/data/.cache
 mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 ```
 
-If an existing volume was written by a different UID, fix ownership once:
+If an existing bind-mounted data directory was written by a different UID,
+fix ownership once. Target the actual host source of the `/data` bind mount,
+or run the command from the directory used for `docker run`, and use the
+UID/GID the container runs as — `1026:100` in the example above, `1000:1000`
+with `docker-compose.yml`:
 
 ```bash
-sudo chown -R 1026:100 "$PWD/hfdesk-data"
+sudo chown -R 1026:100 /path/to/hfdesk-data
 ```
 
 ## Documentation
