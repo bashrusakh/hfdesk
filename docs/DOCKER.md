@@ -1,0 +1,112 @@
+# Docker
+
+The [README](../README.md#docker) has the short version; this page is the full
+reference.
+
+## What lives under `/data`
+
+The image keeps its default writable paths under one root, so a single volume
+covers the default layout:
+
+| Path | What it holds |
+|---|---|
+| `/data/.config/HFDesk` | Settings, jobs, history, and mirror targets. |
+| `/data/.cache/huggingface` | The cache root: the Hub cache under `hub/`, with friendly views in `models/` and `datasets/`. |
+| Wherever `--local-dir` points | Local model files, written only when you pass `--local-dir`. |
+
+The image sets `HOME=/data`, `XDG_CONFIG_HOME=/data/.config`, and
+`HF_HOME=/data/.cache/huggingface`. The layout therefore does not depend on a
+named image user or an `/etc/passwd` entry.
+
+## Identity
+
+`PUID` and `PGID` choose the UID/GID the app runs as (default `1000`), and
+`UMASK` sets the file creation mask (default `022`). The container starts as
+root only so the entrypoint can apply that identity and drop with `su-exec`.
+The image creates no user or group.
+
+`/data` is mode `1777`, so any UID can create its own state. The root entrypoint
+changes the ownership of `/data` itself only: the change is non-recursive and
+symlink-safe, and it never descends into the tree. `/etc/passwd` and `/etc/group`
+are never edited.
+
+Starting with `--user` (or a Kubernetes `runAsUser`/`runAsGroup`) skips the
+privilege drop and execs the app directly. `--read-only` together with
+`--cap-drop=ALL` works. On that path `/data` must be writable by the given
+UID/GID, and HFDesk never repairs permissions.
+
+## Bind-mount paths
+
+Docker Engine 23 and later resolve a relative host path in `docker run -v`
+against the caller's working directory, and the path must start with `.`. Older
+engines require an absolute path. So `-v ./hfdesk-data:/data` and
+`-v .:/data` are bind mounts, while `-v hfdesk-data:/data` is a named volume.
+Parent-relative sources such as `-v ../hfdesk-data:/data` require Docker Engine
+28.2 or later.
+
+| Source | What it does |
+|---|---|
+| `./hfdesk-data` | Binds a directory below the caller's working directory. |
+| `.` | Binds the caller's working directory itself. |
+| `hfdesk-data` | Creates or reuses a named volume, not a host directory. |
+| `../hfdesk-data` | Binds a parent directory; needs Engine 28.2 or later. |
+| `"$PWD/hfdesk-data"` | Expands to an absolute path and works on every engine and from every directory. |
+
+`$PWD` is the shell's current directory. A service manager, cron job, or CI
+runner that does not expand it, or that starts elsewhere, needs a literal
+absolute path. `docker compose` is different again: it resolves a relative `./`
+source against the directory of the compose file, not the caller's working
+directory.
+
+## Compose
+
+The repository ships `docker-compose.yml`. It mounts `./hfdesk-data:/data` next
+to the compose file and sets `PUID`/`PGID` to `1000:1000`. Start it with:
+
+```bash
+docker compose up -d
+```
+
+## Upgrading
+
+The cache root moved to `/data/.cache/huggingface`. Mount your volume at
+`/data` (recommended), so settings, jobs, history, and the cache persist
+together, or seed the volume from an old host cache:
+
+```bash
+mkdir -p /path/to/your/data/.cache
+mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
+```
+
+If an existing bind-mounted data directory was written by a different UID, fix
+ownership once. The command below uses the UID/GID and host source from the
+bind-mount `docker run` example in the README, so run it from the directory used
+for that command. If you changed `PUID`/`PGID` or the host source, use your
+values and confirm that directory is the bind source before running:
+
+```bash
+sudo chown -R 1026:100 "$PWD/hfdesk-data"
+```
+
+With `docker-compose.yml`, use the `PUID`/`PGID` set there (shipped default
+`1000:1000`) and the `hfdesk-data` directory next to the compose file instead.
+
+## Building the image
+
+```bash
+docker build -t hfdesk .
+```
+
+The `VERSION` build-arg has the highest precedence: CI passes the release tag.
+Without it, a local build reads the tracked `VERSION` file. The value `latest`
+is a Docker tag alias, not a release version, so it is treated as unset. A
+build with neither source fails instead of producing an unversioned binary.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Data is not persisted | The container has no volume at `/data`, or it uses a different named volume. | Mount one volume at `/data`. |
+| Permission denied under `/data` | A bind-mounted directory is owned by another UID, or a `--user` run cannot write it. | `sudo chown -R <PUID>:<PGID> <host-source>`; non-root startup never repairs permissions. |
+| The bind directory appeared somewhere unexpected | A `docker run` relative source is resolved from the caller's working directory. | Use `"$PWD/hfdesk-data"` in `docker run`, or `./hfdesk-data` in compose. |
+| The old cache is ignored | The cache root is `/data/.cache/huggingface`. | Mount the volume at `/data`, or move the host cache into `.cache/huggingface`. |
