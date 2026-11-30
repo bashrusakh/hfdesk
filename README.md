@@ -267,13 +267,16 @@ docker run --rm -p 8080:8080 \
 
 Docker Engine 23 and later accept a relative host path in `docker run -v`,
 resolved against the caller's working directory; older engines require an
-absolute path. The bind-mount example uses `"$PWD/hfdesk-data"` because that
-works on every engine and from any directory. The `$PWD` examples assume an
-interactive shell; a service manager, cron job, or CI runner should pass an
-absolute host path instead, because `PWD` may be unset and expand to
-`/hfdesk-data`. `docker compose` resolves a relative `./` source against the
-compose file's directory, independent of the caller's working directory,
-which is why `docker-compose.yml` keeps `./hfdesk-data:/data`.
+absolute path. A relative host path must start with `./` or `..`:
+`-v ./hfdesk-data:/data` is a bind mount, while a bare
+`-v hfdesk-data:/data` is a named volume. The bind-mount example uses
+`"$PWD/hfdesk-data"` because that works on every engine and from any
+directory. The `$PWD` examples assume an interactive shell; a service manager,
+cron job, or CI runner should pass an absolute host path instead, because
+`PWD` may be unset and expand to `/hfdesk-data`. `docker compose` resolves a
+relative `./` source against the compose file's directory, independent of the
+caller's working directory, which is why `docker-compose.yml` keeps
+`./hfdesk-data:/data`.
 
 Hardened non-root startup — pass `--user` (Kubernetes: `runAsUser` /
 `runAsGroup`, `allowPrivilegeEscalation: false`) and the entrypoint execs the
@@ -299,13 +302,15 @@ mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 ```
 
 If an existing bind-mounted data directory was written by a different UID,
-fix ownership once. Replace `/path/to/hfdesk-data` with the actual host source
-of the `/data` bind mount — for example `"$PWD/hfdesk-data"` if you are in the
-directory used for `docker run` — and use the UID/GID the container runs as:
-`1026:100` in the example above, `1000:1000` with `docker-compose.yml`:
+fix ownership once. Replace `<PUID>:<PGID>` with the UID/GID the container runs
+as — `1026:100` in the `docker run` example above, or the PUID/PGID set in
+`docker-compose.yml`, whose shipped default is `1000:1000` — and replace
+`/path/to/hfdesk-data` with the actual host source of the `/data` bind mount,
+for example `"$PWD/hfdesk-data"` if you are in the directory used for
+`docker run`:
 
 ```bash
-sudo chown -R 1026:100 /path/to/hfdesk-data
+sudo chown -R <PUID>:<PGID> /path/to/hfdesk-data
 ```
 
 ## Documentation
