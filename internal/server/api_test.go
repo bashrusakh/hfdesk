@@ -1234,10 +1234,10 @@ func TestAPI_UpdateSettings_AtomicValidation(t *testing.T) {
 func TestAPI_UpdateSettings_StallTimeout(t *testing.T) {
 	// StallTimeout is a duration string with an explicit "0 = disabled"
 	// meaning. It must validate at the boundary (400 on garbage), persist
-	// through the config file, surface via GET, and default to "60s".
-	t.Run("default is 60s", func(t *testing.T) {
-		if got := DefaultConfig().StallTimeout; got != "60s" {
-			t.Errorf("DefaultConfig().StallTimeout = %q, want 60s", got)
+	// through the config file, surface via GET, and default to "20s".
+	t.Run("default is 20s", func(t *testing.T) {
+		if got := DefaultConfig().StallTimeout; got != "20s" {
+			t.Errorf("DefaultConfig().StallTimeout = %q, want 20s", got)
 		}
 	})
 
@@ -1257,9 +1257,9 @@ func TestAPI_UpdateSettings_StallTimeout(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := newTestServer(t)
-			// Seed a non-empty value so "empty preserves" starts from 60s and
+			// Seed a non-empty value so "empty preserves" starts from 20s and
 			// the "store" assertion is meaningful.
-			srv.config.StallTimeout = "60s"
+			srv.config.StallTimeout = "20s"
 			req := httptest.NewRequest("POST", "/api/settings", bytes.NewBufferString(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
@@ -1269,7 +1269,7 @@ func TestAPI_UpdateSettings_StallTimeout(t *testing.T) {
 			}
 			want := tt.wantStore
 			if want == "" {
-				want = "60s" // empty/invalid never mutates the seeded value
+				want = "20s" // empty/invalid never mutates the seeded value
 			}
 			if srv.config.StallTimeout != want {
 				t.Errorf("StallTimeout = %q, want %q", srv.config.StallTimeout, want)
@@ -1344,14 +1344,14 @@ func TestStallTimeoutPersistsAndReloads(t *testing.T) {
 		t.Errorf("after reload StallTimeout = %q, want 90s", restarted.StallTimeout)
 	}
 
-	// A default config must keep its own 60s when the file omits the key.
+	// A default config must keep its own 20s when the file omits the key.
 	os.Remove(path)
 	fresh := DefaultConfig()
 	if err := ApplyConfigToServer(&fresh); err != nil {
 		t.Fatalf("ApplyConfigToServer: %v", err)
 	}
-	if fresh.StallTimeout != "60s" {
-		t.Errorf("missing key regressed default: got %q, want 60s", fresh.StallTimeout)
+	if fresh.StallTimeout != "20s" {
+		t.Errorf("missing key regressed default: got %q, want 20s", fresh.StallTimeout)
 	}
 }
 
@@ -1435,8 +1435,8 @@ func TestApplyConfigToServer_StallTimeoutRejectsNegative(t *testing.T) {
 		file string
 		want string
 	}{
-		{"negative rejected", "-5s", "60s"},
-		{"unparseable rejected", "soon", "60s"},
+		{"negative rejected", "-5s", "20s"},
+		{"unparseable rejected", "soon", "20s"},
 		{"zero disables", "0", "0"},
 		{"zero-duration disables", "0s", "0s"},
 		{"valid applied", "90s", "90s"},

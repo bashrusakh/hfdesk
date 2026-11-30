@@ -1047,12 +1047,15 @@ retry-count ceiling limits retries after individual attempts return, and that
 ceiling does not bound the duration or bytes of a single request that keeps
 delivering data. `BackoffInitial` and `BackoffMax` default to 400ms and 10s. A
 `Retry-After` header or the Hub `RateLimit` header raises the wait to the larger
-server-requested time, capped at 5 minutes. `Settings.StallTimeout` aborts a
-body read that delivers no bytes for the configured duration and retries from
-the current on-disk offset; `"0"` disables it. `429` and all `5xx` responses are
-retryable; other `4xx` responses are terminal for that file, while `401`, `403`,
-and `404` fail the whole job. Optional verification `HEAD` metadata failures are
-ignored; the actual file request remains authoritative.
+server-requested time, capped at 5 minutes. `Settings.StallTimeout` defaults to
+20s: it aborts a body read that delivers no bytes for the configured duration
+and retries from the current on-disk offset; `"0"` disables it. A stall or
+truncated-body retry also closes the client's idle connections and marks the
+retry request non-reusable, so the next attempt does not keep trusting a pooled
+HTTP/2 connection the transport still believes healthy. `429` and all `5xx`
+responses are retryable; other `4xx` responses are terminal for that file, while
+`401`, `403`, and `404` fail the whole job. Optional verification `HEAD`
+metadata failures are ignored; the actual file request remains authoritative.
 
 # Concurrency
 

@@ -661,7 +661,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		trimmed := strings.TrimSpace(*req.StallTimeout)
 		d, err := time.ParseDuration(trimmed)
 		if err != nil || d < 0 {
-			writeError(w, http.StatusBadRequest, "Invalid stallTimeout", "expected a non-negative duration such as \"60s\", \"2m\", or \"0\" to disable")
+			writeError(w, http.StatusBadRequest, "Invalid stallTimeout", "expected a non-negative duration such as \"20s\", \"2m\", or \"0\" to disable")
 			return
 		}
 		newStallTimeout = trimmed

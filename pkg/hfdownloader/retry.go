@@ -4,7 +4,10 @@
 package hfdownloader
 
 import (
+	"errors"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,6 +39,53 @@ func FailFastStatus(code int) bool {
 	default:
 		return false
 	}
+}
+
+// retryNeedsFreshConnection reports whether the next retry must avoid the
+// pooled connection that carried the failed attempt. A stalled body read, or a
+// body that ends before its declared Content-Length, can leave an integrated
+// HTTP/2 connection looking healthy to the transport even though it can no
+// longer deliver this request's bytes. Retrying on it would only stall again,
+// so those failures drop idle connections and make the retry request
+// non-reusable. An HTTP status error arrived over a working connection, and
+// nil carries no failure evidence; neither requires a new connection.
+func retryNeedsFreshConnection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	var stallErr *StallError
+	if errors.As(err, &stallErr) {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// retryFailureKind returns the stable failure vocabulary used by retry logs:
+// stall, connection, http, network, other.
+func retryFailureKind(err error) string {
+	if err == nil {
+		return "other"
+	}
+	var stallErr *StallError
+	if errors.As(err, &stallErr) {
+		return "stall"
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return "http"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "connection"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return "network"
+	}
+	return "other"
 }
 
 // RetryAfterFromResponse returns the wait a throttled response asks for,

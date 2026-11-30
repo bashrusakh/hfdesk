@@ -1720,6 +1720,10 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 		rq, _ := http.NewRequestWithContext(attemptCtx, "GET", d.it.URL, nil)
 		addAuth(rq, d.token)
 		rq.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", wantStart, wantEnd))
+		// After a stall or truncated body the transport may still believe the
+		// pooled connection (notably HTTP/2) is usable; mark this attempt as
+		// non-reusable so it never attaches to that connection again.
+		rq.Close = retryNeedsFreshConnection(lastErr)
 
 		preHwm := hwm
 		var waitResp *http.Response
@@ -1854,12 +1858,18 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 		}
 		remaining--
 		attempt++
-		d.emit(ProgressEvent{Event: "retry", Path: d.it.RelativePath, Attempt: attempt, Message: lastErr.Error()})
+		// The next attempt resumes from the durable committed prefix; pos is
+		// updated only after the attempt's checkpoint flush succeeded.
+		nextStart := task.from + pos
+		freshConnection := retryNeedsFreshConnection(lastErr)
+		d.emit(ProgressEvent{Event: "retry", Path: d.it.RelativePath, Attempt: attempt, Message: fmt.Sprintf("retry from byte %d: %s", nextStart, lastErr)})
 		downloadLog.Warn("download retry",
 			"repo", d.job.Repo,
 			"path", d.it.RelativePath,
 			"part", task.idx,
 			"attempt", attempt,
+			"offset", nextStart,
+			"failure", retryFailureKind(lastErr),
 			"error", lastErr,
 		)
 		wait := NextRetryWait(waitResp, retry.Next(), DefaultMaxRetryAfter, time.Now())
@@ -1869,6 +1879,12 @@ func (d *stagingDownload) runRange(partCtx context.Context, task rangeTask, setP
 		}
 		if !ok {
 			return nil
+		}
+		if freshConnection {
+			// Drop the pooled connection the failed attempt used. The next
+			// request is also marked non-reusable, so an integrated HTTP/2
+			// transport cannot attach the retry to the same dead connection.
+			d.httpc.CloseIdleConnections()
 		}
 	}
 

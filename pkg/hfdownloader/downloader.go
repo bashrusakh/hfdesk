@@ -1845,6 +1845,10 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 
 		req, _ := http.NewRequestWithContext(attemptCtx, "GET", it.URL, nil)
 		addAuth(req, token)
+		// After a stall or truncated body the transport may still believe the
+		// pooled connection (notably HTTP/2) is usable; mark this attempt as
+		// non-reusable so it never attaches to that connection again.
+		req.Close = retryNeedsFreshConnection(lastErr)
 		if it.Size > 0 && (pos > 0 || forceLastByteRange) {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, it.Size-1))
 		}
@@ -2085,11 +2089,21 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 		}
 		remaining--
 		attempt++
-		emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt, Message: lastErr.Error()})
+		// The next request's offset: a pinned transfer resumes from the durable
+		// prefix, while an unpinned retry truncates back to zero at the top of
+		// the next iteration.
+		nextOffset := pos
+		if !opts.CommitPinned {
+			nextOffset = 0
+		}
+		freshConnection := retryNeedsFreshConnection(lastErr)
+		emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt, Message: fmt.Sprintf("retry from byte %d: %s", nextOffset, lastErr)})
 		downloadLog.Warn("download retry",
 			"repo", job.Repo,
 			"path", it.RelativePath,
 			"attempt", attempt,
+			"offset", nextOffset,
+			"failure", retryFailureKind(lastErr),
 			"error", lastErr,
 		)
 		if d := NextRetryWait(waitResp, retry.Next(), DefaultMaxRetryAfter, time.Now()); !sleepCtx(ctx, d) {
@@ -2098,6 +2112,12 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 				cleanupPartialsOnCancel(cfg, dst, opts.Domain)
 			}
 			return false, ctx.Err()
+		}
+		if freshConnection {
+			// Drop the pooled connection the failed attempt used. The next
+			// request is also marked non-reusable, so an integrated HTTP/2
+			// transport cannot attach the retry to the same dead connection.
+			httpc.CloseIdleConnections()
 		}
 	}
 	return false, lastErr

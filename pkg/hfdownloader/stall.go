@@ -14,7 +14,7 @@ import (
 // DefaultStallTimeout is how long a body read may deliver no bytes before the
 // attempt is aborted and retried. 0 (an explicit "0s"/"0" setting) disables
 // the watchdog.
-const DefaultStallTimeout = 60 * time.Second
+const DefaultStallTimeout = 20 * time.Second
 
 // stallTimeout resolves the effective stall timeout from settings. An empty
 // value yields DefaultStallTimeout, so library callers that leave the field

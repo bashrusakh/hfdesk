@@ -282,8 +282,8 @@ type Settings struct {
 	// this long, then retries from the current on-disk offset. Without it a
 	// stalled-but-open connection hangs the download forever.
 	//
-	// Accepts duration strings: "60s", "2m", etc. An empty value (library
-	// callers that leave it unset) uses the protective default of 60s; an
+	// Accepts duration strings: "20s", "2m", etc. An empty value (library
+	// callers that leave it unset) uses the protective default of 20s; an
 	// explicit "0" or "0s" disables the watchdog.
 	StallTimeout string
 
