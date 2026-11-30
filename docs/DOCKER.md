@@ -30,10 +30,17 @@ changes the ownership of `/data` itself only: the change is non-recursive and
 symlink-safe, and it never descends into the tree. `/etc/passwd` and `/etc/group`
 are never edited.
 
-Starting with `--user` (or a Kubernetes `runAsUser`/`runAsGroup`) skips the
-privilege drop and execs the app directly. `--read-only` together with
-`--cap-drop=ALL` works. On that path `/data` must be writable by the given
-UID/GID, and HFDesk never repairs permissions.
+`--user` skips the privilege drop and execs the app directly; `/data` must be
+writable by that UID/GID and HFDesk never repairs permissions. `--read-only`
+together with `--cap-drop=ALL` works, and Kubernetes can use `runAsUser`/
+`runAsGroup` with `allowPrivilegeEscalation: false`:
+
+```bash
+docker run --rm --user 568:568 --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges -p 8080:8080 \
+  -v hfdesk-data:/data \
+  ghcr.io/bashrusakh/hfdesk:latest
+```
 
 ## Bind-mount paths
 

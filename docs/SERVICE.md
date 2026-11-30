@@ -244,10 +244,10 @@ exposed instance is never silent about it.
 
 ## Credentials
 
-The Hugging Face token, the proxy password and the basic-auth password are
-**never** written into the supervisor registration, the process command line,
-or the environment of the unit/plist. A registration is readable by every user
-of the machine, so it carries paths and the bind address only.
+The Hugging Face token and the proxy password are **never** written into the
+supervisor registration, the process command line, or the environment of the
+unit/plist. A registration is readable by every user of the machine, so it
+carries paths and the bind address only.
 
 The credentials live in the config file the service owns, which HFDesk writes
 with owner-only permissions (`0600` on Unix). In service mode the instance
@@ -258,6 +258,11 @@ credential from an inherited environment.
 **Practical consequence:** after `hfdesk service install`, set the token for
 the service through the service's own web UI (`POST /api/settings`), which
 persists it into the service-owned config file.
+
+HFDesk has no configurable authentication: no supported flag, config file key,
+environment variable or Settings API field enables one. The dashboard trusts
+anyone who can reach its listen address; keep it on loopback or put an
+authenticating proxy in front. See [Network exposure](#network-exposure).
 
 ## Logs
 
@@ -647,10 +652,11 @@ installation holds the loaded configuration against these proofs:
 - a restarted instance is proven to be the new one: the supervisor reports
   the unit running with the registered program, the argv of the live main
   process parses as the canonical `service run` vector, that very process
-  answers the readiness probe at its effective listen address — the health
-  document of HFDesk or its Basic-auth challenge, asked directly on the
-  machine, without a credential and without following redirects — the
-  instance reports the expected version when the build version is known, and
+  answers the readiness probe at its effective listen address — the HFDesk
+  health document, or a `401` that carries the `Basic realm="HFDesk"`
+  challenge, asked directly on the machine, without a credential and without
+  following redirects — the instance reports the expected version when the
+  build version is known, and
   the main process after the restart is a different process than the one
   snapshotted before it.
 
@@ -816,324 +822,352 @@ same service at the same time.
 ### The Windows desktop host
 
 The desktop host (`hfdesk-desktop*.exe`) runs the same server interactively and
-is the only part of HFDesk that offers the service from a user interface. It is
-a program of its own: a release ships it next to the console host, and neither
-replaces the other.
+is the only part of HFDesk that offers the service from a user interface.
 
-- **Tray menu.** The menu opens with **Open HFDesk** (the web UI of the
-  instance in the default browser), **Logs** (the log window) and the
-  **Service** submenu; a separator and **Quit HFDesk** (a graceful
-  shutdown) close it. The whole service section lives inside that submenu:
-  a status line that names one state of the Windows service —
-  `Service: not installed`, `Service: stopped`, `Service: starting`,
-  `Service: running`, `Service: stopping`, or `Service: failed`, which is
-  also the word for a registration whose program is gone — followed by
-  exactly one group of actions. A read that proves no registration shows
-  **Install service…** (registers the Windows service) and nothing else that
-  acts; a proven registration shows **Start service**, **Stop service**,
-  **Update service** and **Delete service** instead, so the install item
-  is on screen only where there is nothing to install and no grey
-  install item remains. The line never says `installed` (no surface uses
-  that word any more) and never says `unknown`: a read that
-  settled nothing is not a state of the machine, so it shows nothing about
-  the service at all — no line, no item, and no **Service** entry that
-  would open the submenu — and it repeats itself, up to three quick
-  attempts in one pass, then with the ordinary tick, after every service
-  action and whenever the Logs window gets the focus again, so the whole
-  section comes back by itself on the first read that succeeds. The
-  duplicate **Service…** item that opened the registered-service dialog is
-  gone; that dialog still belongs
-  to the install recheck. Each lifecycle item is enabled for the state it
-  can act on (see **Service actions** below). The status line is re-read
-  after every service action, after every reading the tray and the window
-  make, and every 30 seconds, so both surfaces keep the real state of the
-  machine.
-- **Service actions.** **Install service…** (in the tray and in the
-  **Service ▾** menu of the Logs window) and the four lifecycle items run
-  one flow. The lifecycle items
-  appear beside a proven registration and each is enabled only for a
-  settled read it can act on: **Start service** for a settled state that
-  does not run — except a registration whose program is gone, which reads
-  as `failed` and shows no start at all, because the update is the one
-  action that repairs it, while a crashed `failed` registration offers the
-  start beside that update — **Stop service** for a settled state that
-  runs, **Update service** and **Delete service** for any settled
-  registration — while
-  the service is starting or stopping, all four go grey, because a
-  transition is not a state to decide on, and they light up again as soon
-  as the reading settles. Installing, stopping and
-  deleting ask for confirmation before Windows shows its administrator
-  prompt, and the confirmation of a delete states that a running service
-  is stopped first; a start goes straight to that prompt, and so does an
-  update of a positively stopped service, which rewrites the registration
-  in place and keeps the window open. An update of a running service asks
-  first: its confirmation states that the service is stopped and started
-  again and that running downloads are interrupted. An update from a
-  desktop app that serves its own address asks the handover question
-  instead of that one — it names the window closing and the switch to the
-  tray (see below) — never both, and an update of a positively stopped
-  service asks nothing there either. One service
-  action runs at a time: a second request while one is in flight is refused
-  with its own report instead of raising a second prompt beside the first.
-  **Delete service** removes only the registration — the data, the cache,
-  the config file, the history and the logs stay, the same invariant as
-  `hfdesk service uninstall`.
+It is a program of its own: a release ships it next to the console host, and
+neither replaces the other.
 
-  Starting, updating or deleting the service from a desktop app that serves
-  its own address performs the action after the app leaves desktop mode: the
-  window closes before the app's own server stops — so a successful handover
-  never flashes a server error — the elevated helper acts beside a
-  host that is already gone, and the app comes back as the tray companion —
-  the confirmation states that fact before the prompt, instead of a refusal
-  that asked the user to quit HFDesk. **Delete service** is the answer that
-  returns: once the registration is gone, the app starts again in desktop
-  mode. An **Update service** of a positively confirmed stopped service
-  rewrites the registration in place and keeps the window open. Only a
-  handover that cannot be established refuses, with a report that says so.
+#### Tray menu
 
-  An update that moved the registration to another program file names the
-  old file in its report when that file is still on the disk and offers its
-  deletion as one press — nothing is deleted automatically.
-- **Logs window.** One window — titled `HFDesk - Logs` — covers the desktop
-  app and the tray companion alike, and one frame covers both of its
-  states. While the address it knows answers (the desktop app's own server,
-  or the registered address of the service), it shows the live page of that
-  server: the icon and the version, the facts strip, and the log of the
-  instance in a table with level and search filters.
+The menu opens with **Open HFDesk** (the web UI of the instance in the default
+browser), **Logs** (the log window) and the **Service** submenu; a separator and
+**Quit HFDesk** (a graceful shutdown) close it. The whole service section lives
+inside that submenu: a status line that names one state of the Windows service —
+`Service: not installed`, `Service: stopped`, `Service: starting`,
+`Service: running`, `Service: stopping`, or `Service: failed`, which is also the
+word for a registration whose program is gone — followed by exactly one group of
+actions. A read that proves no registration shows **Install service…**
+(registers the Windows service) and nothing else that acts; a proven
+registration shows **Start service**, **Stop service**, **Update service** and
+**Delete service** instead, so the install item is on screen only where there is
+nothing to install and no grey install item remains.
 
-  The header carries the tray's service section as one **Service ▾**
-  control: a status dot and the line `Service: not installed`,
-  `Service: stopped`, `Service: starting`, `Service: running`,
-  `Service: stopping` or `Service: failed`, and a menu of **Install
-  service…**, **Start service**, **Stop service**, **Update service** and
-  **Delete service…**. The state stays on the trigger and is not repeated
-  inside the menu. The items follow the tray's rules: a proven absence
-  offers only the installation, a registration whose program is gone offers
-  **Update service** and no start, a failed one offers the start beside
-  that update, a transition shows its items disabled, and a read that
-  proves nothing shows no control at all. Every action runs the exact flow
-  of the matching tray item — the same confirmations, the same
-  administrator prompt, the same handover and the same reports — and the
-  host's single service-action guard refuses a second service action while
-  one is in flight, whichever surface or item started it. The desktop app's
-  own window binds the same five actions. In a plain browser only an action
-  the server itself performs has an executor: where none of the available
-  actions has one, the line stays a static chip without a menu, while an
-  installation the host can perform is still offered from the menu — a
-  desktop host's page with no service installed shows **Install service…**
-  — and the service's own page, whose server cannot install, keeps the chip.
+The line never says `installed` (no surface uses that word any more) and never
+says `unknown`: a read that settled nothing is not a state of the machine, so it
+shows nothing about the service at all — no line, no item, and no **Service**
+entry that would open the submenu — and it repeats itself, up to three quick
+attempts in one pass, then with the ordinary tick, after every service action
+and whenever the Logs window gets the focus again, so the whole section comes
+back by itself on the first read that succeeds. The duplicate **Service…** item
+that opened the registered-service dialog is gone; that dialog still belongs to
+the install recheck.
 
-  When that address does not answer (or names none), the window keeps the
-  same frame and replaces only the centre: the same header with the icon,
-  the version and the **Service ▾** control, the same facts strip, and the
-  same log panel. The banner states the address that did not answer as a
-  fact (never a link) with **Try again** to re-read the live page; the
-  strip states the registered address, the unknown job count, and the path
-  of the service log file, whose folder and file open with the two toolbar
-  actions. The panel shows the tail of that same file — at most 200 lines,
-  read from at most the last 64 KiB — in the same table as the live log
-  (time, level, component, message and attributes), with the last line
-  count and those bounds stated beside it; a line the service wrote that is
-  not a log record keeps its text. A file that does not exist yet, cannot
-  be read or is empty states its one-line reason in the panel, and a status
-  that could not be read shows no service control instead of inventing one.
-- **Install service…** asks for confirmation first: a headline question —
-  **Install HFDesk as a Windows service?** — and exactly two short fact
-  lines: it starts at boot and keeps running after this window closes, and
-  its data is separate (named by the directory it will own). When the
-  program sits on a removable or network drive, one honest line sits
-  between them: Windows may start the service before that drive is
-  ready. The action
-  requires the console program in the folder of the desktop program — the
-  program paired with this desktop program, the same name with the
-  `hfdesk-desktop` prefix replaced by `hfdesk` — and installs the service from
-  that folder. A desktop program whose name carries a version has no other
-  candidate: a missing pair is reported in a notice that leads with one short
-  line — the missing file and that the service needs it — then what the
-  program is for and the folder it is expected in, and offers **Download and
-  install now** to fetch exactly that console program from the official
-  release of this name. The
-  offer exists only for that versioned name; the release lookup accepts
-  either spelling of that version (with or without its `v`, in any case),
-  while another version or another program never matches;
-  the transfer runs behind a progress dialog with **Cancel**, the file is
-  verified against an authoritative checksum of that same release (the asset
-  digest of the release API or its `checksums.txt`) before it is placed, a
-  cancelled or failed transfer leaves no file of its own, never touches a file
-  it did not place, and reports the reason beside the manual steps, and after a
-  verified download the very same service action continues through the usual
-  confirmation and administrator prompt. The manual route is one of the
-  visible actions of the notice — **Open the release page** beside the
-  download, and pressing it opens that release page in the browser — while
-  the pairing rule and the raw cause of a failed lookup stay
-  in the folded **Details**; and when no download can be offered (a build
-  whose name carries no release version, a release page that could not be
-  reached, a release that publishes no verified file), the notice states that
-  reason in one line and offers **Try again** where the download button would
-  be, so the button never disappears without a way back. The log file of this
-  launch is opened from the notice with one action instead of being named as
-  text, and a release without
-  an authoritative checksum is never offered at all. The same precheck runs for an
-  update before it is handed to the helper — both from the choice dialog of a
-  launch that finds a registration and from the registered-service dialog of the
-  tray — where the notice names the action it continues (its note line says
-  update, not install) and a declined notice or a failed download ends the
-  choice without elevation. A start needs no console program of its own: it runs
-  the executable the registration already names, so it never opens the notice;
-  the elevated helper keeps its own late check as the last resort. So a new
-  desktop program never registers the console program of another release and
-  the version the report names is the version the registration runs. A desktop
-  program without a version — a local build such as `hfdesk-desktop.exe` —
-  keeps the fallbacks: `hfdesk.exe` next, then exactly one `hfdesk*.exe` of a
-  release in the folder, with the notice offering manual instructions only.
-  Install the service from any folder, including the profile of a user:
-  the service account needs read and execute access to the program, and
-  the installation gives it exactly that on its own program and the route
-  to it before anything is registered. If the machine refuses that access,
-  the installation refuses too — before the registration is written — and
-  names the fix: move the HFDesk pair into a folder the service account can
-  read, then run the installation again from an elevated shell. Windows shows its
-  standard administrator prompt, the elevated helper installs the service,
-  starts it and verifies that it runs — that the server on the registered
-  address answers as HFDesk, with the health document of the instance or, for a
-  protected instance, its Basic-auth challenge — and reports the result in a
-  message box. A desktop release also passes the version of that release as the
-  expected version, and its report names a version only when the started
-  instance reported it; a local desktop build names no release and claims none.
-  PE candidates are checked for complete mandatory executable headers and
-  sections without running them; Windows host and guest-machine support, not
-  the helper's process architecture, decides known architecture incompatibility.
-  If Windows cannot answer that support query, the candidate is not rejected on
-  that basis alone. When updating a running service, access preflight uses its
-  actual LocalService token and Windows `AccessCheck`; if that token cannot be
-  obtained, access remains unknown rather than being inferred from a partial
-  SDDL model.
-  A declined prompt or a missing console program changes nothing and leaves the
-  desktop app running.
+Each lifecycle item is enabled for the state it can act on (see **Service
+actions** below). The status line is re-read after every service action, after
+every reading the tray and the window make, and every 30 seconds, so both
+surfaces keep the real state of the machine.
 
-  A first install starts and verifies the service through the same SCM handle
-  that created its registration. A mismatching health version or failed
-  readiness check stops and removes that registration only after the service
-  process and unchanged command line are still proven to belong to this attempt;
-  the service-owned data is never removed. If the process or registration has
-  changed, or its state cannot be read, the helper does not reopen the name and
-  risk stopping or deleting another installation: it keeps the registration and
-  reports that cleanup could not be proven. A proven cleanup says that the
-  desktop app can be started normally again. A registration already present at
-  the first-install boundary is left untouched and reported as a conflict.
-- **No second server.** Once the helper is started, the desktop app stops its
-  own server through the graceful shutdown and ends. The helper starts the
-  service only after that process has exited, so the desktop app and the service
-  never bind the same address.
-- **Persistence blocks a failed handover.** The desktop authorizes the service
-  installation only for persistence that completed: a final history write that
-  fails — or does not finish inside the handover budget — blocks the handover
-  and with it the installation, by design. The strictness includes
-  persistence: the jobs data itself is saved, yet a final write that cannot be
-  confirmed still ends the attempt as a failure instead of authorizing the
-  installation.
-- **Separate data.** The service keeps its own data under `%ProgramData%\HFDesk`
-  — its own config file, jobs, history and cache. The settings, jobs and models
-  of the desktop app are **not** migrated and do not appear in the service.
-- **Startup detection.** A launch that finds a registration — and no desktop
-  app of its own already running — asks before anything serves: it starts no
-  server of its own and publishes no state, except when one of two answers
-  continues the launch. **Work in desktop mode** — only for a positively
-  confirmed stopped service, where it is the default button — continues the
-  launch exactly like a launch without a registration — and it is honored
-  only after the service state is read again when the answer is taken: the
-  dialog is modal, so a service that is no longer positively stopped at that
-  re-read ends the launch with a notice instead of binding the address the
-  service now needs. **Work as tray companion** is offered in every settled
-  state, directly in front of **Cancel** and never the default button, and
-  continues the launch as the tray companion described below. Every other
-  answer ends the launch before anything serves. The gate never starts the
-  service and never changes the registration.
+#### Service actions
 
-  The dialog has one layout per state, and the companion choice joins each of
-  them:
+**Install service…** (in the tray and in the **Service ▾** menu of the Logs
+window) and the four lifecycle items run one flow. The lifecycle items appear
+beside a proven registration and each is enabled only for a settled read it can
+act on: **Start service** for a settled state that does not run — except a
+registration whose program is gone, which reads as `failed` and shows no start
+at all, because the update is the one action that repairs it, while a crashed
+`failed` registration offers the start beside that update — **Stop service** for
+a settled state that runs, **Update service** and **Delete service** for any
+settled registration — while the service is starting or stopping, all four go
+grey, because a transition is not a state to decide on, and they light up again
+as soon as the reading settles. Installing, stopping and deleting ask for
+confirmation before Windows shows its administrator prompt, and the confirmation
+of a delete states that a running service is stopped first; a start goes
+straight to that prompt, and so does an update of a positively stopped service,
+which rewrites the registration in place and keeps the window open. An update of
+a running service asks first: its confirmation states that the service is
+stopped and started again and that running downloads are interrupted.
 
-  | Registered state | Buttons |
-  |---|---|
-  | running (also a broken registration whose instance still runs) | **Open HFDesk** / **Update service** / **Work as tray companion** / **Cancel** |
-  | stopped | **Work in desktop mode** (default) / **Start service** / **Update service** / **Work as tray companion** / **Cancel** |
-  | failed, or broken without a running instance | **Start service** / **Update service** / **Work as tray companion** / **Cancel** |
+An update from a desktop app that serves its own address asks the handover
+question instead of that one — it names the window closing and the switch to the
+tray (see below) — never both, and an update of a positively stopped service
+asks nothing there either. One service action runs at a time: a second request
+while one is in flight is refused with its own report instead of raising a
+second prompt beside the first. **Delete service** removes only the registration
+— the data, the cache, the config file, the history and the logs stay, the same
+invariant as `hfdesk service uninstall`.
 
-  A service that reports `starting` or `stopping` is not asked about: the
-  launch waits for the state to settle and then asks about the state it
-  reached — a service that came up offers **Open HFDesk**, a service that
-  stopped offers **Work in desktop mode** as its default answer next to
-  **Start service**. A service that is still starting or
-  stopping when the wait ends is reported with a short notice that the launch
-  changes nothing, and the launch starts no server of its own.
+Starting, updating or deleting the service from a desktop app that serves its
+own address performs the action after the app leaves desktop mode: the window
+closes before the app's own server stops — so a successful handover never
+flashes a server error — the elevated helper acts beside a host that is already
+gone, and the app comes back as the tray companion — the confirmation states
+that fact before the prompt, instead of a refusal that asked the user to quit
+HFDesk. **Delete service** is the answer that returns: once the registration is
+gone, the app starts again in desktop mode. An **Update service** of a
+positively confirmed stopped service rewrites the registration in place and
+keeps the window open. Only a handover that cannot be established refuses, with
+a report that says so.
 
-  The gate never treats `failed` or `broken` as a positively confirmed
-  stopped service: those states never offer **Work in desktop mode** (a
-  broken registration whose instance still runs offers **Open HFDesk**
-  instead of **Start service**), while **Work as tray companion** is the one
-  answer every settled state shares — it starts nothing and binds no
-  address. Returning to desktop mode after a failed first
-  installation is covered by the normal cleanup path of that installation,
-  which removes the registration it created when the machine had none
-  before; when a registration remains after the attempt, remove it with
-  `hfdesk service uninstall` from an elevated shell, and the next launch
-  starts the desktop app normally.
+An update that moved the registration to another program file names the old file
+in its report when that file is still on the disk and offers its deletion as one
+press — nothing is deleted automatically.
 
-  A registration that cannot be read is not a machine without one: an installed
-  service may be running and bind the address this launch would bind. The
-  launch starts no server, publishes no state and reports the failure with a
-  notice that names `hfdesk service status` from an elevated shell and asks the
-  user to start the desktop app again.
+#### Installing the service
 
-  **Work in desktop mode** continues the launch as a normal desktop app: it
-  starts the server of this app, never starts the service and never changes the
-  registration, so a stopped service stays stopped. **Open HFDesk** opens the
-  registered address, **Start service** starts the
-  registered service, **Cancel** changes nothing, and **Work as tray
-  companion** continues the launch as the tray companion below: a tray icon
-  and a window with no server of their own, so the registered service keeps
-  the address alone. **Update service**
-  re-registers the service from the folder of the new desktop program and keeps
-  its settings and its running state: a running service keeps running on the new
-  program, and a stopped service stays stopped. A registration that is broken or
-  stopped is therefore re-pointed at the new program by an update, but it serves
-  nothing until its program is restored and it is started explicitly (`Start
-  service`, or `hfdesk service start`). A broken registration whose instance
-  still runs is the exception: the update keeps that instance running on the new
-  program, and the report names the address it serves.
-- **The tray companion.** Every settled registration offers **Work as tray
-  companion** in the launch dialog, and a successful installation restarts
-  the host as exactly that companion. A companion runs without a server of
-  its own — it binds no address, so the companion and the service can never
-  serve one address — and because it serves nothing it can run the service
-  actions itself, including starting the service. Its tray menu is the
-  root described above: **Open HFDesk** (the web UI of the
-  registered address, enabled while the service serves it), **Logs**, the
-  **Service** submenu with the status line and exactly one group of
-  actions — the install item beside a proven absence, the lifecycle items
-  beside a proven registration — and, after a separator, **Exit**, which
-  closes only the companion and leaves the service running. The **Open
-  HFDesk** item appears only beside a proven registration and hides beside a
-  proven absence and an unsettled or unreadable read. Its **Logs** window is
-  the same window the desktop app opens: on every show it probes the
-  registered address and loads the live log page while the service answers
-  it, and otherwise keeps the same frame with the centre replaced — the
-  address that did not answer with **Try again**, the **Service ▾** control
-  with the actions of the state, and the tail of the service log (from the
-  registered log directory, see
-  [Where the state lives](#where-the-state-lives)) in the same table as the
-  live log.
-- **The dialog** is a Windows task dialog, which needs the common controls
-  version 6 that the embedded application manifest declares. A locally built
-  binary without that resource still works: it falls back to message boxes that
-  map Yes, No and Cancel onto the actions in their text. The stopped service
-  needs two boxes for its four answers — the first picks the desktop mode, a
-  service action or no action, and a stray Enter selects the desktop mode, the
-  answer that changes nothing on the machine — while every other state keeps
-  its single box. **Honest limitation (decided 23.11.2026):** that simplified
-  three-answer fallback offers no tray-companion choice — Windows gives a
-  message box no fourth button — so **Work as tray companion** appears only
-  in the full task dialog.
+Install service… asks for confirmation first: a headline question — **Install
+HFDesk as a Windows service?** — and exactly two short fact lines: it starts at
+boot and keeps running after this window closes, and its data is separate (named
+by the directory it will own). When the program sits on a removable or network
+drive, one honest line sits between them: Windows may start the service before
+that drive is ready. The action requires the console program in the folder of
+the desktop program — the program paired with this desktop program, the same
+name with the `hfdesk-desktop` prefix replaced by `hfdesk` — and installs the
+service from that folder. A desktop program whose name carries a version has no
+other candidate: a missing pair is reported in a notice that leads with one
+short line — the missing file and that the service needs it — then what the
+program is for and the folder it is expected in, and offers **Download and
+install now** to fetch exactly that console program from the official release of
+this name.
+
+The offer exists only for that versioned name; the release lookup accepts either
+spelling of that version (with or without its `v`, in any case), while another
+version or another program never matches; the transfer runs behind a progress
+dialog with **Cancel**, the file is verified against an authoritative checksum
+of that same release (the asset digest of the release API or its
+`checksums.txt`) before it is placed, a cancelled or failed transfer leaves no
+file of its own, never touches a file it did not place, and reports the reason
+beside the manual steps, and after a verified download the very same service
+action continues through the usual confirmation and administrator prompt. The
+manual route is one of the visible actions of the notice — **Open the release
+page** beside the download, and pressing it opens that release page in the
+browser — while the pairing rule and the raw cause of a failed lookup stay in
+the folded **Details**; and when no download can be offered (a build whose name
+carries no release version, a release page that could not be reached, a release
+that publishes no verified file), the notice states that reason in one line and
+offers **Try again** where the download button would be, so the button never
+disappears without a way back. The log file of this launch is opened from the
+notice with one action instead of being named as text, and a release without an
+authoritative checksum is never offered at all.
+
+The same precheck runs for an update before it is handed to the helper — both
+from the choice dialog of a launch that finds a registration and from the
+registered-service dialog of the tray — where the notice names the action it
+continues (its note line says update, not install) and a declined notice or a
+failed download ends the choice without elevation. A start needs no console
+program of its own: it runs the executable the registration already names, so it
+never opens the notice; the elevated helper keeps its own late check as the last
+resort. So a new desktop program never registers the console program of another
+release and the version the report names is the version the registration runs.
+
+A desktop program without a version — a local build such as `hfdesk-desktop.exe`
+— keeps the fallbacks: `hfdesk.exe` next, then exactly one `hfdesk*.exe` of a
+release in the folder, with the notice offering manual instructions only.
+Install the service from any folder, including the profile of a user: the
+service account needs read and execute access to the program, and the
+installation gives it exactly that on its own program and the route to it before
+anything is registered. If the machine refuses that access, the installation
+refuses too — before the registration is written — and names the fix: move the
+HFDesk pair into a folder the service account can read, then run the
+installation again from an elevated shell.
+
+Windows shows its standard administrator prompt, the elevated helper installs
+the service, starts it and verifies that it runs — that the server on the
+registered address answers as HFDesk, with the health document of the instance,
+or a `401` that carries the `Basic realm="HFDesk"` challenge — and reports the
+result in a message box. A desktop release also passes the version of that
+release as the expected version, and its report names a version only when the
+started instance reported it; a local desktop build names no release and claims
+none. PE candidates are checked for complete mandatory executable headers and
+sections without running them; Windows host and guest-machine support, not the
+helper's process architecture, decides known architecture incompatibility.
+
+If Windows cannot answer that support query, the candidate is not rejected on
+that basis alone. When updating a running service, access preflight uses its
+actual LocalService token and Windows `AccessCheck`; if that token cannot be
+obtained, access remains unknown rather than being inferred from a partial SDDL
+model. A declined prompt or a missing console program changes nothing and leaves
+the desktop app running.
+
+A first install starts and verifies the service through the same SCM handle that
+created its registration. A mismatching health version or failed readiness check
+stops and removes that registration only after the service process and unchanged
+command line are still proven to belong to this attempt; the service-owned data
+is never removed. If the process or registration has changed, or its state
+cannot be read, the helper does not reopen the name and risk stopping or
+deleting another installation: it keeps the registration and reports that
+cleanup could not be proven.
+
+A proven cleanup says that the desktop app can be started normally again. A
+registration already present at the first-install boundary is left untouched and
+reported as a conflict.
+
+#### The Logs window
+
+One window — titled `HFDesk - Logs` — covers the desktop app and the tray
+companion alike, and one frame covers both of its states. While the address it
+knows answers (the desktop app's own server, or the registered address of the
+service), it shows the live page of that server: the icon and the version, the
+facts strip, and the log of the instance in a table with level and search
+filters.
+
+The header carries the tray's service section as one **Service ▾** control: a
+status dot and the line `Service: not installed`, `Service: stopped`,
+`Service: starting`, `Service: running`, `Service: stopping` or
+`Service: failed`, and a menu of **Install service…**, **Start service**, **Stop
+service**, **Update service** and **Delete service…**. The state stays on the
+trigger and is not repeated inside the menu. The items follow the tray's rules:
+a proven absence offers only the installation, a registration whose program is
+gone offers **Update service** and no start, a failed one offers the start
+beside that update, a transition shows its items disabled, and a read that
+proves nothing shows no control at all.
+
+Every action runs the exact flow of the matching tray item — the same
+confirmations, the same administrator prompt, the same handover and the same
+reports — and the host's single service-action guard refuses a second service
+action while one is in flight, whichever surface or item started it. The desktop
+app's own window binds the same five actions. In a plain browser only an action
+the server itself performs has an executor: where none of the available actions
+has one, the line stays a static chip without a menu, while an installation the
+host can perform is still offered from the menu — a desktop host's page with no
+service installed shows **Install service…** — and the service's own page, whose
+server cannot install, keeps the chip.
+
+When that address does not answer (or names none), the window keeps the same
+frame and replaces only the centre: the same header with the icon, the version
+and the **Service ▾** control, the same facts strip, and the same log panel. The
+banner states the address that did not answer as a fact (never a link) with
+**Try again** to re-read the live page; the strip states the registered address,
+the unknown job count, and the path of the service log file, whose folder and
+file open with the two toolbar actions. The panel shows the tail of that same
+file — at most 200 lines, read from at most the last 64 KiB — in the same table
+as the live log (time, level, component, message and attributes), with the last
+line count and those bounds stated beside it; a line the service wrote that is
+not a log record keeps its text. A file that does not exist yet, cannot be read
+or is empty states its one-line reason in the panel, and a status that could not
+be read shows no service control instead of inventing one.
+
+#### Handover
+
+Once the helper is started, the desktop app stops its own server through the
+graceful shutdown and ends. The helper starts the service only after that
+process has exited, so the desktop app and the service never bind the same
+address.
+
+The desktop authorizes the service installation only for persistence that
+completed: a final history write that fails — or does not finish inside the
+handover budget — blocks the handover and with it the installation, by design.
+The strictness includes persistence: the jobs data itself is saved, yet a final
+write that cannot be confirmed still ends the attempt as a failure instead of
+authorizing the installation.
+
+#### Separate data
+
+The service keeps its own data under `%ProgramData%\HFDesk` — its own config
+file, jobs, history and cache. The settings, jobs and models of the desktop app
+are **not** migrated and do not appear in the service.
+
+#### Startup detection
+
+A launch that finds a registration — and no desktop app of its own already
+running — asks before anything serves: it starts no server of its own and
+publishes no state, except when one of two answers continues the launch. **Work
+in desktop mode** — only for a positively confirmed stopped service, where it is
+the default button — continues the launch exactly like a launch without a
+registration — and it is honored only after the service state is read again when
+the answer is taken: the dialog is modal, so a service that is no longer
+positively stopped at that re-read ends the launch with a notice instead of
+binding the address the service now needs. **Work as tray companion** is offered
+in every settled state, directly in front of **Cancel** and never the default
+button, and continues the launch as the tray companion described below.
+
+Every other answer ends the launch before anything serves. The gate never starts
+the service and never changes the registration.
+
+The dialog has one layout per state, and the companion choice joins each of
+them:
+
+| Registered state | Buttons |
+|---|---|
+| running (also a broken registration whose instance still runs) | **Open HFDesk** / **Update service** / **Work as tray companion** / **Cancel** |
+| stopped | **Work in desktop mode** (default) / **Start service** / **Update service** / **Work as tray companion** / **Cancel** |
+| failed, or broken without a running instance | **Start service** / **Update service** / **Work as tray companion** / **Cancel** |
+
+A service that reports `starting` or `stopping` is not asked about: the launch
+waits for the state to settle and then asks about the state it reached — a
+service that came up offers **Open HFDesk**, a service that stopped offers
+**Work in desktop mode** as its default answer next to **Start service**. A
+service that is still starting or stopping when the wait ends is reported with a
+short notice that the launch changes nothing, and the launch starts no server of
+its own.
+
+The gate never treats `failed` or `broken` as a positively confirmed stopped
+service: those states never offer **Work in desktop mode** (a broken
+registration whose instance still runs offers **Open HFDesk** instead of **Start
+service**), while **Work as tray companion** is the one answer every settled
+state shares — it starts nothing and binds no address. Returning to desktop mode
+after a failed first installation is covered by the normal cleanup path of that
+installation, which removes the registration it created when the machine had
+none before; when a registration remains after the attempt, remove it with
+`hfdesk service uninstall` from an elevated shell, and the next launch starts
+the desktop app normally.
+
+A registration that cannot be read is not a machine without one: an installed
+service may be running and bind the address this launch would bind. The launch
+starts no server, publishes no state and reports the failure with a notice that
+names `hfdesk service status` from an elevated shell and asks the user to start
+the desktop app again.
+
+**Work in desktop mode** continues the launch as a normal desktop app: it starts
+the server of this app, never starts the service and never changes the
+registration, so a stopped service stays stopped. **Open HFDesk** opens the
+registered address, **Start service** starts the registered service, **Cancel**
+changes nothing, and **Work as tray companion** continues the launch as the tray
+companion below: a tray icon and a window with no server of their own, so the
+registered service keeps the address alone. **Update service** re-registers the
+service from the folder of the new desktop program and keeps its settings and
+its running state: a running service keeps running on the new program, and a
+stopped service stays stopped.
+
+A registration that is broken or stopped is therefore re-pointed at the new
+program by an update, but it serves nothing until its program is restored and it
+is started explicitly (`Start service`, or `hfdesk service start`). A broken
+registration whose instance still runs is the exception: the update keeps that
+instance running on the new program, and the report names the address it serves.
+
+#### The tray companion
+
+Every settled registration offers **Work as tray companion** in the launch
+dialog, and a successful installation restarts the host as exactly that
+companion. A companion runs without a server of its own — it binds no address,
+so the companion and the service can never serve one address — and because it
+serves nothing it can run the service actions itself, including starting the
+service. Its tray menu is the root described above: **Open HFDesk** (the web UI
+of the registered address, enabled while the service serves it), **Logs**, the
+**Service** submenu with the status line and exactly one group of actions — the
+install item beside a proven absence, the lifecycle items beside a proven
+registration — and, after a separator, **Exit**, which closes only the companion
+and leaves the service running.
+
+The **Open HFDesk** item appears only beside a proven registration and hides
+beside a proven absence and an unsettled or unreadable read. Its **Logs** window
+is the same window the desktop app opens: on every show it probes the registered
+address and loads the live log page while the service answers it, and otherwise
+keeps the same frame with the centre replaced — the address that did not answer
+with **Try again**, the **Service ▾** control with the actions of the state, and
+the tail of the service log (from the registered log directory, see [Where the
+state lives](#where-the-state-lives)) in the same table as the live log.
+
+#### The dialog
+
+The dialog is a Windows task dialog, which needs the common controls version 6
+that the embedded application manifest declares. A locally built binary without
+that resource still works: it falls back to message boxes that map Yes, No and
+Cancel onto the actions in their text. The stopped service needs two boxes for
+its four answers — the first picks the desktop mode, a service action or no
+action, and a stray Enter selects the desktop mode, the answer that changes
+nothing on the machine — while every other state keeps its single box. **Honest
+limitation (decided 23.11.2026):** that simplified three-answer fallback offers
+no tray-companion choice — Windows gives a message box no fourth button — so
+**Work as tray companion** appears only in the full task dialog.
+
+#### Portability and logs
+
+The desktop app writes a rotating log to
+`%LocalAppData%\HFDesk\logs\hfdesk.log`, shown live in **Logs**. Both builds
+accept `--log-level` (`debug`, `info`, `warn`, `error`; default `info`) and
+`--log-file`. The only file the desktop app downloads is the missing paired
+console program, from its own official release, on request and after checksum
+verification.
 
 ### The identity of a machine-wide instance
 
@@ -1444,9 +1478,9 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   reported active for a moment — so "runs" means the instance itself answers:
   the probe asks `/api/health` and accepts only a `200` that carries the health
   document of HFDesk (`status` `ok` and a version) or a `401` that carries the
-  Basic-auth challenge of the instance (`Basic realm="HFDesk"`), and it sends
-  no credential, so a foreign program that happens to listen on the port is not
-  mistaken for the restarted instance. The probe does not follow redirects: a
+  `Basic realm="HFDesk"` challenge, and it sends no credential, so a foreign
+  program that happens to listen on the port is not mistaken for the restarted
+  instance. The probe does not follow redirects: a
   `3xx` answer is returned as it is and rejected, so a foreign server cannot
   point the probe at the health document of a real HFDesk on another address.
   Once resolved, the probe targets the instance's listen address directly on
@@ -1463,8 +1497,8 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   that claim is acknowledged on Windows: the version claim opens the file at
   the executable's path, so an image that was renamed away while another file
   took its old path lies outside what it can see, and an identity the
-  platform cannot prove withholds the claim instead of guessing. A
-  Basic-auth challenge proves readiness without a version, and a local
+  platform cannot prove withholds the claim instead of guessing. A `401`
+  challenge proves readiness without a version, and a local
   `dev` build asks readiness without a release expectation.
   A first desktop install must pass the service-owned readiness check before it
   reports success. An instance that was stopped, failed, or absent is **not**

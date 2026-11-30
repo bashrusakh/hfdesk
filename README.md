@@ -55,6 +55,7 @@ automatically. Common options:
 | `--token hf_xxx` | Pass a Hugging Face token. |
 | `--cache-dir /mnt/ssd/huggingface` | Choose the cache root. |
 | `--local-dir /mnt/models` | Write real `owner/model` folders instead of the cache layout. |
+| `--log-level`, `--log-file` | Set log verbosity or write a rotating log file. |
 
 ## A quick tour
 
@@ -196,50 +197,18 @@ The storage fields the API reports are described in
 
 ### Windows desktop app
 
-The two Windows files are the same program with the same configuration and
-options: the console binary for terminals, scripts, and services, and the
-desktop binary for everyday use. The desktop build is a GUI program and never
-opens a console window. Keep the pair together — installing the Windows service
-from the desktop app needs the console program of the same release in the same
-folder.
+Windows ships a console binary for terminals, scripts and services, and a
+desktop app for everyday use. Pick one in [Install](#install); the desktop app
+needs the console program of the same release beside it to install the service.
 
-A left click on the tray icon opens **Logs**, which shows server status, active
-jobs, and live log records — or an honest failure state with actions when the
-address does not answer. The tray menu offers **Open HFDesk**, **Logs**, a
-**Service** submenu with the service state and **Install service…**, **Start
-service**, **Stop service**, **Update service**, **Delete service**, and **Quit
-HFDesk**.
+The desktop app lives in the tray. A left click opens **Logs** — server status,
+active jobs and live records, with actions when the server does not answer —
+and the menu opens HFDesk and offers **Install service…** (it asks first, then
+requests administrator rights), the service actions, and **Quit HFDesk**.
 
-**Install service…** asks first, then requests administrator rights. The service
-is a second HFDesk with separate data under `%ProgramData%\HFDesk`, so the
-desktop app's settings, jobs, and models are not shared. Full behavior is in
-[docs/SERVICE.md](docs/SERVICE.md#the-windows-desktop-host).
-
-**Tray companion.** With the service installed, the desktop app can sit in the
-tray beside it without running its own server, and it comes back in that mode
-after a service installation.
-
-**Portability.** HFDesk stays portable: the only file it can download is the
-missing paired console program, from its own official release, on request and
-after checksum verification.
-
-**Requirements.** The Logs window needs the
-[Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/);
-when it is missing, HFDesk says so, and the server, tray icon, and web UI all
-keep working. A second launch detects the running instance and opens its web UI
-instead of starting another server.
-
-The desktop app writes a rotating log to
-`%LocalAppData%\HFDesk\logs\hfdesk.log`, shown live in the Logs window. Both
-builds accept the logging options:
-
-```bash
-hfdesk --log-level debug
-hfdesk --log-file /var/log/hfdesk.log
-```
-
-`--log-level` sets the minimum level (`debug`, `info`, `warn`, `error`;
-default `info`); `--log-file` writes a rotating log file.
+The Logs window needs the [Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Without it HFDesk says so, and the server, tray icon and web UI keep working.
+Details: [docs/SERVICE.md](docs/SERVICE.md#the-windows-desktop-host).
 
 ### As a background service
 
@@ -269,8 +238,8 @@ logs, upgrades, and platform notes.
 
 ### Docker
 
-Use this for a NAS or home server. One volume holds everything you need to
-keep: settings, jobs, history and the cache all live under `/data`.
+Use this for a NAS or home server. Settings, jobs, history and the cache live
+under `/data`, so one volume keeps all of it:
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -278,7 +247,8 @@ docker run --rm -p 8080:8080 \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
-Run as your own user:
+To own the files, run as your user. `PUID` and `PGID` set the UID/GID (default
+`1000`); `UMASK` sets the file creation mask (default `022`):
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -287,95 +257,39 @@ docker run --rm -p 8080:8080 \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
-`PUID` and `PGID` set the UID/GID the app runs as (default `1000`); `UMASK`
-sets the file creation mask (default `022`).
-
-For a non-root container, pass `--user` (Kubernetes: `runAsUser` /
-`runAsGroup`, `allowPrivilegeEscalation: false`); the entrypoint execs the app
-directly:
-
-```bash
-docker run --rm --user 568:568 --read-only --cap-drop=ALL \
-  --security-opt=no-new-privileges -p 8080:8080 \
-  -v hfdesk-data:/data \
-  ghcr.io/bashrusakh/hfdesk:latest
-```
-
-`/data` must be writable by that UID/GID; non-root startup never repairs
-permissions. The cache root inside the image is `/data/.cache/huggingface`, so
-mount the volume at `/data` when you upgrade.
-
-| Symptom | Fix |
-|---|---|
-| The bind directory appeared somewhere unexpected | `-v ./hfdesk-data:/data` is relative to where you run Docker, and a bare `-v hfdesk-data:/data` is a named volume. `"$PWD/hfdesk-data"` makes the path absolute but follows your working directory; use the intended absolute path. A remote daemon (`DOCKER_HOST` or a context) resolves the path on the daemon host. |
-| Permission denied on the data directory | `sudo chown -R 1026:100 "$PWD/hfdesk-data"`, with your PUID/PGID and host source. For a `--user` run, use that UID/GID instead — the entrypoint ignores PUID/PGID then. With `docker-compose.yml`, use its `1000:1000` default and the directory next to the file. |
-
-Full notes: [docs/DOCKER.md](docs/DOCKER.md).
+For a non-root container, pass `--user`; `/data` must be writable by that
+UID/GID. Bind paths, upgrades and troubleshooting: [docs/DOCKER.md](docs/DOCKER.md).
 
 ### Reverse proxy
 
-Use this when HFDesk sits behind nginx or Nginx Proxy Manager. The UI keeps jobs
-live over `/api/ws`; after three consecutive failed attempts the connection
-status shows `Live updates unavailable — reverse-proxy setup` (or `Offline` when
-the health check fails) and retries every three seconds. Two rules:
+Use this when HFDesk sits behind a proxy or TLS terminator. The dashboard keeps
+jobs live over `/api/ws`: the proxy must speak HTTP/1.1, forward `Upgrade` and
+`Connection`, and pass the browser's `Host` through unchanged.
 
-- **Upgrade over HTTP/1.1.** The proxy's connection to HFDesk must be HTTP/1.1,
-  with the hop-by-hop `Upgrade` and `Connection` headers forwarded.
-- **Pass the browser's `Host` through.** For the `/api/ws` handshake, an empty
-  `Origin` (native clients) or an exact host-and-port match with `Host` is
-  allowed; anything else is `403`. The HTTP API uses a separate CORS policy,
-  and there is no origin allowlist to configure.
+HFDesk accepts the handshake only when the browser's `Origin` matches `Host`,
+host and port; a rewritten `Host` gets `403` and the connection status shows
+`Live updates unavailable — reverse-proxy setup`. The HTTP API is separate.
 
-Add the `map` in `http` and the `location` block in `server`:
+An nginx example (the `map` goes in `http`, the `location` in `server`):
 
 ```nginx
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
 }
-```
 
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_http_version 1.1;
-    proxy_set_header Host $http_host;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection $connection_upgrade;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
+server {
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+    }
 }
 ```
 
-`$http_host` is the raw `Host` header and keeps the browser's port; `$host` drops
-it and the origin check then rejects the upgrade.
-
-On Nginx Proxy Manager, enable **Websockets Support** on the proxy host. NPM
-2.17.1 and later forward the browser's `Host`, including a non-standard port;
-2.16 and earlier forward `$host`, so a public URL with a port needs 2.17.1 or
-later.
-
-Verify through the proxy. Replace the scheme and both host occurrences with the
-public URL the browser uses — `http://` for an HTTP-only proxy, `https://`
-behind TLS:
-
-```bash
-curl -i --http1.1 --max-time 3 \
-  -H 'Connection: Upgrade' \
-  -H 'Upgrade: websocket' \
-  -H 'Sec-WebSocket-Version: 13' \
-  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-  -H 'Origin: https://hfdesk.example.com' \
-  https://hfdesk.example.com/api/ws
-```
-
-| Result | Meaning |
-|---|---|
-| `101` | Upgrade forwarded. curl keeps the socket open and ends with the expected `curl: (28)` timeout. |
-| `400` | Upgrade headers were not forwarded, or `Sec-WebSocket-*` was stripped. |
-| `403` | `Origin` and `Host` disagree, usually because `Host` was rewritten. |
-
-Full notes: [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md).
+Details and verification: [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md).
 
 ## Build from source
 

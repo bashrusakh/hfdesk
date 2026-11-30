@@ -1,5 +1,8 @@
 # Changelog
 
+User-visible changes, newest first. Long-form notes live in
+[`docs/releases`](docs/releases/README.md).
+
 ## [Unreleased]
 
 ## [1.3.0] - 2026-11-25

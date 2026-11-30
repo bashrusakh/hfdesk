@@ -2,7 +2,27 @@
 
 HFDesk exposes a local JSON API under `/api`. The web UI uses this API directly.
 
-## Error Format
+All endpoints are relative to `/api` on the dashboard's address. Requests and responses are JSON unless an endpoint says otherwise. There is no authentication setting; anyone who can reach the port can use the API (see the README's network warning).
+
+## Contents
+
+- [Error format](#error-format)
+- [Health](#health)
+- [Runtime and logs](#runtime-and-logs)
+- [Search](#search)
+- [Analyze](#analyze)
+- [Community](#community)
+- [README](#readme)
+- [Plan](#plan)
+- [Download](#download)
+- [Jobs](#jobs)
+- [Settings](#settings)
+- [Cache](#cache)
+- [Mirror](#mirror)
+- [History and disk](#history-and-disk)
+- [WebSocket](#websocket)
+
+## Error format
 
 Errors return JSON with a legacy flat `error` string and a structured `error_detail` object:
 
@@ -40,7 +60,7 @@ Returns server status, version, timestamp, and the effective configured Hugging 
 when no custom endpoint is configured, never ends with a trailing slash, and
 preserves any configured path prefix (for example `https://mirror.example/hf`).
 
-## Runtime and Logs
+## Runtime and logs
 
 ```http
 GET /api/runtime
@@ -2226,7 +2246,7 @@ an error; `deleted`/`deletedSize` count only repositories actually removed, and
 verification, when requested) completed without error. The canonical
 classification is in `pkg/hfdownloader/doc.go`.
 
-## History and Disk
+## History and disk
 
 ```http
 GET /api/history
