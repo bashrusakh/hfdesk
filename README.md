@@ -297,8 +297,11 @@ sudo chown -R 1026:100 /mnt/user/appdata/hfdesk
 ## Reverse proxy
 
 The UI keeps job state live over a WebSocket at `/api/ws`. Behind a reverse
-proxy or TLS terminator, normal HTTP requests can work while the socket stays
-stuck on "Connecting..." or "Reconnecting...". Two things must be right:
+proxy or TLS terminator, normal HTTP requests can work while the WebSocket
+keeps failing: after three consecutive failed socket attempts the header shows
+`Live updates unavailable — reverse-proxy setup` (or `Offline` if HFDesk is
+unreachable), while the socket keeps retrying in the background. Two things
+must be right:
 
 - **Upgrade over HTTP/1.1.** `/api/ws` is a real WebSocket upgrade. TLS and
   the client-side HTTP version are terminated at the proxy; its connection to
