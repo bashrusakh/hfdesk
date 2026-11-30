@@ -229,6 +229,17 @@ a {
   animation: none;
 }
 
+.status-text a {
+  color: var(--color-primary);
+  margin-left: 4px;
+  text-decoration: none;
+  transition: text-decoration 0.15s;
+}
+
+.status-text a:hover {
+  text-decoration: underline;
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }
