@@ -234,11 +234,6 @@ a {
   color: var(--color-primary-hover);
   margin-left: 4px;
   text-decoration: underline;
-  transition: text-decoration 0.15s;
-}
-
-.status-text a:hover {
-  text-decoration: underline;
 }
 
 @keyframes pulse {
