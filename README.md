@@ -378,9 +378,6 @@ correctly. curl keeps the upgraded socket open, so it ends at `--max-time` with
   forward `Connection`/`Upgrade` or stripped the `Sec-WebSocket-*` headers.
 - `403 Forbidden` — the request's `Origin` host and port did not match the
   `Host` HFDesk received, usually because the proxy rewrote `Host`.
-- `401 Unauthorized` — HFDesk's optional basic auth is enabled. Add
-  `-u user:password` to the curl command; the auth middleware also wraps
-  `/api/ws`.
 
 ## Documentation
 
