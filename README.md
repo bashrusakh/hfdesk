@@ -270,10 +270,10 @@ resolved against the caller's working directory; older engines require an
 absolute path. A relative host path must start with `.` (for example
 `./hfdesk-data`, `../hfdesk-data` or `.`), while a bare
 `-v hfdesk-data:/data` is a named volume. The bind-mount example uses
-`"$PWD/hfdesk-data"` because that works on every engine and from any
-directory. The `$PWD` examples assume an interactive shell; a service manager,
-cron job, or CI runner should pass an absolute host path instead, because
-`PWD` may be unset and expand to `/hfdesk-data`. `docker compose` resolves a
+`"$PWD/hfdesk-data"` because the shell expands it to an absolute path, so it
+works on every engine and from any directory. `$PWD` is the shell's current
+directory; use an absolute path when a service manager, cron job or CI runner
+does not expand it or may start elsewhere. `docker compose` resolves a
 relative `./` source against the compose file's directory, independent of the
 caller's working directory, which is why `docker-compose.yml` keeps
 `./hfdesk-data:/data`.
@@ -302,9 +302,10 @@ mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 ```
 
 If an existing bind-mounted data directory was written by a different UID,
-fix ownership once. The command below uses the preceding `docker run`
-example's UID/GID and host source, so run it from the directory used for that
-command:
+fix ownership once. The command below uses the UID/GID and host source from
+the bind-mount `docker run` example above, so run it from the directory used
+for that command. If you changed PUID/PGID or the host source, use your values
+in the command and confirm that directory is the bind source before running:
 
 ```bash
 sudo chown -R 1026:100 "$PWD/hfdesk-data"

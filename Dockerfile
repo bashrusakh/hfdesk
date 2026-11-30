@@ -16,7 +16,9 @@
 #     -e PUID=1026 -e PGID=100 -e UMASK=002 \
 #     -v "$PWD/hfdesk-data":/data \
 #     hfdesk
-#   ("$PWD" is for an interactive shell; a service manager, cron or CI should pass an absolute path.)
+#   ("$PWD" is the shell's current directory; use an absolute path when a
+#   service manager, cron job or CI runner does not expand it or may start
+#   elsewhere.)
 #
 # Run as an arbitrary UID without using the image user (non-root/k8s):
 #   docker run --rm --user 568:568 -p 8080:8080 \
