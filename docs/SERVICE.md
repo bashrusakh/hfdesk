@@ -261,9 +261,11 @@ persists it into the service-owned config file.
 
 HFDesk has no configurable authentication: no supported flag, config file key,
 environment variable or Settings API field enables one. The dashboard trusts
-anyone who can reach its listen address. Keep it on loopback for local use, and
-put an authenticating proxy in front before exposing it; a same-machine browser
-page may still reach a loopback service. See [Network exposure](#network-exposure).
+anyone who can reach its listen address. Keep it on loopback for local use. To
+expose it, put an authenticating proxy in front and make the instance reachable
+only through that proxy — a proxy does not protect a port that clients can
+still reach directly. A same-machine browser page may still reach a loopback
+service. See [Network exposure](#network-exposure).
 
 The readiness probe still accepts a `401` carrying the `Basic realm="HFDesk"`
 challenge as a compatibility case; it is not a supported authentication mode.
@@ -684,8 +686,8 @@ installation holds the loaded configuration against these proofs:
   the supervisor reported before the write;
 - a restarted instance is proven to be the new one: the supervisor reports
   the unit running with the registered program, the argv of the live main
-  process parses as the canonical `service run` vector, that very process
-  answers the readiness probe at its effective listen address — the HFDesk
+  process parses as the canonical `service run` vector, the instance's effective
+  listen address answers the readiness probe — the HFDesk
   health document, or a `401` that carries the `Basic realm="HFDesk"`
   challenge, asked directly on the machine, without a credential and without
   following redirects — the version is compared only when the response supplies

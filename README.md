@@ -233,7 +233,8 @@ hfdesk service install --listen 0.0.0.0:8080
 > also be able to send such requests to a loopback service, so loopback binding
 > does not fully protect cached models. An interactive `hfdesk` listens on every
 > interface by default; a service listens on loopback. Expose either one beyond
-> your own machine only on a trusted network, or behind a proxy that authenticates.
+> your own machine only on a trusted network, or behind an authenticating proxy,
+> with the instance reachable only through that proxy.
 
 See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths, credentials,
 logs, upgrades, and platform notes.
