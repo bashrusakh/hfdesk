@@ -117,14 +117,15 @@ never describe different programs.
 
 `--user` is the default on Linux and macOS. Windows registers machine-wide
 services only; `--user` is rejected there instead of silently falling back to a
-machine-wide root. A user-scope and a system-scope instance never share a state
-root.
+machine-wide root. By default a user-scope and a system-scope instance have
+separate state roots; both accept `--state-dir`, so choose distinct custom
+roots.
 
 ## Where the state lives
 
 | Scope | Config file | State root (jobs, history, mirror targets) | Log dir |
 |---|---|---|---|
-| user (Linux/macOS) | `<user config dir>/HFDesk/service/hfdesk.json` | `<user config dir>/HFDesk/service` | `<user config dir>/HFDesk/service/logs` |
+| user (Linux/macOS) | `<user config dir>/service/hfdesk.json` | `<user config dir>/service` | `<user config dir>/service/logs` |
 | system (Linux/macOS) | `/etc/hfdesk/hfdesk.json` | `/var/lib/hfdesk` | `/var/log/hfdesk` |
 | Windows (machine) | `%ProgramData%\HFDesk\hfdesk.json` | `%ProgramData%\HFDesk` | `%ProgramData%\HFDesk\logs` |
 
@@ -431,7 +432,8 @@ installation grants exactly that on its own program and the route to it before
 anything is registered. If the machine refuses that access, the installation
 refuses before writing the registration and names the fix. Windows shows its
 standard administrator prompt; the elevated helper installs the service, starts
-it, verifies that the server answers as HFDesk — the health document, or a
+it, verifies that the service is running and that its listen address answers
+the readiness check — the health document, or a
 `401` with the `Basic realm="HFDesk"` challenge — and reports the result. A
 declined prompt or a missing console program changes nothing and leaves the
 desktop app running.
@@ -552,8 +554,8 @@ fails.
 
 **A running instance is verified after the restart.** The installation
 requires the supervisor to confirm the restart and, where the platform uses a
-readiness probe, the instance to pass readiness at its effective listen
-address: the HFDesk health document, or a `401` with the
+readiness probe, the effective listen address to pass the readiness probe: the
+HFDesk health document, or a `401` with the
 `Basic realm="HFDesk"` challenge, asked directly on the machine without a
 credential and without following redirects. Linux additionally checks the
 loaded state and command and waits for readiness; Windows compares the running

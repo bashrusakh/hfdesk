@@ -214,7 +214,7 @@ root architecture config) or a nested `quantization_config` object in
 | Quantized field | Meaning |
 |---|---|
 | `method`, `method_description` | Literal quant method and its description. |
-| `bits` | Model-wide width only when uniform and exactly representable; otherwise `0`. Fractional or out-of-range declarations stay in `metadata`, not rounded. |
+| `bits` | Declared width when uniform and exactly representable; otherwise `0`. It is model-wide only when `excluded_modules` is absent or empty. Fractional or out-of-range declarations stay in `metadata`, not rounded. |
 | `bits_per_weight` | EXL2 effective precision, copied from the config; nominal `bits` is never presented as it. |
 | `head_bits`, `expert_bits_min`, `expert_bits_max` | Declared head/expert widths. |
 | `mixed_precision` | True only for observed conflicting widths; exclusions alone are not mixed. |
@@ -320,7 +320,7 @@ POST /api/plan
 | `localDir`, `localRepo` | Destination override and folder-name override where supported. |
 | `dryRun` | Return the plan instead of admitting a job. |
 
-`repo` is required and must be `owner/name`-shaped. `POST /api/plan` and `POST /api/download` share the same boundary validation and order.
+`repo` is required and must be `owner/name`-shaped. `routeKey` is checked at different points: `/api/plan` checks it before the strict-file, branch-variant and shard-range gates, while a real `/api/download` resolves it inside job creation after those gates and the append-filter gate. A request that fails several gates can therefore report `Invalid routeKey` on `/api/plan` but another gate's error on `/api/download`; for example, an invalid `routeKey` plus a path-shaped filter with `appendFilterSubdir` answers `invalid_append_filter_subdir` on a real download.
 
 | Case | Result |
 |---|---|
@@ -352,7 +352,7 @@ Notices never change files, totals, or the download outcome; a real job reports 
 
 `filters` require a match: if no non-excluded path matches (or dataset membership selects data), the request returns `400 no_filter_match`. Retained companion/metadata files alone never make a filtered request succeed.
 
-`appendFilterSubdir` prefixes only plan items carrying a destination subdir (the GGUF/LFS shapes) with `<winning-filter>/repository-relative-path`; ordinary files, dataset rows, and the HF snapshot path stay repository-relative. A path-shaped filter (`/`, `\`, `./`, trailing separator, `.`/`..`) with this flag returns `400 invalid_append_filter_subdir` before Hub contact. The flag participates in job identity; filter order is part of identity when the flag is true.
+`appendFilterSubdir` affects a real download's flat or friendly-view destinations: eligible files land under `<winning-filter>/repository-relative-path`; ordinary files, dataset rows, and the HF snapshot path stay repository-relative, and `/api/plan` responses remain repository-relative on every surface. A path-shaped filter (`/`, `\`, `./`, trailing separator, `.`/`..`) with this flag returns `400 invalid_append_filter_subdir` before Hub contact. The flag participates in job identity; filter order is part of identity when the flag is true.
 
 `shardRanges` narrows a filtered selection to comma-separated inclusive `N` or `N-M` spans of 1-based shard positions. It requires explicit filters or a shorthand-derived selection. Files named `<prefix>-NNNNN-of-MMMMM.<ext>` are grouped per family and indexed in written-number order; non-shard files are unaffected. A malformed expression, zero/negative index, reversed span, or ranges without a selection returns `400 invalid_shard_ranges` before Hub contact. Ranges only narrow; a selection with no remaining files returns `no_filter_match`. Diagnostics ride `notices` (whole expression narrowed nothing, or specific spans selected nothing; at most five spans named).
 
@@ -566,9 +566,9 @@ Repositories from independent local scans count each published physical file onc
 | Selection field | Meaning |
 |---|---|
 | `locations[]` | Locations with `id`, `source`, `path`, and optional `warning`. |
-| `groups[]` | Groups with `id`, `label`, `kind`, optional `quant`, and optional `warning`. |
+| `locations[].groups[]` | Groups with `id`, `label`, `kind`, optional `quant`, and optional `warning`. |
 | `kind` | `llm` or `vision_encoder`; vision encoders have no `quant`, use `mmproj-` ids, and never merge with weight groups. |
-| `members[]` | Exact member files with `path`, `size`, `versions`, `linkOnly`, and optional `message`. |
+| `locations[].groups[].members[]` | Exact member files with `path`, `size`, `versions`, `linkOnly`, and optional `message`. |
 | `canDelete`, `deleteReason` | Capability/display only, not authorization. |
 
 The `members[]` body for `DELETE /api/cache-selection` is copied from this response.
