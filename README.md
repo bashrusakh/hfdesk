@@ -323,6 +323,9 @@ a workaround.
 **Nginx Proxy Manager (NPM).** Edit the proxy host, enable **Websockets
 Support**, and save. With NPM 2.17.1 and later, the default `Host` forwarding
 passes the browser's `Host`, including a non-standard port, through to HFDesk.
+NPM 2.17.0 works with its shipped `nginx.conf`; a carried-over or custom
+`nginx.conf` without the port-preserving `$forward_host` map fails on a
+non-standard port, so use 2.17.1 or later to avoid carrying the map yourself.
 NPM 2.16 and earlier forwards `$host`, which drops the port; if the public URL
 uses a non-standard port, upgrade NPM to 2.17.1 or later. An Advanced-tab
 `proxy_set_header Host` override does not help there: NPM renders Advanced
@@ -338,7 +341,7 @@ map $http_upgrade $connection_upgrade {
 }
 ```
 
-In the `server` (or `location`) block:
+In the `server` block:
 
 ```nginx
 location / {
