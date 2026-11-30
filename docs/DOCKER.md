@@ -70,7 +70,7 @@ Docker resolves the path on the daemon host, not on the machine running the CLI.
 
 ## Compose
 
-The repository ships `docker-compose.yml`. It mounts `./hfdesk-data:/data` next
+The repository ships [`docker-compose.yml`](../docker-compose.yml). It mounts `./hfdesk-data:/data` next
 to the compose file and sets `PUID`/`PGID` to `1000:1000`. Start it with:
 
 ```bash

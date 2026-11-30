@@ -59,7 +59,6 @@ Read relevant Markdown before changing behavior:
 - Service mode reference: `docs/SERVICE.md`
 - Contribution and commit conventions: `CONTRIBUTING.md`
 - Release history and user-visible changes: `CHANGELOG.md`
-- Current project notes: `TODO.md`
 - PR expectations: `.github/PULL_REQUEST_TEMPLATE.md`
 
 When changing API request/response shape, update `docs/API.md`. When changing
@@ -421,5 +420,4 @@ Follow `CONTRIBUTING.md`:
 ## Recent changes
 
 - High-level release notes: `CHANGELOG.md`
-- Current working notes: `TODO.md`
 - Recent commits: `git log --oneline -10`

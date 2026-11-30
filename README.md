@@ -57,6 +57,18 @@ automatically. Common options:
 | `--local-dir /mnt/models` | Write real `owner/model` folders instead of the cache layout. |
 | `--log-level`, `--log-file` | Set log verbosity or write a rotating log file. |
 
+### Docker
+
+The image is `ghcr.io/bashrusakh/hfdesk:latest`. One volume keeps settings, jobs, history and the cache under `/data`:
+
+```bash
+docker run --rm -p 8080:8080 \
+  -v hfdesk-data:/data \
+  ghcr.io/bashrusakh/hfdesk:latest
+```
+
+`PUID`/`PGID` set the UID/GID (default `1000`); `UMASK` sets the file mask (default `022`). The shipped [docker-compose.yml](docker-compose.yml) does this. The dashboard has no authentication — read the [exposure warning](#as-a-background-service). Full reference: [docs/DOCKER.md](docs/DOCKER.md).
+
 ## A quick tour
 
 Three habits run through the app: look before you download, never lose a
@@ -198,16 +210,14 @@ The storage fields the API reports are described in
 ### Windows desktop app
 
 Windows ships a console binary for terminals, scripts and services, and a
-desktop app for everyday use. Pick one in [Install](#install); the desktop app
+desktop app for everyday use; pick one in [Install](#install). The desktop app
 needs the console program of the same release beside it to install the service.
 
-The desktop app lives in the tray. A left click opens **Logs** — server status,
-active jobs and live records, with actions when the server does not answer —
-and the menu offers **Open HFDesk**, **Install service…** (it asks first, then
-requests administrator rights), the service actions, and **Quit HFDesk**.
-
-The Logs window needs the [Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
-Without it HFDesk says so, and the server, tray icon and web UI keep working.
+The desktop app lives in the tray: a left click opens **Logs** (server status,
+active jobs and live records), and the menu offers **Open HFDesk**, **Install
+service…**, the service actions and **Quit HFDesk**. **Logs** needs the
+[Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/);
+without it HFDesk says so and the server, tray icon and web UI keep working.
 Details: [docs/SERVICE.md](docs/SERVICE.md#the-windows-desktop-host).
 
 ### As a background service
@@ -227,77 +237,17 @@ hfdesk service install --listen 0.0.0.0:8080
 ```
 
 > [!WARNING]
-> The dashboard has no authentication: no supported flag, config key or
-> setting enables one. Anyone who can reach the port can use it, including
-> deleting cached models. A web page open in a browser on the same machine may
-> also be able to send such requests to a loopback service, so loopback binding
-> does not fully protect cached models. An interactive `hfdesk` listens on every
-> interface by default; a service listens on loopback. Expose either one beyond
-> your own machine only on a trusted network, or behind an authenticating proxy,
-> with the instance reachable only through that proxy.
+> The dashboard has no authentication: anyone who can reach the port can use it, including deleting cached models. Keep it on loopback or behind an authenticating proxy, and make the instance reachable only through that proxy; a same-machine browser page may still reach loopback.
 
 See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths, credentials,
 logs, upgrades, and platform notes.
 
-### Docker
-
-Use this for a NAS or home server. Settings, jobs, history and the cache live
-under `/data`, so one volume keeps all of it:
-
-```bash
-docker run --rm -p 8080:8080 \
-  -v hfdesk-data:/data \
-  ghcr.io/bashrusakh/hfdesk:latest
-```
-
-The container publishes on every interface, and the dashboard has no
-authentication; read [the exposure warning](#as-a-background-service) before
-exposing it.
-
-To own the files, run as your user. `PUID` and `PGID` set the UID/GID (default
-`1000`); `UMASK` sets the file creation mask (default `022`):
-
-```bash
-docker run --rm -p 8080:8080 \
-  -e PUID=1026 -e PGID=100 -e UMASK=002 \
-  -v "$PWD/hfdesk-data":/data \
-  ghcr.io/bashrusakh/hfdesk:latest
-```
-
-For a non-root container, pass `--user`; `/data` must be writable by that
-UID/GID. Bind paths, upgrades and troubleshooting: [docs/DOCKER.md](docs/DOCKER.md).
-
 ### Reverse proxy
 
-Use this when HFDesk sits behind a proxy or TLS terminator. The dashboard keeps
-jobs live over `/api/ws`: the proxy must speak HTTP/1.1, forward `Upgrade` and
-`Connection`, and pass the browser's `Host` through unchanged.
-
-HFDesk accepts the handshake only when the browser's `Origin` matches `Host`,
-host and port; a rewritten `Host` gets `403`; the connection status then shows
-`Live updates unavailable — reverse-proxy setup` when the health check succeeds,
-or `Offline` when it fails. The HTTP API is separate.
-
-An nginx example (the `map` goes in `http`, the `location` in `server`):
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-server {
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $http_host;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-    }
-}
-```
-
-Details and verification: [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md).
+Point the proxy at HFDesk and keep the browser's `Host`: the `/api/ws`
+handshake is accepted only when the browser's `Origin` matches the forwarded
+`Host` (host and port), otherwise it is refused with `403`. The proxy must use
+HTTP/1.1 and forward `Upgrade` and `Connection`.
 
 ## Build from source
 
@@ -346,7 +296,6 @@ window, and the app explains how to rebuild it correctly.
 - [docs/API.md](docs/API.md) — the local JSON API reference
 - [docs/SERVICE.md](docs/SERVICE.md) — service mode reference
 - [docs/DOCKER.md](docs/DOCKER.md) — Docker reference
-- [docs/REVERSE-PROXY.md](docs/REVERSE-PROXY.md) — reverse proxy reference
 - [pkg/hfdownloader/doc.go](pkg/hfdownloader/doc.go) — downloader and cache
   correctness contract
 - [CHANGELOG.md](CHANGELOG.md) — release history, with long-form notes in
