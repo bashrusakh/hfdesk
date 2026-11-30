@@ -3,6 +3,8 @@
 The [README](../README.md#docker) has the short version; this page is the full
 reference.
 
+The dashboard has no authentication; see the [exposure warning](../README.md#as-a-background-service).
+
 ## What lives under `/data`
 
 The image keeps its default writable paths under one root, so a single volume

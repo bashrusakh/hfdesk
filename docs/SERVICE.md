@@ -1204,7 +1204,9 @@ The desktop app writes a rotating log to
 accept `--log-level` (`debug`, `info`, `warn`, `error`; default `info`) and
 `--log-file`. The only file the desktop app downloads is the missing paired
 console program, from its own official release, on request and after checksum
-verification.
+verification. The **Logs** window needs the Microsoft Edge WebView2 Evergreen
+runtime; when it is missing, HFDesk reports the reason and the server, tray icon
+and web UI keep working.
 
 ### The identity of a machine-wide instance
 

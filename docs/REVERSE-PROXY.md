@@ -64,7 +64,7 @@ curl -i --http1.1 --max-time 3 \
 | Symptom | Cause | Fix |
 |---|---|---|
 | The connection status says `Live updates unavailable — reverse-proxy setup` while the API works | The WebSocket upgrade is not reaching HFDesk. | Use HTTP/1.1 and forward `Upgrade` and `Connection`. |
-| `403` on a standard port | The proxy rewrote `Host`, or `$host` replaced the browser's value. | Pass the browser's `Host`, for example with `$http_host`. |
+| `403` on a standard port | The proxy rewrote `Host`. | Pass the browser's `Host`, for example with `$http_host`. |
 | `403` on a non-standard port | `$host` dropped the port. | Pass `Host` unchanged, for example with `$http_host`. |
 | `400` during the handshake | The proxy stripped the WebSocket headers. | Forward `Sec-WebSocket-*` unchanged. |
 | The connection status says `Offline` | The health check failed: no answer or a non-2xx response. | Fix the proxy path or upstream address, not only the socket. |

@@ -249,6 +249,10 @@ docker run --rm -p 8080:8080 \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
+The container publishes on every interface, and the dashboard has no
+authentication; read [the exposure warning](#as-a-background-service) before
+exposing it.
+
 To own the files, run as your user. `PUID` and `PGID` set the UID/GID (default
 `1000`); `UMASK` sets the file creation mask (default `022`):
 
