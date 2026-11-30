@@ -2265,7 +2265,11 @@ job `hubDir`, not legacy job `outputDir` (R).
 GET /api/ws
 ```
 
-Messages use:
+The UI opens a WebSocket to the same host and port it was served from, deriving
+`ws://` or `wss://` from the page URL. The endpoint is an HTTP upgrade; there is
+no second WebSocket port or setting.
+
+Each server message is one JSON object:
 
 ```json
 {
@@ -2274,8 +2278,26 @@ Messages use:
 }
 ```
 
-Known message types:
+The server sends exactly two message types:
 
-- `job_update`
-- `event`
-- `status`
+- `init` — sent once per connection after the upgrade. `data.jobs` is the
+  current job list and `data.version` is a fixed string (`"1.0.1"` today):
+
+  ```json
+  {
+    "type": "init",
+    "data": {
+      "jobs": [],
+      "version": "1.0.1"
+    }
+  }
+  ```
+
+- `job_update` — a job changed; `data` is the full job object. It is the only
+  type broadcast after the initial state.
+
+Clients do not send commands over this socket; incoming messages are read and
+discarded, so it is server-to-client only.
+
+Behind a reverse proxy or TLS terminator, preserve `Host` and forward the
+WebSocket upgrade headers; see [Reverse proxy](../README.md#reverse-proxy).

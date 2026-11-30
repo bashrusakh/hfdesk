@@ -294,6 +294,91 @@ If an existing volume was written by a different UID, fix ownership once:
 sudo chown -R 1026:100 /mnt/user/appdata/hfdesk
 ```
 
+## Reverse proxy
+
+The UI keeps job state live over a WebSocket at `/api/ws`. Behind a reverse
+proxy or TLS terminator, normal HTTP requests can work while the socket stays
+stuck on "Connecting..." or "Reconnecting...". Two things must be right:
+
+- **Upgrade over HTTP/1.1.** `/api/ws` is a real WebSocket upgrade. TLS and
+  the client-side HTTP version are terminated at the proxy; its connection to
+  HFDesk must be HTTP/1.1, and it must forward the hop-by-hop `Upgrade` and
+  `Connection` headers. A proxy that drops those headers leaves the UI retrying
+  even though the rest of the API works.
+- **Pass the browser's `Host` through.** HFDesk allows an empty `Origin`
+  (native clients) or an `Origin` whose host and port exactly match the request
+  `Host`; anything else is rejected with `403 Forbidden`. A proxy that rewrites
+  `Host` to `127.0.0.1:8080` fails the handshake even with WebSockets support
+  enabled.
+
+There is no origin allowlist to configure today. The internal `AllowedOrigins`
+field (used by the WebSocket check and the CORS middleware) is not set by any
+config-file key, environment variable, or Settings API field, and nothing in
+the server assigns it outside tests. Adding the public domain to a list is not
+a workaround.
+
+**Nginx Proxy Manager (NPM).** Edit the proxy host, enable **Websockets
+Support**, and save. With NPM 2.17.1 and later, the default `Host` forwarding
+passes the browser's `Host`, including a non-standard port, through to HFDesk.
+NPM 2.16 and earlier forwards `$host`, which drops the port; if the public URL
+uses a non-standard port, upgrade NPM to 2.17.1 or later. An Advanced-tab
+`proxy_set_header Host` override does not help there: NPM renders Advanced
+at server level, and its generated `location /` sets `Host` itself, so nginx
+does not inherit the override.
+
+**nginx.** In the `http` block:
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+```
+
+In the `server` (or `location`) block:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`$http_host` is the raw `Host` header, so it keeps the browser's port. When the
+browser's `Host` carries a port, `$host` drops it and the `Origin` check above
+then rejects the upgrade.
+
+**Verify.** Run this through the proxy, not against `localhost`; both
+`hfdesk.example.com` occurrences must be the public host and port the browser
+uses:
+
+```bash
+curl -i --http1.1 --max-time 3 \
+  -H 'Connection: Upgrade' \
+  -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  -H 'Origin: https://hfdesk.example.com' \
+  https://hfdesk.example.com/api/ws
+```
+
+`HTTP/1.1 101 Switching Protocols` means the proxy is forwarding the upgrade
+correctly. curl keeps the upgraded socket open, so it ends at `--max-time` with
+`curl: (28)`; that timeout after the `101` is expected.
+
+- `400 Bad Request` — HFDesk did not receive a valid upgrade; the proxy did not
+  forward `Connection`/`Upgrade` or stripped the `Sec-WebSocket-*` headers.
+- `403 Forbidden` — the request's `Origin` host and port did not match the
+  `Host` HFDesk received, usually because the proxy rewrote `Host`.
+- `401 Unauthorized` — HFDesk's optional basic auth is enabled. Add
+  `-u user:password` to the curl command; the auth middleware also wraps
+  `/api/ws`.
+
 ## Documentation
 
 - [docs/API.md](docs/API.md) — HTTP API reference
