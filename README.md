@@ -267,8 +267,8 @@ docker run --rm -p 8080:8080 \
 
 Docker Engine 23 and later accept a relative host path in `docker run -v`,
 resolved against the caller's working directory; older engines require an
-absolute path. A relative host path must start with `./` or `..`:
-`-v ./hfdesk-data:/data` is a bind mount, while a bare
+absolute path. A relative host path must start with `.` (for example
+`./hfdesk-data`, `../hfdesk-data` or `.`), while a bare
 `-v hfdesk-data:/data` is a named volume. The bind-mount example uses
 `"$PWD/hfdesk-data"` because that works on every engine and from any
 directory. The `$PWD` examples assume an interactive shell; a service manager,
@@ -302,16 +302,16 @@ mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 ```
 
 If an existing bind-mounted data directory was written by a different UID,
-fix ownership once. Replace `<PUID>:<PGID>` with the UID/GID the container runs
-as — `1026:100` in the `docker run` example above, or the PUID/PGID set in
-`docker-compose.yml`, whose shipped default is `1000:1000` — and replace
-`/path/to/hfdesk-data` with the actual host source of the `/data` bind mount,
-for example `"$PWD/hfdesk-data"` if you are in the directory used for
-`docker run`:
+fix ownership once. The command below uses the preceding `docker run`
+example's UID/GID and host source, so run it from the directory used for that
+command:
 
 ```bash
-sudo chown -R <PUID>:<PGID> /path/to/hfdesk-data
+sudo chown -R 1026:100 "$PWD/hfdesk-data"
 ```
+
+With `docker-compose.yml`, use the PUID/PGID set there (shipped default
+`1000:1000`) and the `hfdesk-data` directory next to the compose file instead.
 
 ## Documentation
 
