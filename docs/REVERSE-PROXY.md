@@ -23,7 +23,10 @@ The proxy must speak HTTP/1.1 to HFDesk, forward the hop-by-hop `Upgrade` and
 `Connection` headers, and pass the browser's `Host` unchanged. `$host` drops a
 non-standard port and turns a valid origin into `403`; `$http_host` keeps it.
 
-The HTTP API uses a separate CORS policy.
+The HTTP API uses a separate CORS policy: with an empty `AllowedOrigins`, the CORS
+middleware reflects any `Origin`, and the API has no authentication. Where the
+browser allows the request, a cross-origin page can therefore read API responses
+even though the WebSocket handshake is rejected.
 
 Browsers do not enforce CORS on a WebSocket, so without the handshake check any
 page the user visits could open a socket to a localhost-bound HFDesk and read

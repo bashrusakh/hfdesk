@@ -229,9 +229,11 @@ hfdesk service install --listen 0.0.0.0:8080
 > [!WARNING]
 > The dashboard has no authentication: no supported flag, config key or
 > setting enables one. Anyone who can reach the port can use it, including
-> deleting cached models. An interactive `hfdesk` listens on every interface
-> by default; a service listens on loopback. Expose either one beyond your
-> own machine only on a trusted network, or behind a proxy that authenticates.
+> deleting cached models. A web page open in a browser on the same machine may
+> also be able to send such requests to a loopback service, so loopback binding
+> does not fully protect cached models. An interactive `hfdesk` listens on every
+> interface by default; a service listens on loopback. Expose either one beyond
+> your own machine only on a trusted network, or behind a proxy that authenticates.
 
 See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths, credentials,
 logs, upgrades, and platform notes.
@@ -267,8 +269,9 @@ jobs live over `/api/ws`: the proxy must speak HTTP/1.1, forward `Upgrade` and
 `Connection`, and pass the browser's `Host` through unchanged.
 
 HFDesk accepts the handshake only when the browser's `Origin` matches `Host`,
-host and port; a rewritten `Host` gets `403` and the connection status shows
-`Live updates unavailable — reverse-proxy setup`. The HTTP API is separate.
+host and port; a rewritten `Host` gets `403`; the connection status then shows
+`Live updates unavailable — reverse-proxy setup` when the health check succeeds,
+or `Offline` when it fails. The HTTP API is separate.
 
 An nginx example (the `map` goes in `http`, the `location` in `server`):
 

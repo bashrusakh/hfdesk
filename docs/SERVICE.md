@@ -261,8 +261,9 @@ persists it into the service-owned config file.
 
 HFDesk has no configurable authentication: no supported flag, config file key,
 environment variable or Settings API field enables one. The dashboard trusts
-anyone who can reach its listen address; keep it on loopback or put an
-authenticating proxy in front. See [Network exposure](#network-exposure).
+anyone who can reach its listen address. Keep it on loopback for local use, and
+put an authenticating proxy in front before exposing it; a same-machine browser
+page may still reach a loopback service. See [Network exposure](#network-exposure).
 
 The readiness probe still accepts a `401` carrying the `Basic realm="HFDesk"`
 challenge as a compatibility case; it is not a supported authentication mode.
@@ -687,13 +688,14 @@ installation holds the loaded configuration against these proofs:
   answers the readiness probe at its effective listen address — the HFDesk
   health document, or a `401` that carries the `Basic realm="HFDesk"`
   challenge, asked directly on the machine, without a credential and without
-  following redirects — the instance reports the expected version when the
-  build version is known, and
+  following redirects — the version is compared only when the response supplies
+  one and the build version is known, and
   the main process after the restart is a different process than the one
   snapshotted before it.
 
-The Linux path proves the identity of the executed inode itself and survives
-an image that was renamed away while another file took its old path.
+The Linux version stamp reads the executed inode through `/proc/self/exe`, so
+it survives an image that was renamed away while another file took its old
+path.
 
 A failure of any proof restores the previous registration: the saved unit
 bytes are written back and read back, the supervisor reloads them, and the
@@ -1492,9 +1494,9 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   change permissions.
 - **A running instance is restarted.** An instance that runs, or is starting, is
   stopped and started again on the new program. The update requires the
-  supervisor to report it running and the instance to pass readiness; program
-  identity is checked separately as far as the platform can observe it. How that
-  is proven differs by platform.
+  supervisor to confirm the restart and, where the platform uses a readiness
+  probe, the instance to pass readiness; program identity is checked separately
+  as far as the platform can observe it. How that is proven differs by platform.
 - **macOS follows launchd.** On macOS the restart is the manager's own
   stop/start lifecycle: the graceful stop completes, launchd loads and starts
   the new property list, and the report follows what launchd accepted — without
@@ -1505,10 +1507,11 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   succeed only if readiness passes; it reports the running state and configured
   program path without claiming image identity. A known health-version mismatch
   fails independently.
-- **Linux waits for readiness.** On Linux no process image is read: the
-  installation asks systemd for the state and the `ExecStart` of the loaded
-  unit, and it waits for the restarted instance to answer at its effective
-  listen address with the same readiness probe the Windows handler uses. A
+- **Linux waits for readiness.** On Linux no executable image is read for
+  restart identity: the installation asks systemd for the state and the
+  `ExecStart` of the loaded unit, and it waits for the restarted instance to
+  answer at its effective listen address with the same readiness probe the
+  Windows handler uses. A
   static `--listen` value is taken from the unit; when its source is a dynamic
   systemd expression, HFDesk reads the service `MainPID` and that process's
   actual command line, then parses the service arguments to find the listen
@@ -1519,11 +1522,12 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   active for a moment — so "runs" means the instance itself answers: the probe
   asks `/api/health` and accepts only a `200` that carries the health document
   of HFDesk (`status` `ok` and a version) or a `401` that carries the
-  `Basic realm="HFDesk"` challenge, and it sends no credential, so a foreign
-  program that happens to listen on the port is not mistaken for the restarted
-  instance. The probe does not follow redirects: a `3xx` answer is returned as
-  it is and rejected, so a foreign server cannot point the probe at the health
-  document of a real HFDesk on another address. Once resolved, the probe targets
+  `Basic realm="HFDesk"` challenge, and it sends no credential. A `401`
+  challenge is a compatible response, not proof of identity: a foreign listener
+  that returns the same `Basic realm="HFDesk"` header would be indistinguishable
+  on that path. The probe does not follow redirects: a `3xx` answer is returned
+  as it is and rejected, so a foreign server cannot point the probe at the
+  health document of a real HFDesk on another address. Once resolved, the probe targets
   the instance's listen address directly on the same machine and never through a
   proxy configured in the environment, so an ambient proxy cannot fail a healthy
   instance.
@@ -1543,13 +1547,14 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   challenge proves readiness without a version, and a local `dev` build asks
   readiness without a release expectation.
 - **The remaining running-state rules.** A first desktop install must pass the
-  service-owned readiness check before it reports success. An instance that was
-  stopped, failed, or absent is **not** started by the CLI:
+  service-owned readiness check before it reports success. On Linux and Windows,
+  an instance that was stopped, failed, or absent is **not** started by the CLI:
   `hfdesk service install` never starts a service that was not running, and
-  starting stays an explicit `service start`. A registration that is `broken`
-  follows the running fact and not the state: an instance the supervisor still
-  runs is restarted on the new program like any other running one, and a broken
-  registration whose instance is gone is not started.
+  starting stays an explicit `service start`. A macOS first installation is the
+  exception: `RunAtLoad` starts the instance it registers. A registration that
+  is `broken` follows the running fact and not the state: an instance the
+  supervisor still runs is restarted on the new program like any other running
+  one, and a broken registration whose instance is gone is not started.
 - **A failure says what it restored.** A failure before the registration is
   written leaves a running instance untouched. A failure after the registration
   was written restores the previous registration: its configuration is written
