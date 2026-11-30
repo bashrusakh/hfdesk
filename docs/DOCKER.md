@@ -50,13 +50,14 @@ Parent-relative sources such as `-v ../hfdesk-data:/data` require Docker Engine
 | `.` | Binds the caller's working directory itself. |
 | `hfdesk-data` | Creates or reuses a named volume, not a host directory. |
 | `../hfdesk-data` | Binds a parent directory; needs Engine 28.2 or later. |
-| `"$PWD/hfdesk-data"` | Expands to an absolute path and works on every engine and from every directory. |
+| `"$PWD/hfdesk-data"` | Expands to an absolute path on the client. With a local daemon it works on every engine; the directory it binds is still the caller's working directory. With a remote daemon the path is resolved on the daemon host. |
 
 `$PWD` is the shell's current directory. A service manager, cron job, or CI
 runner that does not expand it, or that starts elsewhere, needs a literal
 absolute path. `docker compose` is different again: it resolves a relative `./`
 source against the directory of the compose file, not the caller's working
-directory.
+directory. With a remote daemon (`DOCKER_HOST` or another Docker context),
+Docker resolves the path on the daemon host, not on the machine running the CLI.
 
 ## Compose
 
@@ -71,21 +72,23 @@ docker compose up -d
 
 The cache root moved to `/data/.cache/huggingface`. Mount your volume at
 `/data` (recommended), so settings, jobs, history, and the cache persist
-together, or seed the volume from an old host cache:
+together, or seed the volume from an old host cache. Copy the contents, not the
+directory: if the destination already exists, `mv` would nest the old cache as
+`huggingface/huggingface`.
 
 ```bash
-mkdir -p /path/to/your/data/.cache
-mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
+mkdir -p /path/to/your/data/.cache/huggingface
+cp -a ~/.cache/huggingface/. /path/to/your/data/.cache/huggingface/
 ```
 
 If an existing bind-mounted data directory was written by a different UID, fix
-ownership once. The command below uses the UID/GID and host source from the
-bind-mount `docker run` example in the README, so run it from the directory used
-for that command. If you changed `PUID`/`PGID` or the host source, use your
-values and confirm that directory is the bind source before running:
+ownership once. Use the UID/GID the container actually runs as: `PUID`/`PGID`
+for a normal start, or the `--user` UID/GID when you pass `--user` (the
+entrypoint ignores `PUID`/`PGID` then). Replace the UID/GID and the path with
+your values:
 
 ```bash
-sudo chown -R 1026:100 "$PWD/hfdesk-data"
+sudo chown -R <uid>:<gid> /path/to/your/hfdesk-data
 ```
 
 With `docker-compose.yml`, use the `PUID`/`PGID` set there (shipped default
@@ -107,6 +110,6 @@ build with neither source fails instead of producing an unversioned binary.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Data is not persisted | The container has no volume at `/data`, or it uses a different named volume. | Mount one volume at `/data`. |
-| Permission denied under `/data` | A bind-mounted directory is owned by another UID, or a `--user` run cannot write it. | `sudo chown -R <PUID>:<PGID> <host-source>`; non-root startup never repairs permissions. |
-| The bind directory appeared somewhere unexpected | A `docker run` relative source is resolved from the caller's working directory. | Use `"$PWD/hfdesk-data"` in `docker run`, or `./hfdesk-data` in compose. |
-| The old cache is ignored | The cache root is `/data/.cache/huggingface`. | Mount the volume at `/data`, or move the host cache into `.cache/huggingface`. |
+| Permission denied under `/data` | A bind-mounted directory is owned by another UID, or a `--user` run cannot write it. | For a `--user` run, `sudo chown -R <user-uid>:<user-gid> <host-source>`; otherwise use `<PUID>:<PGID>`. Non-root startup never repairs permissions. |
+| The bind directory appeared somewhere unexpected | A `docker run` relative source is resolved from the caller's working directory, and a remote daemon resolves it on the daemon host. | Start Docker from the directory you mean, and use the intended absolute path instead of `$PWD`; compose resolves `./hfdesk-data` next to the compose file. |
+| The old cache is ignored | The cache root is `/data/.cache/huggingface`. | Mount the volume at `/data`, or copy the host cache into `.cache/huggingface` as shown in [Upgrading](#upgrading). |

@@ -6,21 +6,28 @@ behind them.
 ## What the UI does when the socket fails
 
 After three consecutive failed socket attempts, the connection status shows
-`Live updates unavailable — reverse-proxy setup`, or `Offline` when
-`/api/health` does not answer either. The UI retries every three seconds, and
-the in-app link points at the README's reverse-proxy section.
+`Live updates unavailable — reverse-proxy setup`, or `Offline` when the health
+check fails — no answer, or any non-2xx response. The check runs once, at that
+third failure; the socket keeps retrying every three seconds, so the status can
+stay `Offline` until a socket connects. The in-app link points at the README's
+reverse-proxy section.
 
 ## The origin check
 
-A request with no `Origin` header is allowed; this covers native clients such as
-curl and websocat. Same-origin means the `Origin` host and port exactly match the
-request's `Host`. Anything else is rejected with `403 Forbidden`.
+This rule applies to the `/api/ws` handshake. A request with no `Origin` header
+is allowed; this covers native clients such as curl and websocat. Same-origin
+means the `Origin` host and port exactly match the request's `Host`. Anything
+else is rejected with `403 Forbidden`.
 
-`AllowedOrigins` exists inside the server and is consulted by the WebSocket check
-and the CORS middleware, but no config-file key, environment variable, or
-Settings API field sets it. There is no allowlist to add a domain to.
+The HTTP API uses a separate CORS policy: with an empty `AllowedOrigins`,
+`corsMiddleware` reflects any `Origin` in `Access-Control-Allow-Origin` and does
+not return `403`.
 
-The check is necessary because browsers do not enforce CORS on a WebSocket.
+`AllowedOrigins` exists inside the server and is consulted by both policies, but
+no config-file key, environment variable, or Settings API field sets it. There is
+no allowlist to add a domain to.
+
+The WebSocket check is necessary because browsers do not enforce CORS on a WebSocket.
 Without it, any page the user visits could open a socket to a localhost-bound
 HFDesk and read job state — cross-site WebSocket hijacking.
 
@@ -61,8 +68,9 @@ level, and its generated `location /` sets `Host` itself.
 
 ## Verifying by hand
 
-Run this through the proxy, not against localhost. Replace both
-`hfdesk.example.com` occurrences with the public host and port the browser uses:
+Run this through the proxy, not against localhost. Replace the scheme and both
+`hfdesk.example.com` occurrences with the public URL the browser uses —
+`http://` for an HTTP-only proxy, `https://` behind TLS:
 
 ```bash
 curl -i --http1.1 --max-time 3 \
@@ -89,5 +97,5 @@ curl -i --http1.1 --max-time 3 \
 | `403` on a standard port | The proxy rewrote `Host`, or `$host` replaced the browser's value. | Pass the browser's `Host`, for example with `$http_host`. |
 | `403` only on a non-standard port | NPM 2.16, or a custom map, drops the port. | Use NPM 2.17.1 or later with its shipped `nginx.conf`. |
 | `400` during the handshake | The proxy stripped the WebSocket headers. | Forward `Sec-WebSocket-*` unchanged. |
-| The connection status says `Offline` | `/api/health` does not answer either. | Fix the proxy path or upstream address, not only the socket. |
+| The connection status says `Offline` | The health check failed: no answer or a non-2xx response. | Fix the proxy path or upstream address, not only the socket. |
 | nginx will not start after an NPM upgrade | A carried-over 2.16 `nginx.conf` lacks the `$forward_host` map. | Replace it with the shipped file or add the map. |

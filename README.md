@@ -251,10 +251,21 @@ hfdesk service install
 hfdesk service status
 ```
 
-A service installation binds loopback by default (`127.0.0.1:8080`); use
-`hfdesk service install --listen 0.0.0.0:8080` to expose the dashboard
-deliberately. See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths,
-credentials, logs, upgrades, and platform notes.
+A service installation binds loopback by default (`127.0.0.1:8080`).
+
+```bash
+hfdesk service install --listen 0.0.0.0:8080
+```
+
+> [!WARNING]
+> The dashboard has no authentication: no supported flag, config key or
+> setting enables one. Anyone who can reach the port can use it, including
+> deleting cached models. An interactive `hfdesk` listens on every interface
+> by default; a service listens on loopback. Expose either one beyond your
+> own machine only on a trusted network, or behind a proxy that authenticates.
+
+See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths, credentials,
+logs, upgrades, and platform notes.
 
 ### Docker
 
@@ -296,8 +307,8 @@ mount the volume at `/data` when you upgrade.
 
 | Symptom | Fix |
 |---|---|
-| The bind directory appeared somewhere unexpected | `-v ./hfdesk-data:/data` is relative to where you run Docker, and a bare `-v hfdesk-data:/data` is a named volume. Use `"$PWD/hfdesk-data"`, which works on every engine and from any directory. |
-| Permission denied on the data directory | `sudo chown -R 1026:100 "$PWD/hfdesk-data"`, with your PUID/PGID and host source. With `docker-compose.yml`, use its `1000:1000` default and the directory next to the file. |
+| The bind directory appeared somewhere unexpected | `-v ./hfdesk-data:/data` is relative to where you run Docker, and a bare `-v hfdesk-data:/data` is a named volume. `"$PWD/hfdesk-data"` makes the path absolute but follows your working directory; use the intended absolute path. A remote daemon (`DOCKER_HOST` or a context) resolves the path on the daemon host. |
+| Permission denied on the data directory | `sudo chown -R 1026:100 "$PWD/hfdesk-data"`, with your PUID/PGID and host source. For a `--user` run, use that UID/GID instead — the entrypoint ignores PUID/PGID then. With `docker-compose.yml`, use its `1000:1000` default and the directory next to the file. |
 
 Full notes: [docs/DOCKER.md](docs/DOCKER.md).
 
@@ -306,13 +317,14 @@ Full notes: [docs/DOCKER.md](docs/DOCKER.md).
 Use this when HFDesk sits behind nginx or Nginx Proxy Manager. The UI keeps jobs
 live over `/api/ws`; after three consecutive failed attempts the connection
 status shows `Live updates unavailable — reverse-proxy setup` (or `Offline` when
-`/api/health` does not answer) and retries every three seconds. Two rules:
+the health check fails) and retries every three seconds. Two rules:
 
 - **Upgrade over HTTP/1.1.** The proxy's connection to HFDesk must be HTTP/1.1,
   with the hop-by-hop `Upgrade` and `Connection` headers forwarded.
-- **Pass the browser's `Host` through.** An empty `Origin` (native clients) or
-  an exact host-and-port match with `Host` is allowed; anything else is `403`.
-  There is no origin allowlist to add your domain to.
+- **Pass the browser's `Host` through.** For the `/api/ws` handshake, an empty
+  `Origin` (native clients) or an exact host-and-port match with `Host` is
+  allowed; anything else is `403`. The HTTP API uses a separate CORS policy,
+  and there is no origin allowlist to configure.
 
 Add the `map` in `http` and the `location` block in `server`:
 
@@ -343,8 +355,9 @@ On Nginx Proxy Manager, enable **Websockets Support** on the proxy host. NPM
 2.16 and earlier forward `$host`, so a public URL with a port needs 2.17.1 or
 later.
 
-Verify through the proxy, with both host occurrences set to the public host and
-port:
+Verify through the proxy. Replace the scheme and both host occurrences with the
+public URL the browser uses — `http://` for an HTTP-only proxy, `https://`
+behind TLS:
 
 ```bash
 curl -i --http1.1 --max-time 3 \
