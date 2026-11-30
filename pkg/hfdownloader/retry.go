@@ -4,7 +4,11 @@
 package hfdownloader
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,6 +40,83 @@ func FailFastStatus(code int) bool {
 	default:
 		return false
 	}
+}
+
+// retryNeedsFreshConnection reports whether the next retry must run on a
+// separate connection instead of the pooled one that carried the failed
+// attempt. A stalled body read, or a body that ends before its declared
+// Content-Length, can leave an integrated HTTP/2 connection looking healthy to
+// the transport even though it can no longer deliver this request's bytes; a
+// sibling stream can also keep that connection out of the idle pool, so
+// closing idle connections is not a guarantee. Callers therefore run such a
+// retry through freshRetryClient. An HTTP status error arrived over a working
+// connection, and nil carries no failure evidence; neither requires a new
+// connection.
+func retryNeedsFreshConnection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	var stallErr *StallError
+	if errors.As(err, &stallErr) {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// freshRetryClient returns a client whose transport is an independent clone of
+// the shared client's, for a retry that must not reuse the connection that
+// carried a failed attempt. Clone starts with an empty connection pool, so the
+// retry cannot attach to the suspect connection even while sibling streams keep
+// it active. Redirect policy, jar and timeout are copied so the whole retry
+// attempt — including /resolve/ redirects — runs on the fresh transport. A
+// custom non-*http.Transport RoundTripper cannot be cloned; nil is returned.
+func freshRetryClient(httpc *http.Client) *http.Client {
+	tr, ok := httpc.Transport.(*http.Transport)
+	if !ok {
+		downloadLog.Warn("cannot retry on a fresh connection: the HTTP client's transport is not an *http.Transport",
+			"transport", fmt.Sprintf("%T", httpc.Transport))
+		return nil
+	}
+	clone := tr.Clone()
+	if clone.TLSNextProto != nil {
+		// The copied handlers belong to the source transport's HTTP/2 pool;
+		// clearing them lets the clone configure its own protocol stack.
+		clone.TLSNextProto = nil
+	}
+	return &http.Client{
+		Transport:     clone,
+		CheckRedirect: httpc.CheckRedirect,
+		Jar:           httpc.Jar,
+		Timeout:       httpc.Timeout,
+	}
+}
+
+// retryFailureKind returns the stable failure vocabulary used by retry logs:
+// stall, connection, http, network, other.
+func retryFailureKind(err error) string {
+	if err == nil {
+		return "other"
+	}
+	var stallErr *StallError
+	if errors.As(err, &stallErr) {
+		return "stall"
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return "http"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "connection"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return "network"
+	}
+	return "other"
 }
 
 // RetryAfterFromResponse returns the wait a throttled response asks for,

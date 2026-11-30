@@ -1047,12 +1047,20 @@ retry-count ceiling limits retries after individual attempts return, and that
 ceiling does not bound the duration or bytes of a single request that keeps
 delivering data. `BackoffInitial` and `BackoffMax` default to 400ms and 10s. A
 `Retry-After` header or the Hub `RateLimit` header raises the wait to the larger
-server-requested time, capped at 5 minutes. `Settings.StallTimeout` aborts a
-body read that delivers no bytes for the configured duration and retries from
-the current on-disk offset; `"0"` disables it. `429` and all `5xx` responses are
-retryable; other `4xx` responses are terminal for that file, while `401`, `403`,
-and `404` fail the whole job. Optional verification `HEAD` metadata failures are
-ignored; the actual file request remains authoritative.
+server-requested time, capped at 5 minutes. `Settings.StallTimeout` defaults to
+20s: it aborts a body read that delivers no bytes for the configured duration
+and retries from the current on-disk offset; `"0"` disables it. A stall or
+truncated-body retry runs on a client whose transport is cloned from the shared
+client and starts with an empty connection pool, so the retry cannot reuse the
+pooled HTTP/2 connection even while sibling streams keep it active on the shared
+client. The retry client copies the shared client's redirect policy, jar and
+timeout, and the whole retry attempt — including the `/resolve/` redirect chain
+— runs on it. A custom (non-`*http.Transport`) round tripper cannot be cloned;
+that retry falls back to the shared client and logs a warning instead of
+claiming a fresh connection. `429` and all `5xx` responses are retryable;
+other `4xx` responses are terminal for that file, while `401`, `403`, and `404`
+fail the whole job. Optional verification `HEAD` metadata failures are ignored;
+the actual file request remains authoritative.
 
 # Concurrency
 

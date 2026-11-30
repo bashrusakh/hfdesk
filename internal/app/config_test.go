@@ -147,7 +147,7 @@ func TestBuildConfigRejectsInvalidStallTimeout(t *testing.T) {
 		if err == nil {
 			t.Fatalf("BuildConfig with stall timeout %q returned no error", value)
 		}
-		want := fmt.Sprintf("invalid --stall-timeout %q: expected a non-negative duration such as 60s or 0 to disable", value)
+		want := fmt.Sprintf("invalid --stall-timeout %q: expected a non-negative duration such as 20s or 0 to disable", value)
 		if err.Error() != want {
 			t.Errorf("error = %q, want %q", err.Error(), want)
 		}

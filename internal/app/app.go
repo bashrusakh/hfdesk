@@ -61,7 +61,7 @@ func RegisterFlags(fs *flag.FlagSet, o *Options) {
 	fs.StringVar(&o.CacheDir, "cache-dir", "", "Hugging Face cache directory")
 	fs.StringVar(&o.Token, "token", "", "Hugging Face token (also reads HF_TOKEN env)")
 	fs.StringVar(&o.LocalDir, "local-dir", "", "write real files into this directory instead of the HF cache layout")
-	fs.StringVar(&o.StallTimeout, "stall-timeout", "", "abort a stalled download read after this duration (e.g. 60s; 0 disables)")
+	fs.StringVar(&o.StallTimeout, "stall-timeout", "", "abort a stalled download read after this duration (e.g. 20s; 0 disables)")
 	fs.BoolVar(&o.OpenUI, "open", true, "open the web UI in the default browser")
 	fs.BoolVar(&o.NoOpen, "no-open", false, "do not open the web UI automatically")
 	fs.StringVar(&o.LogLevel, "log-level", "", "minimum log level: debug, info, warn or error (default info)")
@@ -98,7 +98,7 @@ func BuildConfig(o Options) (server.Config, error) {
 	if o.StallTimeout != "" {
 		d, err := time.ParseDuration(o.StallTimeout)
 		if err != nil || d < 0 {
-			return server.Config{}, fmt.Errorf("invalid --stall-timeout %q: expected a non-negative duration such as 60s or 0 to disable", o.StallTimeout)
+			return server.Config{}, fmt.Errorf("invalid --stall-timeout %q: expected a non-negative duration such as 20s or 0 to disable", o.StallTimeout)
 		}
 		cfg.StallTimeout = o.StallTimeout
 	}
