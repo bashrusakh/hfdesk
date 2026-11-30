@@ -258,12 +258,26 @@ Run as your own user (NAS/homelab):
 ```bash
 docker run --rm -p 8080:8080 \
   -e PUID=1026 -e PGID=100 -e UMASK=002 \
-  -v /mnt/user/appdata/hfdesk:/data \
+  -v "$PWD/hfdesk-data":/data \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
 - `PUID` / `PGID` — UID/GID the app runs as (default `1000`).
 - `UMASK` — file creation mask (default `022`).
+
+Docker Engine 23 and later accept a relative host path in `docker run -v`,
+resolved against the caller's working directory; older engines require an
+absolute path. A relative host path must start with `.`. On Engine 23 and
+later, `-v ./hfdesk-data:/data` and `-v .:/data` are bind mounts, while a bare
+`-v hfdesk-data:/data` is a named volume. Parent-relative sources such as
+`-v ../hfdesk-data:/data` require Docker Engine 28.2 or later. The bind-mount
+example uses `"$PWD/hfdesk-data"` because the shell expands it to an absolute
+path, so it works on every engine and from any directory. `$PWD` is the
+shell's current directory; use an absolute path when a service manager, cron
+job or CI runner does not expand it or may start elsewhere. `docker compose`
+resolves a relative `./` source against the compose file's directory,
+independent of the caller's working directory, which is why
+`docker-compose.yml` keeps `./hfdesk-data:/data`.
 
 Hardened non-root startup — pass `--user` (Kubernetes: `runAsUser` /
 `runAsGroup`, `allowPrivilegeEscalation: false`) and the entrypoint execs the
@@ -288,11 +302,18 @@ mkdir -p /path/to/your/data/.cache
 mv ~/.cache/huggingface /path/to/your/data/.cache/huggingface
 ```
 
-If an existing volume was written by a different UID, fix ownership once:
+If an existing bind-mounted data directory was written by a different UID,
+fix ownership once. The command below uses the UID/GID and host source from
+the bind-mount `docker run` example above, so run it from the directory used
+for that command. If you changed PUID/PGID or the host source, use your values
+in the command and confirm that directory is the bind source before running:
 
 ```bash
-sudo chown -R 1026:100 /mnt/user/appdata/hfdesk
+sudo chown -R 1026:100 "$PWD/hfdesk-data"
 ```
+
+With `docker-compose.yml`, use the PUID/PGID set there (shipped default
+`1000:1000`) and the `hfdesk-data` directory next to the compose file instead.
 
 ## Reverse proxy
 
