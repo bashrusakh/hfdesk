@@ -267,16 +267,17 @@ docker run --rm -p 8080:8080 \
 
 Docker Engine 23 and later accept a relative host path in `docker run -v`,
 resolved against the caller's working directory; older engines require an
-absolute path. A relative host path must start with `.` (for example
-`./hfdesk-data`, `../hfdesk-data` or `.`), while a bare
-`-v hfdesk-data:/data` is a named volume. The bind-mount example uses
-`"$PWD/hfdesk-data"` because the shell expands it to an absolute path, so it
-works on every engine and from any directory. `$PWD` is the shell's current
-directory; use an absolute path when a service manager, cron job or CI runner
-does not expand it or may start elsewhere. `docker compose` resolves a
-relative `./` source against the compose file's directory, independent of the
-caller's working directory, which is why `docker-compose.yml` keeps
-`./hfdesk-data:/data`.
+absolute path. A relative host path must start with `.`. On Engine 23 and
+later, `-v ./hfdesk-data:/data` and `-v .:/data` are bind mounts, while a bare
+`-v hfdesk-data:/data` is a named volume. Parent-relative sources such as
+`-v ../hfdesk-data:/data` require Docker Engine 28.2 or later. The bind-mount
+example uses `"$PWD/hfdesk-data"` because the shell expands it to an absolute
+path, so it works on every engine and from any directory. `$PWD` is the
+shell's current directory; use an absolute path when a service manager, cron
+job or CI runner does not expand it or may start elsewhere. `docker compose`
+resolves a relative `./` source against the compose file's directory,
+independent of the caller's working directory, which is why
+`docker-compose.yml` keeps `./hfdesk-data:/data`.
 
 Hardened non-root startup — pass `--user` (Kubernetes: `runAsUser` /
 `runAsGroup`, `allowPrivilegeEscalation: false`) and the entrypoint execs the
