@@ -217,6 +217,7 @@ a {
 }
 
 .status-indicator {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -227,6 +228,12 @@ a {
 .status-indicator.connected {
   background: var(--color-success);
   animation: none;
+}
+
+.status-text a {
+  color: var(--color-primary-hover);
+  margin-left: 4px;
+  text-decoration: underline;
 }
 
 @keyframes pulse {
