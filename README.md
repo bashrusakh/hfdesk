@@ -203,7 +203,7 @@ needs the console program of the same release beside it to install the service.
 
 The desktop app lives in the tray. A left click opens **Logs** — server status,
 active jobs and live records, with actions when the server does not answer —
-and the menu opens HFDesk and offers **Install service…** (it asks first, then
+and the menu offers **Open HFDesk**, **Install service…** (it asks first, then
 requests administrator rights), the service actions, and **Quit HFDesk**.
 
 The Logs window needs the [Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/).

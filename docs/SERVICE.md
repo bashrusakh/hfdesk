@@ -264,6 +264,9 @@ environment variable or Settings API field enables one. The dashboard trusts
 anyone who can reach its listen address; keep it on loopback or put an
 authenticating proxy in front. See [Network exposure](#network-exposure).
 
+The readiness probe still accepts a `401` carrying the `Basic realm="HFDesk"`
+challenge as a compatibility case; it is not a supported authentication mode.
+
 ## Logs
 
 Service mode writes its own log file into the log directory of the instance
@@ -315,12 +318,41 @@ directory of the instance is the real log sink on macOS.
 
 | Command | Effect | A service that is not installed |
 |---|---|---|
-| `install` | Registers the service with the supervisor and enables it for the boot of the scope on a **first** installation; a **repeat** installation keeps the autostart state the registration already has — on Linux it never runs `enable` at all, so an enabled systemd unit stays enabled, a unit enabled with `systemctl enable --runtime` stays runtime-only instead of being made permanent, and a disabled one stays disabled, and on macOS it never **leaves** an administrator's `launchctl disable` cleared: the two loads launchd requires run `enable` only for that load and restore the flag in the same operation — while a masked unit (persistent or `--runtime`) refuses the installation, and a Windows registration keeps its start type and its delayed-auto-start flag, a macOS registration keeps the `RunAtLoad` value of its property list, while a running Windows service with a disabled start type refuses the installation. A macOS first installation — no property list and no job launchd holds — registers the property list with `RunAtLoad`, so launchd starts the instance as soon as it is registered; a repeat installation — a stopped job launchd holds without its property list included — starts nothing that did not run, while a running job launchd holds without its property list refuses the installation before anything changes: no property list exists for an update to fall back on, and the refusal names the stop that clears the state. A systemd unit is only registered and enabled. The `State` line of the summary reports the state the supervisor reached. An existing registration is updated in place on every platform — the settings the command does not name again are kept, a running instance is restarted on the new program, and a stopped one stays stopped (see [Upgrades](#upgrades)). | It creates the registration. |
+| `install` | Registers the service and, on a first installation, enables it for the boot of the scope. A repeat installation updates it in place and keeps the autostart state the registration already has. | It creates the registration. |
 | `uninstall` | Removes the **registration only**. | Clean success: the registration is already gone. |
 | `start` | Starts the registered service. | **Error** that says the service is not installed. |
 | `stop` | Stops the registered service. | Clean success: there is nothing running to stop. |
 | `restart` | Stops and starts the registered service. | **Error** that says the service is not installed. |
 | `status` | Reports scope, state, registration path, executable, bind address, runtime paths and the effective cache root. | Reports the state `not-installed` and exits with `1`. |
+
+### Install details
+
+- **Linux.** A first installation enables the unit for the boot of the scope; a
+  repeat installation never runs `enable` at all. An enabled systemd unit stays
+  enabled, a unit enabled with `systemctl enable --runtime` stays runtime-only
+  instead of being made permanent, and a disabled one stays disabled. A masked
+  unit (persistent or `--runtime`) refuses the installation. A systemd unit is
+  only registered and enabled.
+- **macOS.** A macOS first installation — no property list and no job launchd
+  holds — registers the property list with `RunAtLoad`, so launchd starts the
+  instance as soon as it is registered. A macOS registration keeps the
+  `RunAtLoad` value of its property list. A repeat installation never leaves an
+  administrator's `launchctl disable` cleared: the two loads launchd requires
+  run `enable` only for that load and restore the flag in the same operation. A
+  repeat installation — a stopped job launchd holds without its property list
+  included — starts nothing that did not run, while a running job launchd holds
+  without its property list refuses the installation before anything changes:
+  no property list exists for an update to fall back on, and the refusal names
+  the stop that clears the state.
+- **Windows.** A Windows registration keeps its start type and its
+  delayed-auto-start flag, while a running Windows service with a disabled start
+  type refuses the installation.
+- **Any existing registration.** It is updated in place on every platform — the
+  settings the command does not name again are kept, a running instance is
+  restarted on the new program, and a stopped one stays stopped (see
+  [Upgrades](#upgrades)).
+- **Summary.** The `State` line of the summary reports the state the supervisor
+  reached.
 
 The **machine-wide scope** needs an **elevated shell** for `start`, `stop` and
 `restart`, exactly as it needs one for `install` and `uninstall` (see
@@ -1124,6 +1156,9 @@ is started explicitly (`Start service`, or `hfdesk service start`). A broken
 registration whose instance still runs is the exception: the update keeps that
 instance running on the new program, and the report names the address it serves.
 
+A second launch of the desktop app finds the running instance and opens its web
+UI instead of starting another server.
+
 #### The tray companion
 
 Every settled registration offers **Work as tray companion** in the launch
@@ -1319,43 +1354,46 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   binary or `--executable`. A flag named again changes that setting, and
   `--cache-dir` without `--hub-dir` moves the hub directory with the cache
   root, exactly as it does on a first installation.
-- **Native settings are kept too.** On Linux, an update regenerates the unit
-  file HFDesk owns as its canonical rendering: the program always comes from
-  the request, and a run option, the working directory or the service
+- **An update regenerates the Linux unit.** On Linux, an update regenerates the
+  unit file HFDesk owns as its canonical rendering: the program always comes
+  from the request, and a run option, the working directory or the service
   identity changes only when the matching install flag is named — every other
-  registered value, including the absence of an optional directory, is
-  rendered unchanged. Settings an administrator put in a drop-in are not part
+  registered value, including the absence of an optional directory, is rendered
+  unchanged.
+- **Drop-ins survive.** Settings an administrator put in a drop-in are not part
   of that file at all: the drop-in survives the write and keeps being followed
   as the effective configuration (see
   [Unit ownership: the HFDesk unit and administrator drop-ins](#unit-ownership-the-hfdesk-unit-and-administrator-drop-ins)).
-  An update proceeds only over the registration HFDesk owns: a base file that
-  is not the canonical unit HFDesk generates — a hand edit, a specifier or
-  variable operand, an `env`-wrapped command — a loaded command a drop-in
-  owns, and a loaded fragment HFDesk did not write each refuse the update
-  before anything changes, whether the instance runs or not, and each names
-  its own single next action: the hand-edited file is reset by moving the
-  customizations into the drop-in, removing the unit file and reloading the
-  unit files; a drop-in-owned command is removed from the exact drop-in that
-  carries it before that reload, while a loaded command no reported drop-in
-  explains names the reload alone; a foreign fragment is removed at the path
-  systemd reports before the reload — a fragment file that is already gone
-  names only that reload — and a loaded registration with no readable
-  fragment names no command at all. If systemd's loaded command
-  differs from the unit file, the update is refused rather than editing an
+- **A non-canonical unit refuses the update.** An update proceeds only over the
+  registration HFDesk owns: a base file that is not the canonical unit HFDesk
+  generates — a hand edit, a specifier or variable operand, an `env`-wrapped
+  command — a loaded command a drop-in owns, and a loaded fragment HFDesk did
+  not write each refuse the update before anything changes, whether the instance
+  runs or not.
+- **Each refusal names its next action.** Each names its own single next action:
+  the hand-edited file is reset by moving the customizations into the drop-in,
+  removing the unit file and reloading the unit files; a drop-in-owned command
+  is removed from the exact drop-in that carries it before that reload, while a
+  loaded command no reported drop-in explains names the reload alone; a foreign
+  fragment is removed at the path systemd reports before the reload — a fragment
+  file that is already gone names only that reload — and a loaded registration
+  with no readable fragment names no command at all.
+- **A shadowed command refuses too.** If systemd's loaded command differs from
+  the unit file, the update is refused rather than editing an
   administrator-owned drop-in or claiming that a shadowed base-file edit took
-  effect. On Windows, the
-  readable SCM settings
-  that HFDesk does not own are written back with the new command line. On
-  macOS the property list HFDesk writes is regenerated from the merged
+  effect.
+- **Windows and macOS keep their native settings.** On Windows, the readable SCM
+  settings that HFDesk does not own are written back with the new command line.
+  On macOS the property list HFDesk writes is regenerated from the merged
   registration the same way, and exactly what that preserves is stated under
-  [macOS (launchd)](#macos-launchd). The
-  Windows identity remains the fixed `LocalService` account, and an SCM password
-  is never copied. An update never changes the account identity of a
-  registration: one whose account was changed away from
-  `NT AUTHORITY\LocalService` — with the service control manager, by an
-  administrator — is refused before anything is written or stopped, and the
-  error names the command that restores the supported identity, instead of
-  the account being written back over the administrator's decision; a
+  [macOS (launchd)](#macos-launchd).
+- **The account identity is never changed.** The Windows identity remains the
+  fixed `LocalService` account, and an SCM password is never copied. An update
+  never changes the account identity of a registration: one whose account was
+  changed away from `NT AUTHORITY\LocalService` — with the service control
+  manager, by an administrator — is refused before anything is written or
+  stopped, and the error names the command that restores the supported identity,
+  instead of the account being written back over the administrator's decision; a
   differently spelled name of that same account (a localized name or a SID
   string) is stored in its canonical spelling.
 - Linux compares the loaded command through systemd's typed D-Bus argv
@@ -1452,61 +1490,65 @@ hfdesk service install --executable /opt/hfdesk-new/hfdesk
   stopped; it does not run the effective-access, image or machine checks of the
   other platforms. These executable access preflight checks do not
   change permissions.
-- **The running state decides the restart.** An instance that runs, or is
-  starting, is stopped and started again on the new program. The update requires
-  the supervisor to report it running and the instance to pass readiness;
-  program identity is checked separately as far as the platform can observe it.
-  How that is proven differs by platform. On macOS the restart is the manager's
-  own stop/start lifecycle: the graceful stop completes, launchd loads and
-  starts the new property list, and the report follows what launchd accepted —
-  without the readiness probe. On Windows the running process image
-  is compared with the configured program, though Windows can refuse that read
-  for a process of another account. In that case the update can still succeed
-  only if readiness passes; it reports the running state and configured program
-  path without claiming image identity. A known health-version mismatch fails
-  independently. On Linux no process image
-  is read: the installation asks systemd for the state and the `ExecStart` of
-  the loaded unit, and it waits for the restarted instance to answer at its
-  effective listen address with the same readiness probe the Windows handler
-  uses. A static `--listen` value is taken from the unit; when its source is a
-  dynamic systemd expression, HFDesk reads the service `MainPID` and that
-  process's actual command line, then parses the service arguments to find the
-  listen address. The source expression itself is not probed, and missing or
-  unusable process context does not count as readiness. A unit that systemd
-  reports active is a
-  forked process and not a server — a process that dies on a bind error is
-  reported active for a moment — so "runs" means the instance itself answers:
-  the probe asks `/api/health` and accepts only a `200` that carries the health
-  document of HFDesk (`status` `ok` and a version) or a `401` that carries the
+- **A running instance is restarted.** An instance that runs, or is starting, is
+  stopped and started again on the new program. The update requires the
+  supervisor to report it running and the instance to pass readiness; program
+  identity is checked separately as far as the platform can observe it. How that
+  is proven differs by platform.
+- **macOS follows launchd.** On macOS the restart is the manager's own
+  stop/start lifecycle: the graceful stop completes, launchd loads and starts
+  the new property list, and the report follows what launchd accepted — without
+  the readiness probe.
+- **Windows compares the image when it can.** On Windows the running process
+  image is compared with the configured program, though Windows can refuse that
+  read for a process of another account. In that case the update can still
+  succeed only if readiness passes; it reports the running state and configured
+  program path without claiming image identity. A known health-version mismatch
+  fails independently.
+- **Linux waits for readiness.** On Linux no process image is read: the
+  installation asks systemd for the state and the `ExecStart` of the loaded
+  unit, and it waits for the restarted instance to answer at its effective
+  listen address with the same readiness probe the Windows handler uses. A
+  static `--listen` value is taken from the unit; when its source is a dynamic
+  systemd expression, HFDesk reads the service `MainPID` and that process's
+  actual command line, then parses the service arguments to find the listen
+  address. The source expression itself is not probed, and missing or unusable
+  process context does not count as readiness.
+- **The Linux probe is strict.** A unit that systemd reports active is a forked
+  process and not a server — a process that dies on a bind error is reported
+  active for a moment — so "runs" means the instance itself answers: the probe
+  asks `/api/health` and accepts only a `200` that carries the health document
+  of HFDesk (`status` `ok` and a version) or a `401` that carries the
   `Basic realm="HFDesk"` challenge, and it sends no credential, so a foreign
   program that happens to listen on the port is not mistaken for the restarted
-  instance. The probe does not follow redirects: a
-  `3xx` answer is returned as it is and rejected, so a foreign server cannot
-  point the probe at the health document of a real HFDesk on another address.
-  Once resolved, the probe targets the instance's listen address directly on
-  the same machine and never through a proxy configured in the environment, so
-  an ambient proxy cannot fail a healthy instance. When the build version of
-  the new program is known,
-  the installation compares it too: an installation run from the registered
-  binary knows its own build version, the desktop host passes the version of the
-  release it installs, and an observed mismatch fails because the version of a
-  running instance does not change. That mismatch remains a failure when Windows
-  cannot read the process image. If both the image and a health version are
-  unavailable, the update makes no version claim; an unknown check is not treated
-  as a mismatching version, but this does not bypass readiness. One limit of
-  that claim is acknowledged on Windows: the version claim opens the file at
-  the executable's path, so an image that was renamed away while another file
-  took its old path lies outside what it can see, and an identity the
-  platform cannot prove withholds the claim instead of guessing. A `401`
-  challenge proves readiness without a version, and a local
-  `dev` build asks readiness without a release expectation.
-  A first desktop install must pass the service-owned readiness check before it
-  reports success. An instance that was stopped, failed, or absent is **not**
-  started by the CLI: `hfdesk service install` never starts a service that was
-  not running, and starting stays an explicit `service start`. A registration
-  that is `broken` follows the
-  running fact and not the state: an instance the supervisor still runs is
-  restarted on the new program like any other running one, and a broken
+  instance. The probe does not follow redirects: a `3xx` answer is returned as
+  it is and rejected, so a foreign server cannot point the probe at the health
+  document of a real HFDesk on another address. Once resolved, the probe targets
+  the instance's listen address directly on the same machine and never through a
+  proxy configured in the environment, so an ambient proxy cannot fail a healthy
+  instance.
+- **The version is checked when known.** When the build version of the new
+  program is known, the installation compares it too: an installation run from
+  the registered binary knows its own build version, the desktop host passes the
+  version of the release it installs, and an observed mismatch fails because the
+  version of a running instance does not change. That mismatch remains a failure
+  when Windows cannot read the process image.
+- **An unknown version is not a mismatch.** If both the image and a health
+  version are unavailable, the update makes no version claim; an unknown check
+  is not treated as a mismatching version, but this does not bypass readiness.
+  One limit of that claim is acknowledged on Windows: the version claim opens
+  the file at the executable's path, so an image that was renamed away while
+  another file took its old path lies outside what it can see, and an identity
+  the platform cannot prove withholds the claim instead of guessing. A `401`
+  challenge proves readiness without a version, and a local `dev` build asks
+  readiness without a release expectation.
+- **The remaining running-state rules.** A first desktop install must pass the
+  service-owned readiness check before it reports success. An instance that was
+  stopped, failed, or absent is **not** started by the CLI:
+  `hfdesk service install` never starts a service that was not running, and
+  starting stays an explicit `service start`. A registration that is `broken`
+  follows the running fact and not the state: an instance the supervisor still
+  runs is restarted on the new program like any other running one, and a broken
   registration whose instance is gone is not started.
 - **A failure says what it restored.** A failure before the registration is
   written leaves a running instance untouched. A failure after the registration

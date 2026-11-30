@@ -2,7 +2,7 @@
 
 HFDesk exposes a local JSON API under `/api`. The web UI uses this API directly.
 
-All endpoints are relative to `/api` on the dashboard's address. Requests and responses are JSON unless an endpoint says otherwise. There is no authentication setting; anyone who can reach the port can use the API (see the README's network warning).
+All endpoints are under `/api` on the dashboard's address. Requests and responses are JSON unless an endpoint says otherwise.
 
 ## Contents
 
