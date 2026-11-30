@@ -7,9 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,43 +24,74 @@ import (
 	"time"
 )
 
-// partRequest records one range request served for a part. The connection-loss
-// tests need the requested start (the resume offset) and the client's remote
-// address, because a changed address proves the retry used a fresh connection.
-type partRequest struct {
-	start      int64
-	remoteAddr string
+// recordedRequest is one request observed by a connection-loss fixture. start
+// is the requested Range start (0 when no Range was sent), and remoteAddr
+// identifies the client connection so a changed address proves a fresh one.
+type recordedRequest struct {
+	start       int64
+	rangeHeader string
+	remoteAddr  string
+	at          time.Time
 }
 
-// connectionLossFixture is the mutable state shared by the connection-loss
-// test servers and the test body. Every field is reached through a
-// mutex-protected method so the HTTP handler goroutines and the test goroutine
-// never race.
+// connectionLossFixture records the requests of the connection-loss test
+// servers. Every field is reached through a mutex-protected method so the HTTP
+// handler goroutines and the test goroutine never race.
 type connectionLossFixture struct {
 	*httptest.Server
 	mu       sync.Mutex
-	requests map[int][]partRequest
+	requests map[string][]recordedRequest
+	prefixAt map[string]time.Time
 	firstErr atomic.Pointer[string]
 }
 
 func newConnectionLossFixture() *connectionLossFixture {
-	return &connectionLossFixture{requests: make(map[int][]partRequest)}
+	return &connectionLossFixture{
+		requests: make(map[string][]recordedRequest),
+		prefixAt: make(map[string]time.Time),
+	}
 }
 
-// recordRequest appends one served range request and returns this part's
-// request count including the current one.
-func (f *connectionLossFixture) recordRequest(part int, start int64, remoteAddr string) int {
+// record appends one served request under key and returns the request count
+// including the current one.
+func (f *connectionLossFixture) record(key string, r *http.Request) int {
+	req := recordedRequest{
+		rangeHeader: r.Header.Get("Range"),
+		remoteAddr:  r.RemoteAddr,
+		at:          time.Now(),
+	}
+	if req.rangeHeader != "" {
+		if start, _, ok := parseRequestedRange(req.rangeHeader); ok {
+			req.start = start
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.requests[part] = append(f.requests[part], partRequest{start: start, remoteAddr: remoteAddr})
-	return len(f.requests[part])
+	f.requests[key] = append(f.requests[key], req)
+	return len(f.requests[key])
 }
 
-// requestsFor returns a snapshot of a part's served range requests.
-func (f *connectionLossFixture) requestsFor(part int) []partRequest {
+// requestsFor returns a snapshot of the requests recorded under key.
+func (f *connectionLossFixture) requestsFor(key string) []recordedRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]partRequest(nil), f.requests[part]...)
+	return append([]recordedRequest(nil), f.requests[key]...)
+}
+
+// recordFirstPrefix records when a first-attempt prefix was flushed.
+func (f *connectionLossFixture) recordFirstPrefix(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.prefixAt[key]; !ok {
+		f.prefixAt[key] = time.Now()
+	}
+}
+
+// firstPrefixAt returns when key's first-attempt prefix was flushed.
+func (f *connectionLossFixture) firstPrefixAt(key string) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.prefixAt[key]
 }
 
 // err returns the first handler-side error recorded by the fixture.
@@ -73,6 +108,10 @@ func (f *connectionLossFixture) err() string {
 func (f *connectionLossFixture) recordErr(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	f.firstErr.CompareAndSwap(nil, &msg)
+}
+
+func partKey(part int) string {
+	return "part:" + strconv.Itoa(part)
 }
 
 // parseRequestedRange extracts the inclusive byte interval from a Range
@@ -105,6 +144,74 @@ func testPayload(size int) ([]byte, string) {
 	return full, fmt.Sprintf("%x", sha256.Sum256(full))
 }
 
+// requestedInterval resolves the request's interval: its Range when present,
+// otherwise the whole payload. A malformed or out-of-bounds range is recorded
+// and answered with 400.
+func requestedInterval(f *connectionLossFixture, w http.ResponseWriter, r *http.Request, full []byte) (start, end int64, hasRange, ok bool) {
+	rng := r.Header.Get("Range")
+	if rng == "" {
+		return 0, int64(len(full)) - 1, false, true
+	}
+	start, end, ok = parseRequestedRange(rng)
+	if !ok || end >= int64(len(full)) {
+		f.recordErr("invalid range %q for %d bytes", rng, len(full))
+		http.Error(w, "bad range", http.StatusBadRequest)
+		return 0, 0, true, false
+	}
+	return start, end, true, true
+}
+
+// serveRequested serves the requested interval: the whole payload for a
+// rangeless request, otherwise a validated partial response.
+func serveRequested(w http.ResponseWriter, full []byte, start, end int64, hasRange bool) {
+	if !hasRange {
+		w.Header().Set("Content-Length", strconv.Itoa(len(full)))
+		_, _ = w.Write(full)
+		return
+	}
+	content := full[start : end+1]
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(full)))
+	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write(content)
+}
+
+// writeStallResponse declares the requested length, delivers only a prefix and
+// then withholds the rest until the client cancels the attempt or the test
+// ends. The body is never closed: the client must abort it on its stall
+// watchdog, which is what leaves the connection looking usable.
+func writeStallResponse(f *connectionLossFixture, w http.ResponseWriter, r *http.Request, key string, full []byte, start, end, prefixLen int64, hasRange bool, stop <-chan struct{}) {
+	want := end - start + 1
+	if hasRange {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(full)))
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+	if hasRange {
+		w.WriteHeader(http.StatusPartialContent)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
+	send := prefixLen
+	if send > want {
+		send = want
+	}
+	if _, err := w.Write(full[start : start+send]); err != nil {
+		f.recordErr("write stalled prefix: %v", err)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		f.recordErr("ResponseWriter does not support Flush")
+		return
+	}
+	flusher.Flush()
+	f.recordFirstPrefix(key)
+	select {
+	case <-r.Context().Done():
+	case <-stop:
+	}
+}
+
 // connectionLossServer deterministically simulates a connection-level failure
 // mid-range using an HTTP/1.1 connection hijack. The first range request for
 // each part is hijacked after only a short prefix is written, then the
@@ -126,7 +233,7 @@ func connectionLossServer(t *testing.T, full []byte, nParts, prefixLen int) *con
 		rng := r.Header.Get("Range")
 		if rng == "" {
 			w.Header().Set("Content-Length", strconv.Itoa(len(full)))
-			w.Write(full)
+			_, _ = w.Write(full)
 			return
 		}
 
@@ -138,12 +245,8 @@ func connectionLossServer(t *testing.T, full []byte, nParts, prefixLen int) *con
 		}
 
 		part := partIndexFor(start, chunk, nParts)
-		if f.recordRequest(part, start, r.RemoteAddr) > 1 {
-			content := full[start : end+1]
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(full)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-			w.WriteHeader(http.StatusPartialContent)
-			w.Write(content)
+		if f.record(partKey(part), r) > 1 {
+			serveRequested(w, full, start, end, true)
 			return
 		}
 
@@ -173,8 +276,8 @@ func connectionLossServer(t *testing.T, full []byte, nParts, prefixLen int) *con
 		fmt.Fprintf(bw, "Content-Range: bytes %d-%d/%d\r\n", start, end, len(full))
 		fmt.Fprintf(bw, "Content-Length: %d\r\n", want)
 		fmt.Fprintf(bw, "Connection: close\r\n\r\n")
-		bw.Write(full[start : start+send])
-		bw.Flush()
+		_, _ = bw.Write(full[start : start+send])
+		_ = bw.Flush()
 	}))
 	f.Server = srv
 	t.Cleanup(srv.Close)
@@ -182,36 +285,16 @@ func connectionLossServer(t *testing.T, full []byte, nParts, prefixLen int) *con
 }
 
 // staleHTTP2Server serves HTTP/2 and leaves the first range request for each
-// part on an open connection that delivers a short prefix and then nothing.
-// The server never closes that stream; only the client's stall watchdog can
-// abort it, exactly like a VPN or route change that leaves a pooled HTTP/2
-// connection alive but unusable. Later requests serve the requested suffix
-// normally.
-func staleHTTP2Server(t *testing.T, full []byte, nParts, prefixLen int) *connectionLossFixture {
+// part on a connection that delivers a short prefix and then nothing. The
+// server never closes that stream; only the client's stall watchdog can abort
+// it. A delayedPart's first prefix is withheld for delay, which keeps that
+// sibling stream active while another part's retry starts. Later requests
+// serve the requested suffix normally.
+func staleHTTP2Server(t *testing.T, full []byte, nParts, prefixLen, delayedPart int, delay time.Duration) *connectionLossFixture {
 	t.Helper()
 	chunk := int64(len(full) / nParts)
 	f := newConnectionLossFixture()
-	// stop releases handlers that are still waiting when the test ends, so
-	// srv.Close cannot hang on an abandoned stream.
 	stop := make(chan struct{})
-
-	// Every part's first range request must reach the server before any prefix
-	// is written. Without this barrier a retry from one part can run while a
-	// sibling's stalled stream is still open, so CloseIdleConnections would not
-	// yet close the shared connection and the fresh-connection assertion could
-	// flake under load.
-	firstArrivals := make(chan struct{}, nParts)
-	allFirstArrived := make(chan struct{})
-	go func() {
-		for i := 0; i < nParts; i++ {
-			select {
-			case <-firstArrivals:
-			case <-stop:
-				return
-			}
-		}
-		close(allFirstArrived)
-	}()
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 {
@@ -223,73 +306,33 @@ func staleHTTP2Server(t *testing.T, full []byte, nParts, prefixLen int) *connect
 			return
 		}
 
-		rng := r.Header.Get("Range")
-		if rng == "" {
-			w.Header().Set("Content-Length", strconv.Itoa(len(full)))
-			w.Write(full)
+		start, end, hasRange, ok := requestedInterval(f, w, r, full)
+		if !ok {
 			return
 		}
-
-		start, end, ok := parseRequestedRange(rng)
-		if !ok || end >= int64(len(full)) {
-			f.recordErr("invalid range %q for %d bytes", rng, len(full))
-			http.Error(w, "bad range", http.StatusBadRequest)
+		if !hasRange {
+			f.recordErr("range request without a Range header")
+			http.Error(w, "range required", http.StatusBadRequest)
 			return
 		}
 
 		part := partIndexFor(start, chunk, nParts)
-		if f.recordRequest(part, start, r.RemoteAddr) > 1 {
-			content := full[start : end+1]
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(full)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
-			w.WriteHeader(http.StatusPartialContent)
-			w.Write(content)
+		key := partKey(part)
+		if f.record(key, r) > 1 {
+			serveRequested(w, full, start, end, true)
 			return
 		}
 
-		// First request for this part: hold it until every sibling's first
-		// request has arrived, so all stall timers start from the same barrier
-		// release and no retry can race an un-aborted sibling stream.
-		select {
-		case firstArrivals <- struct{}{}:
-		case <-r.Context().Done():
-			return
-		case <-stop:
-			return
+		if part == delayedPart && delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			case <-stop:
+				return
+			}
 		}
-		select {
-		case <-allFirstArrived:
-		case <-r.Context().Done():
-			return
-		case <-stop:
-			return
-		}
-
-		// A stale HTTP/2 connection stays open but delivers only the prefix.
-		// The full Content-Length is declared so the client must abort on its
-		// stall timeout instead of seeing EOF.
-		want := end - start + 1
-		send := int64(prefixLen)
-		if send > want {
-			send = want
-		}
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(full)))
-		w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
-		w.WriteHeader(http.StatusPartialContent)
-		if _, err := w.Write(full[start : start+send]); err != nil {
-			f.recordErr("write stale prefix: %v", err)
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			f.recordErr("HTTP/2 ResponseWriter does not support Flush")
-			return
-		}
-		flusher.Flush()
-		select {
-		case <-r.Context().Done():
-		case <-stop:
-		}
+		writeStallResponse(f, w, r, key, full, start, end, int64(prefixLen), true, stop)
 	}))
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
@@ -299,6 +342,86 @@ func staleHTTP2Server(t *testing.T, full []byte, nParts, prefixLen int) *connect
 		srv.Close()
 	})
 	return f
+}
+
+// singleStallServer serves one file. Its first request receives a declared
+// length, a flushed prefix and then silence; the retry is served normally.
+func singleStallServer(t *testing.T, full []byte, prefixLen int) *connectionLossFixture {
+	t.Helper()
+	f := newConnectionLossFixture()
+	stop := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, end, hasRange, ok := requestedInterval(f, w, r, full)
+		if !ok {
+			return
+		}
+		if f.record("file", r) > 1 {
+			serveRequested(w, full, start, end, hasRange)
+			return
+		}
+		writeStallResponse(f, w, r, "file", full, start, end, int64(prefixLen), hasRange, stop)
+	}))
+	f.Server = srv
+	t.Cleanup(func() {
+		close(stop)
+		srv.Close()
+	})
+	return f
+}
+
+// redirectFreshConnectionServer serves the production /resolve/ shape over
+// HTTP/2: /resolve/... redirects to /content/file.bin, whose first body
+// attempt stalls after a prefix. /hold is a background stream that stays open
+// so the shared client's connection is never idle during the test.
+func redirectFreshConnectionServer(t *testing.T, full []byte, prefixLen int) (*connectionLossFixture, *http.Client) {
+	t.Helper()
+	f := newConnectionLossFixture()
+	stop := make(chan struct{})
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			f.recordErr("request used %s, want HTTP/2", r.Proto)
+		}
+		switch {
+		case r.URL.Path == "/hold":
+			f.record("hold", r)
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				f.recordErr("HTTP/2 ResponseWriter does not support Flush")
+				return
+			}
+			flusher.Flush()
+			select {
+			case <-r.Context().Done():
+			case <-stop:
+			}
+		case strings.Contains(r.URL.Path, "/resolve/"):
+			f.record("resolve", r)
+			http.Redirect(w, r, "/content/file.bin", http.StatusFound)
+		case r.URL.Path == "/content/file.bin":
+			start, end, hasRange, ok := requestedInterval(f, w, r, full)
+			if !ok {
+				return
+			}
+			if f.record("content", r) > 1 {
+				serveRequested(w, full, start, end, hasRange)
+				return
+			}
+			writeStallResponse(f, w, r, "content", full, start, end, int64(prefixLen), hasRange, stop)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	f.Server = srv
+	t.Cleanup(func() {
+		close(stop)
+		srv.Close()
+	})
+	return f, srv.Client()
 }
 
 // slowChunkServer streams a known file as tiny chunks with a flush and a short
@@ -362,23 +485,66 @@ func slowChunkServer(t *testing.T, full []byte, chunkSize int, sleep time.Durati
 	return srv, &rangeRequests
 }
 
-// retryLogForPart returns the first "download retry" log line for a part.
-func retryLogForPart(t *testing.T, logs string, part int) string {
+// retryLogLine returns the first "download retry" log line containing marker.
+func retryLogLine(t *testing.T, logs, marker string) string {
 	t.Helper()
-	marker := fmt.Sprintf(" part=%d ", part)
 	for _, line := range strings.Split(logs, "\n") {
 		if strings.Contains(line, "download retry") && strings.Contains(line, marker) {
 			return line
 		}
 	}
-	t.Fatalf("no retry log for part %d in:\n%s", part, logs)
+	t.Fatalf("no retry log matching %q in:\n%s", marker, logs)
 	return ""
+}
+
+// retryLogForPart returns the first retry log line for a multipart part.
+func retryLogForPart(t *testing.T, logs string, part int) string {
+	t.Helper()
+	return retryLogLine(t, logs, fmt.Sprintf(" part=%d ", part))
+}
+
+// assertDownloaded checks that dst holds exactly want.
+func assertDownloaded(t *testing.T, dst string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read %s: %v", dst, err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("downloaded content mismatch for %s", dst)
+	}
+}
+
+// assertMultipartParts checks each part's two exchanges: the first request at
+// the part start, the retry exactly at start+prefixLen, and optionally that the
+// retry used a different connection.
+func assertMultipartParts(t *testing.T, srv *connectionLossFixture, nParts int, chunk int64, prefixLen int, wantFresh bool) {
+	t.Helper()
+	for part := 0; part < nParts; part++ {
+		reqs := srv.requestsFor(partKey(part))
+		if len(reqs) != 2 {
+			t.Errorf("part %d: got %d requests, want exactly 2 (failed attempt + resume): %+v", part, len(reqs), reqs)
+			continue
+		}
+		wantFirst := int64(part) * chunk
+		if reqs[0].start != wantFirst {
+			t.Errorf("part %d first request start = %d, want %d", part, reqs[0].start, wantFirst)
+		}
+		wantResume := wantFirst + int64(prefixLen)
+		if reqs[1].start != wantResume {
+			t.Errorf("part %d resume request start = %d, want exactly %d (committed bytes must not be re-downloaded)", part, reqs[1].start, wantResume)
+		}
+		if wantFresh && reqs[1].remoteAddr == reqs[0].remoteAddr {
+			t.Errorf("part %d retry reused the failed connection %q; want a fresh connection", part, reqs[0].remoteAddr)
+		}
+	}
 }
 
 // TestDownloadMultipart_RouteChangeRecoversAndVerifies checks that the
 // downloader can recover from an abrupt HTTP/1.1 connection closure mid-range
-// by resuming each part from the exact prefix it already received, and that the
-// final SHA-256 verification runs before publication.
+// by resuming each part from the exact prefix it already received, that the
+// retry log names the connection failure and durable offset, and that the final
+// SHA-256 verification runs before publication.
 func TestDownloadMultipart_RouteChangeRecoversAndVerifies(t *testing.T) {
 	const (
 		total     = 4096
@@ -389,6 +555,7 @@ func TestDownloadMultipart_RouteChangeRecoversAndVerifies(t *testing.T) {
 	full, hash := testPayload(total)
 	srv := connectionLossServer(t, full, nParts, prefixLen)
 	dst := filepath.Join(t.TempDir(), "route-change.bin")
+	captured := installRawLogger(t)
 
 	it := PlanItem{
 		RelativePath: "route-change.bin",
@@ -420,29 +587,15 @@ func TestDownloadMultipart_RouteChangeRecoversAndVerifies(t *testing.T) {
 		t.Errorf("expected SHA-256 pre-publication verification to run")
 	}
 
-	got, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("read dst: %v", err)
-	}
-	if !bytes.Equal(got, full) {
-		t.Errorf("assembled content mismatch")
-	}
+	assertDownloaded(t, dst, full)
+	assertMultipartParts(t, srv, nParts, int64(total/nParts), prefixLen, false)
 
-	chunk := int64(total / nParts)
-	for part := 0; part < nParts; part++ {
-		reqs := srv.requestsFor(part)
-		if len(reqs) != 2 {
-			t.Errorf("part %d: got %d requests, want exactly 2 (prefix attempt + resume): %+v", part, len(reqs), reqs)
-			continue
-		}
-		wantFirst := int64(part) * chunk
-		if reqs[0].start != wantFirst {
-			t.Errorf("part %d first request start = %d, want %d", part, reqs[0].start, wantFirst)
-		}
-		wantResume := wantFirst + int64(prefixLen)
-		if reqs[1].start != wantResume {
-			t.Errorf("part %d resume request start = %d, want exactly %d", part, reqs[1].start, wantResume)
-		}
+	line := retryLogForPart(t, captured.String(), 0)
+	if !strings.Contains(line, "failure=connection") {
+		t.Errorf("part 0 retry log does not name the connection failure: %s", line)
+	}
+	if !strings.Contains(line, "offset=128") {
+		t.Errorf("part 0 retry log does not name the exact resumed offset 128: %s", line)
 	}
 
 	if elapsed > 5*time.Second {
@@ -450,92 +603,91 @@ func TestDownloadMultipart_RouteChangeRecoversAndVerifies(t *testing.T) {
 	}
 }
 
-// TestDownloadMultipart_StaleHTTP2ConnectionRetriesOnFreshConnection is the
-// deterministic acceptance test for the stale HTTP/2 case: the first range
-// request for each part stalls after a short prefix, the watchdog aborts it,
-// and the retry must resume at the durable prefix on a new connection rather
-// than reusing the still-pooled HTTP/2 connection.
-func TestDownloadMultipart_StaleHTTP2ConnectionRetriesOnFreshConnection(t *testing.T) {
-	const (
-		total     = 4096
-		nParts    = 4
-		prefixLen = 128
-	)
-
-	full, hash := testPayload(total)
-	srv := staleHTTP2Server(t, full, nParts, prefixLen)
-	dst := filepath.Join(t.TempDir(), "stale-http2.bin")
-	captured := installRawLogger(t)
-
-	it := PlanItem{
-		RelativePath: "stale-http2.bin",
-		URL:          srv.URL + "/stale-http2.bin",
-		Size:         total,
-		AcceptRanges: true,
-		LFS:          true,
-		SHA256:       hash,
-	}
-	cfg := Settings{
-		Concurrency:    nParts,
-		Retries:        5,
-		BackoffInitial: "50ms",
-		BackoffMax:     "100ms",
-		StallTimeout:   "100ms",
-		Verify:         "sha256",
+// TestDownloadMultipart_StaleHTTP2RecoversOnFreshConnection is the acceptance
+// test for the stale HTTP/2 case: a stalled range attempt is retried on a
+// separate connection. The active-sibling case deliberately withholds one
+// part's first prefix so that part's stream is still active while another
+// part's retry starts; closing idle connections cannot satisfy this case
+// because the suspect connection is not idle.
+func TestDownloadMultipart_StaleHTTP2RecoversOnFreshConnection(t *testing.T) {
+	cases := []struct {
+		name        string
+		delayedPart int
+		delay       time.Duration
+	}{
+		{name: "zero-delay-all-parts-stall", delayedPart: -1},
+		{name: "active-sibling", delayedPart: 2, delay: 300 * time.Millisecond},
 	}
 
-	start := time.Now()
-	verified, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, withTestDomain(t, dst, multipartOpts{}), func(ProgressEvent) {})
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("downloadMultipart: %v", err)
-	}
-	if handlerErr := srv.err(); handlerErr != "" {
-		t.Fatalf("HTTP/2 test server handler error: %s", handlerErr)
-	}
-	if !verified {
-		t.Errorf("expected SHA-256 pre-publication verification to run")
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				total     = 4096
+				nParts    = 4
+				prefixLen = 128
+			)
 
-	got, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("read dst: %v", err)
-	}
-	if !bytes.Equal(got, full) {
-		t.Errorf("assembled content mismatch")
-	}
+			full, hash := testPayload(total)
+			srv := staleHTTP2Server(t, full, nParts, prefixLen, tc.delayedPart, tc.delay)
+			dst := filepath.Join(t.TempDir(), "stale-http2.bin")
 
-	chunk := int64(total / nParts)
-	for part := 0; part < nParts; part++ {
-		reqs := srv.requestsFor(part)
-		if len(reqs) != 2 {
-			t.Errorf("part %d: got %d requests, want exactly 2 (stalled attempt + resume): %+v", part, len(reqs), reqs)
-			continue
-		}
-		wantFirst := int64(part) * chunk
-		if reqs[0].start != wantFirst {
-			t.Errorf("part %d first request start = %d, want %d", part, reqs[0].start, wantFirst)
-		}
-		wantResume := wantFirst + int64(prefixLen)
-		if reqs[1].start != wantResume {
-			t.Errorf("part %d resume request start = %d, want exactly %d (committed bytes must not be re-downloaded)", part, reqs[1].start, wantResume)
-		}
-		if reqs[1].remoteAddr == reqs[0].remoteAddr {
-			t.Errorf("part %d retry reused the stalled connection %q; want a fresh connection", part, reqs[0].remoteAddr)
-		}
-	}
+			it := PlanItem{
+				RelativePath: "stale-http2.bin",
+				URL:          srv.URL + "/stale-http2.bin",
+				Size:         total,
+				AcceptRanges: true,
+				LFS:          true,
+				SHA256:       hash,
+			}
+			cfg := Settings{
+				Concurrency:    nParts,
+				Retries:        5,
+				BackoffInitial: "50ms",
+				BackoffMax:     "100ms",
+				StallTimeout:   "100ms",
+				Verify:         "sha256",
+			}
 
-	logs := captured.String()
-	line := retryLogForPart(t, logs, 0)
-	if !strings.Contains(line, "failure=stall") {
-		t.Errorf("part 0 retry log does not name the stall failure: %s", line)
-	}
-	if !strings.Contains(line, "offset=128") {
-		t.Errorf("part 0 retry log does not name the exact resumed offset 128: %s", line)
-	}
+			start := time.Now()
+			verified, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, withTestDomain(t, dst, multipartOpts{}), func(ProgressEvent) {})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("downloadMultipart: %v", err)
+			}
+			if handlerErr := srv.err(); handlerErr != "" {
+				t.Fatalf("HTTP/2 test server handler error: %s", handlerErr)
+			}
+			if !verified {
+				t.Errorf("expected SHA-256 pre-publication verification to run")
+			}
 
-	if elapsed > 5*time.Second {
-		t.Errorf("download took %v; expected prompt recovery from the stale HTTP/2 connection", elapsed)
+			assertDownloaded(t, dst, full)
+			assertMultipartParts(t, srv, nParts, int64(total/nParts), prefixLen, true)
+
+			if tc.delayedPart >= 0 {
+				prefixAt := srv.firstPrefixAt(partKey(tc.delayedPart))
+				if prefixAt.IsZero() {
+					t.Fatalf("delayed part %d never flushed its first prefix", tc.delayedPart)
+				}
+				overlapped := false
+				for part := 0; part < nParts; part++ {
+					if part == tc.delayedPart {
+						continue
+					}
+					reqs := srv.requestsFor(partKey(part))
+					if len(reqs) == 2 && reqs[1].at.Before(prefixAt) {
+						overlapped = true
+					}
+				}
+				if !overlapped {
+					t.Errorf("no sibling retry arrived before delayed part %d's first prefix; the sibling stream was not active during a retry", tc.delayedPart)
+				}
+			}
+
+			if elapsed > 5*time.Second {
+				t.Errorf("download took %v; expected prompt recovery from the stale HTTP/2 connection", elapsed)
+			}
+		})
 	}
 }
 
@@ -577,13 +729,7 @@ func TestDownloadMultipart_SlowButProgressingNotStalled(t *testing.T) {
 		t.Fatalf("downloadMultipart: %v", err)
 	}
 
-	got, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("read dst: %v", err)
-	}
-	if !bytes.Equal(got, full) {
-		t.Errorf("assembled content mismatch")
-	}
+	assertDownloaded(t, dst, full)
 
 	// The total transfer must outlast the stall timeout while every gap
 	// between delivered chunks stayed far below it.
@@ -598,52 +744,235 @@ func TestDownloadMultipart_SlowButProgressingNotStalled(t *testing.T) {
 	}
 }
 
-// TestDownloadMultipart_RetryLogIncludesOffsetAndFailure verifies that the
-// retry log emitted during connection-loss recovery names the failure kind and
-// the exact resumed byte offset.
-func TestDownloadMultipart_RetryLogIncludesOffsetAndFailure(t *testing.T) {
+// TestDownloadSingle_FreshConnectionThroughResolveRedirect proves that the
+// single-path retry runs on a fresh client across the production /resolve/
+// redirect chain: a background HTTP/2 stream keeps the shared connection
+// active, the first content body stalls after a durable prefix, and both the
+// retry's /resolve/ hop and its redirected content request arrive on a
+// different connection and resume at the prefix.
+func TestDownloadSingle_FreshConnectionThroughResolveRedirect(t *testing.T) {
 	const (
 		total     = 4096
-		nParts    = 4
-		prefixLen = 128
+		prefixLen = 64
 	)
 
 	full, hash := testPayload(total)
-	srv := connectionLossServer(t, full, nParts, prefixLen)
-	dst := filepath.Join(t.TempDir(), "log-offset.bin")
-	captured := installRawLogger(t)
+	srv, httpc := redirectFreshConnectionServer(t, full, prefixLen)
+	dst := filepath.Join(t.TempDir(), "redirect.bin")
+
+	// Hold an HTTP/2 stream open on the shared client: the suspect connection
+	// is then not idle, so closing idle connections cannot be what gives the
+	// retry a fresh one.
+	holdResp, err := httpc.Get(srv.URL + "/hold")
+	if err != nil {
+		t.Fatalf("hold request: %v", err)
+	}
+	defer holdResp.Body.Close()
+	if holdResp.ProtoMajor != 2 {
+		t.Fatalf("hold response used HTTP/%d, want HTTP/2", holdResp.ProtoMajor)
+	}
+	holdReqs := srv.requestsFor("hold")
+	if len(holdReqs) != 1 {
+		t.Fatalf("hold requests = %d, want 1", len(holdReqs))
+	}
 
 	it := PlanItem{
-		RelativePath: "log-offset.bin",
-		URL:          srv.URL + "/log-offset.bin",
+		RelativePath: "redirect.bin",
+		URL:          srv.URL + "/o/r/resolve/main/redirect.bin",
 		Size:         total,
 		AcceptRanges: true,
 		LFS:          true,
 		SHA256:       hash,
 	}
 	cfg := Settings{
-		Concurrency:    nParts,
 		Retries:        5,
-		BackoffInitial: "1ms",
-		BackoffMax:     "5ms",
-		StallTimeout:   "1s",
+		BackoffInitial: "20ms",
+		BackoffMax:     "50ms",
+		StallTimeout:   "100ms",
 		Verify:         "sha256",
 	}
 
-	_, err := downloadMultipart(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst, withTestDomain(t, dst, multipartOpts{}), func(ProgressEvent) {})
+	verified, err := downloadSingle(context.Background(), httpc, "", Job{Repo: "o/r"}, cfg, it, dst,
+		singleOpts{Commit: "abc123", CommitPinned: true}, func(ProgressEvent) {})
 	if err != nil {
-		t.Fatalf("downloadMultipart: %v", err)
+		t.Fatalf("downloadSingle: %v", err)
 	}
 	if handlerErr := srv.err(); handlerErr != "" {
-		t.Fatalf("connection-loss server handler error: %s", handlerErr)
+		t.Fatalf("redirect server handler error: %s", handlerErr)
+	}
+	if !verified {
+		t.Errorf("expected SHA-256 pre-publication verification to run")
 	}
 
-	logs := captured.String()
-	line := retryLogForPart(t, logs, 0)
-	if !strings.Contains(line, "failure=connection") {
-		t.Errorf("part 0 retry log does not name the connection failure: %s", line)
+	assertDownloaded(t, dst, full)
+
+	resolveReqs := srv.requestsFor("resolve")
+	if len(resolveReqs) != 2 {
+		t.Fatalf("resolve requests = %d, want 2 (redirect attempt + retry): %+v", len(resolveReqs), resolveReqs)
 	}
-	if !strings.Contains(line, "offset=128") {
-		t.Errorf("part 0 retry log does not name the exact resumed offset 128: %s", line)
+	if resolveReqs[0].remoteAddr != holdReqs[0].remoteAddr {
+		t.Errorf("first /resolve/ request used %q, hold stream used %q; the test did not keep the suspect connection active",
+			resolveReqs[0].remoteAddr, holdReqs[0].remoteAddr)
+	}
+	if resolveReqs[1].remoteAddr == resolveReqs[0].remoteAddr {
+		t.Errorf("retry /resolve/ reused the stalled connection %q; want a fresh connection", resolveReqs[0].remoteAddr)
+	}
+
+	contentReqs := srv.requestsFor("content")
+	if len(contentReqs) != 2 {
+		t.Fatalf("content requests = %d, want 2 (stalled attempt + retry): %+v", len(contentReqs), contentReqs)
+	}
+	if want := fmt.Sprintf("bytes=%d-%d", prefixLen, total-1); contentReqs[1].rangeHeader != want {
+		t.Errorf("content retry Range = %q, want %q", contentReqs[1].rangeHeader, want)
+	}
+	if contentReqs[1].remoteAddr == contentReqs[0].remoteAddr {
+		t.Errorf("redirected content retry reused the stalled connection %q; want a fresh connection", contentReqs[0].remoteAddr)
+	}
+}
+
+// TestDownloadSingle_RetryLogAndRangeBySize covers the single-path retry
+// offset: a pinned known-size transfer resumes with a Range at the durable
+// prefix, while a pinned unknown-size transfer sends no Range and restarts at
+// zero. Both the retry event and the retry log must report that next offset.
+func TestDownloadSingle_RetryLogAndRangeBySize(t *testing.T) {
+	const (
+		total     = 512
+		prefixLen = 64
+	)
+
+	cases := []struct {
+		name       string
+		size       int64
+		verify     string
+		wantRange  string
+		wantOffset string
+		wantFrom   int64
+	}{
+		{
+			name:       "known-size-pinned-resumes",
+			size:       total,
+			verify:     "sha256",
+			wantRange:  fmt.Sprintf("bytes=%d-%d", prefixLen, total-1),
+			wantOffset: fmt.Sprintf("offset=%d ", prefixLen),
+			wantFrom:   prefixLen,
+		},
+		{
+			name:       "unknown-size-pinned-restarts-at-zero",
+			size:       0,
+			verify:     "size",
+			wantRange:  "",
+			wantOffset: "offset=0 ",
+			wantFrom:   0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			full, hash := testPayload(total)
+			srv := singleStallServer(t, full, prefixLen)
+			captured := installRawLogger(t)
+			dst := filepath.Join(t.TempDir(), "single.bin")
+
+			sha := ""
+			if tc.size > 0 {
+				sha = hash
+			}
+			it := PlanItem{
+				RelativePath: "single.bin",
+				URL:          srv.URL + "/single.bin",
+				Size:         tc.size,
+				AcceptRanges: true,
+				LFS:          true,
+				SHA256:       sha,
+			}
+			cfg := Settings{
+				Retries:        3,
+				BackoffInitial: "1ms",
+				BackoffMax:     "5ms",
+				StallTimeout:   "100ms",
+				Verify:         tc.verify,
+			}
+
+			var retryMsg atomic.Pointer[string]
+			verified, err := downloadSingle(context.Background(), srv.Client(), "", Job{Repo: "o/r"}, cfg, it, dst,
+				singleOpts{Commit: "pinned-commit", CommitPinned: true}, func(ev ProgressEvent) {
+					if ev.Event == "retry" {
+						msg := ev.Message
+						retryMsg.Store(&msg)
+					}
+				})
+			if err != nil {
+				t.Fatalf("downloadSingle: %v", err)
+			}
+			if handlerErr := srv.err(); handlerErr != "" {
+				t.Fatalf("single-path test server handler error: %s", handlerErr)
+			}
+			if tc.size > 0 && !verified {
+				t.Errorf("expected SHA-256 pre-publication verification to run")
+			}
+
+			assertDownloaded(t, dst, full)
+
+			reqs := srv.requestsFor("file")
+			if len(reqs) != 2 {
+				t.Fatalf("file requests = %d, want 2 (stalled attempt + retry): %+v", len(reqs), reqs)
+			}
+			if reqs[0].rangeHeader != "" {
+				t.Errorf("first request Range = %q, want none", reqs[0].rangeHeader)
+			}
+			if reqs[1].rangeHeader != tc.wantRange {
+				t.Errorf("retry Range = %q, want %q", reqs[1].rangeHeader, tc.wantRange)
+			}
+
+			line := retryLogLine(t, captured.String(), " path=single.bin")
+			if !strings.Contains(line, tc.wantOffset) {
+				t.Errorf("retry log does not report the next offset (%q): %s", tc.wantOffset, line)
+			}
+			if !strings.Contains(line, "failure=stall") {
+				t.Errorf("retry log does not name the stall failure: %s", line)
+			}
+
+			msg := retryMsg.Load()
+			if msg == nil {
+				t.Fatalf("no retry progress event was emitted")
+			}
+			if !strings.Contains(*msg, fmt.Sprintf("retry from byte %d:", tc.wantFrom)) {
+				t.Errorf("retry event message = %q, want next offset %d", *msg, tc.wantFrom)
+			}
+		})
+	}
+}
+
+// TestRetryFailureClassification locks the retry log vocabulary and the
+// fresh-connection decision to the failure shape.
+func TestRetryFailureClassification(t *testing.T) {
+	apiErr := &APIError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
+	cases := []struct {
+		name  string
+		err   error
+		kind  string
+		fresh bool
+	}{
+		{name: "nil", err: nil, kind: "other", fresh: false},
+		{name: "stall", err: &StallError{Timeout: time.Second}, kind: "stall", fresh: true},
+		{name: "unexpected-eof", err: io.ErrUnexpectedEOF, kind: "connection", fresh: true},
+		{name: "eof", err: io.EOF, kind: "connection", fresh: true},
+		{name: "wrapped-eof", err: fmt.Errorf("read body: %w", io.EOF), kind: "connection", fresh: true},
+		{name: "api-error", err: apiErr, kind: "http", fresh: false},
+		{name: "wrapped-api-error", err: fmt.Errorf("fetch: %w", apiErr), kind: "http", fresh: false},
+		{name: "net-error", err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}, kind: "network", fresh: false},
+		{name: "url-error-wrapping-eof", err: &url.Error{Op: "Get", URL: "https://example.invalid/f", Err: io.EOF}, kind: "connection", fresh: true},
+		{name: "plain-error", err: errors.New("boom"), kind: "other", fresh: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retryFailureKind(tc.err); got != tc.kind {
+				t.Errorf("retryFailureKind = %q, want %q", got, tc.kind)
+			}
+			if got := retryNeedsFreshConnection(tc.err); got != tc.fresh {
+				t.Errorf("retryNeedsFreshConnection = %v, want %v", got, tc.fresh)
+			}
+		})
 	}
 }

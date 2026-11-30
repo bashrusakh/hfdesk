@@ -1772,6 +1772,18 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 	attempt := 0
 	ceiling := absoluteAttemptCeiling(attempts)
 	var lastErr error
+	// freshClient carries the retry-only client for the current attempt: each
+	// retry after a stalled or truncated body must run on a cloned transport
+	// with an empty connection pool. The previous retry client is closed at the
+	// top of the next attempt and the final one when this file returns.
+	var freshClient *http.Client
+	closeFreshClient := func() {
+		if freshClient != nil {
+			freshClient.CloseIdleConnections()
+			freshClient = nil
+		}
+	}
+	defer closeFreshClient()
 	// hwm tracks progress refunds; ignored-Range restarts update it without a
 	// refund. The lifetime ceiling applies only after requests return.
 	hwm := pos
@@ -1814,6 +1826,7 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 	}()
 
 	for {
+		closeFreshClient()
 		unpinnedRestart := !opts.CommitPinned && attempt > 0
 		if unpinnedRestart {
 			// A mutable branch identity cannot authorize stitching bytes from
@@ -1845,12 +1858,20 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 
 		req, _ := http.NewRequestWithContext(attemptCtx, "GET", it.URL, nil)
 		addAuth(req, token)
-		// After a stall or truncated body the transport may still believe the
-		// pooled connection (notably HTTP/2) is usable; mark this attempt as
-		// non-reusable so it never attaches to that connection again.
-		req.Close = retryNeedsFreshConnection(lastErr)
 		if it.Size > 0 && (pos > 0 || forceLastByteRange) {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, it.Size-1))
+		}
+
+		// A retry after a stalled or truncated body must not attach to the
+		// connection that carried the failed attempt, even while sibling
+		// streams keep it active: it runs on a client whose cloned transport
+		// has an empty connection pool.
+		attemptClient := httpc
+		if retryNeedsFreshConnection(lastErr) {
+			if fresh := freshRetryClient(httpc); fresh != nil {
+				attemptClient = fresh
+				freshClient = fresh
+			}
 		}
 
 		// waitResp carries a throttling response (429/503) whose Retry-After /
@@ -1862,7 +1883,7 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 		// refund decision compares the final pos against it (see below).
 		preHwm := hwm
 
-		resp, err := httpc.Do(req)
+		resp, err := attemptClient.Do(req)
 		if err != nil {
 			lastErr = err
 		} else {
@@ -2089,14 +2110,14 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 		}
 		remaining--
 		attempt++
-		// The next request's offset: a pinned transfer resumes from the durable
-		// prefix, while an unpinned retry truncates back to zero at the top of
-		// the next iteration.
+		// The next request's offset: a pinned transfer with a known size
+		// resumes from the durable prefix, while an unpinned retry truncates
+		// back to zero at the top of the next iteration and an unknown-size
+		// response never sends a Range, so its retry also starts at byte zero.
 		nextOffset := pos
-		if !opts.CommitPinned {
+		if !opts.CommitPinned || it.Size <= 0 {
 			nextOffset = 0
 		}
-		freshConnection := retryNeedsFreshConnection(lastErr)
 		emit(ProgressEvent{Event: "retry", Path: it.RelativePath, Attempt: attempt, Message: fmt.Sprintf("retry from byte %d: %s", nextOffset, lastErr)})
 		downloadLog.Warn("download retry",
 			"repo", job.Repo,
@@ -2112,12 +2133,6 @@ func downloadSingle(ctx context.Context, httpc *http.Client, token string, job J
 				cleanupPartialsOnCancel(cfg, dst, opts.Domain)
 			}
 			return false, ctx.Err()
-		}
-		if freshConnection {
-			// Drop the pooled connection the failed attempt used. The next
-			// request is also marked non-reusable, so an integrated HTTP/2
-			// transport cannot attach the retry to the same dead connection.
-			httpc.CloseIdleConnections()
 		}
 	}
 	return false, lastErr
