@@ -23,6 +23,33 @@ if (!source.includes(MARKER)) {
   process.exit(1);
 }
 
+// The harness stubs the DOM, so a renamed class or a dropped aria-live
+// attribute in the shipped markup would leave every behavioral scenario
+// green. Pin the two selectors app.js queries against the real index.html.
+const markup = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'assets', 'static', 'index.html'),
+  'utf8'
+);
+
+function startTag(pattern) {
+  const match = markup.match(pattern);
+  return match ? match[0] : null;
+}
+
+function attributeOf(tag, name) {
+  if (!tag) return null;
+  const match = tag.match(new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`));
+  return match ? match[1] : null;
+}
+
+const statusTextTag = startTag(/<[a-z][^>]*\sclass="[^"]*\bstatus-text\b[^"]*"[^>]*>/i);
+const statusIndicatorTag = startTag(/<[a-z][^>]*\sclass="[^"]*\bstatus-indicator\b[^"]*"[^>]*>/i);
+
+ok(statusTextTag, 'index.html ships the .status-text element the harness maps');
+eq(attributeOf(statusTextTag, 'aria-live'), 'polite',
+  '.status-text keeps aria-live="polite" so the failure status is announced');
+ok(statusIndicatorTag, 'index.html ships the .status-indicator element the harness maps');
+
 function makeClassList() {
   const values = new Set();
   return {
@@ -356,7 +383,7 @@ async function testFilePreviewStatus() {
   await testStaleProbeDoesNotRewriteNewerSession();
   await testHealthDeadline();
   await testFilePreviewStatus();
-  console.log(`PASS: ${assertions} websocket-status assertions against real app.js`);
+  console.log(`PASS: ${assertions} websocket-status assertions against real app.js and index.html`);
 })().catch(error => {
   console.error('ws-status-ui FAILED:', error && error.message ? error.message : error);
   if (error && error.stack) console.error(error.stack);

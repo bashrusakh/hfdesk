@@ -233,7 +233,7 @@ a {
 .status-text a {
   color: var(--color-primary-hover);
   margin-left: 4px;
-  text-decoration: none;
+  text-decoration: underline;
   transition: text-decoration 0.15s;
 }
 
