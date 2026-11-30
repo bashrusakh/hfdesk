@@ -144,8 +144,63 @@ func (h *WSHub) BroadcastJob(job *Job) {
 	h.Broadcast("job_update", job)
 }
 
+// wsUpgradeWarnInterval is the minimum time between "missing WebSocket
+// upgrade headers" warnings. A client whose socket is being retried through a
+// misconfigured reverse proxy reconnects roughly every three seconds; emitting
+// one record per attempt would flood the log, so the warning is rate-limited.
+const wsUpgradeWarnInterval = time.Minute
+
+// wsUpgradeWarnMessage describes a handshake that arrived without the
+// WebSocket upgrade headers: what is missing, the likely cause (a reverse
+// proxy that did not forward the Upgrade and Connection headers), and the
+// remedy (enable WebSocket support in the proxy, keep HTTP/1.1 to the
+// upstream, and preserve the original Host header).
+const wsUpgradeWarnMessage = "websocket upgrade refused: the handshake did not carry the " +
+	"WebSocket upgrade headers (Upgrade: websocket and Connection: upgrade). " +
+	"This usually means a reverse proxy did not forward the Upgrade and " +
+	"Connection headers. Enable WebSocket support in the proxy, keep HTTP/1.1 " +
+	"to the upstream, and preserve the original Host header."
+
+// wsUpgradeWarnGate rate-limits the missing-upgrade warning. It is package
+// state so tests can reset it to a fresh zero value.
+type wsUpgradeWarnGate struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// shouldWarn reports whether a warning should be emitted now, under the
+// one-per-window rate limit, and advances the gate when it should.
+func (g *wsUpgradeWarnGate) shouldWarn(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.Sub(g.last) < wsUpgradeWarnInterval {
+		return false
+	}
+	g.last = now
+	return true
+}
+
+var wsUpgradeWarn wsUpgradeWarnGate
+
+// warnMissingUpgrade emits the actionable rate-limited warning for a
+// handshake that arrived without the WebSocket upgrade headers.
+func warnMissingUpgrade() {
+	if !wsUpgradeWarn.shouldWarn(time.Now()) {
+		return
+	}
+	websocketLog.Warn(wsUpgradeWarnMessage)
+}
+
 // handleWebSocket handles WebSocket connections.
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	// A reverse proxy that forwards the socket but drops the Upgrade and
+	// Connection headers makes the upgrader refuse the handshake with a bare
+	// 400. Detect that specific condition up front so one actionable warning
+	// is emitted, then let the upgrader produce its exact response unchanged.
+	if !websocket.IsWebSocketUpgrade(r) {
+		warnMissingUpgrade()
+	}
+
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
