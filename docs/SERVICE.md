@@ -18,14 +18,15 @@ about where an interactive run reads its config.
 
 ```bash
 hfdesk service install          # per-user service on Linux/macOS
+hfdesk service start            # start it now
 hfdesk service status           # where it is registered and what it binds
 ```
 
-The dashboard is then served on <http://127.0.0.1:8080>.
+The service listens on <http://127.0.0.1:8080> by default. The explicit `start` is safe when an installation is already running.
 
 ## Prerequisites
 
-- A HFDesk binary at a stable, absolute path (see [Upgrades](#upgrades)).
+- A HFDesk binary at a stable, absolute path (see [Upgrades](#upgrades)). Keep the executable and every parent directory writable only by trusted administrators or the account that maintains the installation. A service account's read/execute access does not make an executable path safe if an untrusted account can replace the binary or one of its parent directories.
 - Administrator rights for a machine-wide (`--system`) install/remove, `start`, `stop` and
   `restart`; `hfdesk service` never elevates itself.
 - The machine-wide Linux/macOS service account, already created (`hfdesk` on Linux, `_hfdesk` on
@@ -179,7 +180,9 @@ rotate the files it owns): the bounded `hfdesk.log` is the real log sink there.
 `status` states: `running`, `stopped`, `starting`, `stopping`, `failed`, `broken`, `masked`,
 `masked-runtime`, `unknown`, `not-installed`. A missing executable reads `broken` — the instance
 it started may still be running, the `Detail` says so. `masked` is persistent, `masked-runtime`
-was placed with `systemctl mask --runtime`; neither starts until an administrator unmasks it.
+was placed with `systemctl mask --runtime`; neither starts until it is unmasked. For a machine-wide
+(`--system`) unit, an administrator must unmask it; for a per-user (`--user`) unit, its owner can
+unmask it without machine-wide administrator rights.
 
 | Code | Meaning |
 |---|---|
@@ -196,11 +199,14 @@ The commands are idempotent where the wanted state is already reached: `uninstal
 registration, `start` on a running service and `stop` on a stopped or missing one succeed;
 `start` and `restart` need a registration and fail without one.
 
-A stop is a **graceful** shutdown: the HTTP server drains requests (up to 10 s), then the job
-manager cancels and drains jobs and writes the job list back (up to 10 s again) — a shared
-budget of **25 s**, published as `TimeoutStopSec=25s` on Linux, `ExitTimeOut` 25 on macOS, the
-bounded wait of the Windows handler. The instance is never killed to make a stop succeed; a stop
-deletes nothing — the next start finds the job list and history again.
+A stop requests a **graceful** shutdown: the HTTP server drains requests (up to 10 s), then the
+job manager cancels and drains jobs and writes the job list back (up to 10 s again). The shared
+supervisor budget is **25 s**. On Linux, systemd terminates an instance that is still running when
+`TimeoutStopSec=25s` expires. On macOS, launchd waits within the budget, unloads the job even when
+shutdown overruns, and reports the timeout rather than claiming an orderly stop. The Windows
+service handler also uses a bounded wait and reports a stop that does not settle. Treat a timeout
+as an unsuccessful shutdown; do not assume in-flight jobs were saved. A successful stop deletes
+no user data — the next start reads the existing job list and history.
 
 **Uninstall never deletes user data.** It removes the registration only — not the models, the
 cache, the config file, the jobs, the history or the logs. Removing instance state is a
@@ -233,10 +239,12 @@ refuses.
 HFDesk never writes `StateDirectory=`, `LogsDirectory=` or `RuntimeDirectory=`: those directives
 may recursively re-own an existing model or cache tree.
 
-A first installation enables the unit for the boot of the scope; a repeat never runs `enable`
-(enabled stays enabled, `--runtime` enablement stays runtime-only, disabled stays disabled); a
-masked unit is never unmasked — the error names `systemctl unmask hfdesk.service` or
-`systemctl unmask --runtime hfdesk.service`, with the scope prefix.
+A first systemd installation enables the unit for the boot of the scope but does **not** start it;
+run `hfdesk service start` after installing. A repeat never runs `enable` (enabled stays
+enabled, `--runtime` enablement stays runtime-only, disabled stays disabled). A masked unit is
+never unmasked automatically. For a system unit, unmask as an administrator with
+`systemctl unmask hfdesk.service` (or add `--runtime` for a runtime mask); for a user unit, use
+`systemctl --user unmask hfdesk.service` (or `systemctl --user unmask --runtime hfdesk.service`).
 
 **HFDesk never enables linger.** Booting without a login is an explicit decision:
 `loginctl enable-linger <user>`.
@@ -270,6 +278,11 @@ On macOS the restart report follows what launchd accepted; it does not run the r
 of the other platforms.
 
 ### Windows (Service Control Manager)
+
+The first `hfdesk service install --system` from the command line registers the service but
+leaves it stopped; follow it with `hfdesk service start --system`. Reinstalling an existing
+registration preserves its running/stopped state. This differs from the desktop app's
+**Install service…** action, which uses a separate install-and-start flow and verifies readiness.
 
 The SCM is used **directly through the Go API**, never `sc.exe` or PowerShell. Windows
 registers machine-wide services only; command-line actions need an **elevated shell** —

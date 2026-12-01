@@ -3,7 +3,7 @@
 The [README](../README.md#docker) has the short version; this page is the full
 reference.
 
-The dashboard has no authentication; see the [exposure warning](../README.md#as-a-background-service).
+The dashboard has no built-in authentication; read [Network exposure and security](../README.md#network-exposure-and-security) before publishing its port.
 
 ## What lives under `/data`
 
@@ -39,7 +39,7 @@ together with `--cap-drop=ALL` works, and Kubernetes can use `runAsUser`/
 
 ```bash
 docker run --rm --user 568:568 --read-only --cap-drop=ALL \
-  --security-opt=no-new-privileges -p 8080:8080 \
+  --security-opt=no-new-privileges -p 127.0.0.1:8080:8080 \
   -v hfdesk-data:/data \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
@@ -71,11 +71,24 @@ Docker resolves the path on the daemon host, not on the machine running the CLI.
 ## Compose
 
 The repository ships [`docker-compose.yml`](../docker-compose.yml). It mounts `./hfdesk-data:/data` next
-to the compose file and sets `PUID`/`PGID` to `1000:1000`. Start it with:
+to the compose file and sets `PUID`/`PGID` to `1000:1000`. Its current port mapping,
+`8080:8080`, publishes on **all host interfaces**. Because HFDesk has no built-in
+authentication, change the mapping to loopback before starting it for local access or a
+same-host reverse proxy:
+
+```yaml
+ports:
+  - "127.0.0.1:8080:8080"
+```
+
+Then start it:
 
 ```bash
 docker compose up -d
 ```
+
+A proxy in another container can instead reach HFDesk over a shared Docker network; do not
+publish an unauthenticated backend to the public network just to make it reachable by a proxy.
 
 ## Upgrading
 

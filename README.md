@@ -4,169 +4,126 @@
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://pkg.go.dev/github.com/bashrusakh/hfdesk)
 [![License](https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge)](LICENSE)
 
-**A local web dashboard for finding, analyzing, downloading, and managing
-Hugging Face models and datasets.**
+**A self-hosted web dashboard for finding, analyzing, downloading, and managing Hugging Face models and datasets.**
 
-One static binary with the UI built in. Start it, and the dashboard opens in
-your browser; everything it downloads stays on your machine.
+HFDesk is a single Go binary with the web UI embedded. It runs locally, stores downloads on your own disks, and can also run in Docker or as a supervised service.
 
 ![HFDesk Models view: Hub search beside an open model card](docs/screenshots/hfdesk-models.png)
 
-*Search the Hub on the left, read a repository in place on the right.*
+## Network exposure and security
+
+HFDesk has **no built-in authentication**. Anyone who can reach its HTTP port can use the dashboard and API, including changing settings, starting downloads, and deleting cached files. Do not expose an unprotected instance to an untrusted network or the Internet.
+
+The ordinary interactive command, `hfdesk`, listens on **`0.0.0.0:8080`** by default (all IPv4 interfaces). The browser opens `127.0.0.1:8080`, but that browser URL does **not** mean the server is bound to loopback. The interactive CLI's `--port` option changes only the port; it has no host-bind option. Restrict access with the host firewall or use one of the deployment modes below.
+
+- **Docker:** publish the container port on host loopback, for example `127.0.0.1:8080:8080`. The shipped Compose file currently publishes `8080:8080` on all host interfaces; change it to `127.0.0.1:8080:8080` for local or same-host proxy access.
+- **Background service:** the service binds to `127.0.0.1:8080` by default. Keep it there and put an authenticating reverse proxy in front when remote access is needed. If you change `--listen` to a non-loopback address, restrict direct access to the service port so the proxy cannot be bypassed.
+- **Local browser caveat:** a web page opened on the same machine may still be able to reach a loopback service. A reverse proxy's login is not authentication built into HFDesk.
+
+See [Service mode](docs/SERVICE.md#network-exposure) and [Docker](docs/DOCKER.md) before publishing a port.
 
 ## Install
 
-**Download a release.** Prebuilt Linux, macOS, and Windows binaries are on the
-[Releases](https://github.com/bashrusakh/hfdesk/releases) page, alongside a
-Linux RPM. Every release ships a `checksums.txt` with SHA-256 sums, and file
-names carry the release tag (`hfdesk_linux_amd64_v1.3.0`,
-`hfdesk_darwin_arm64_v1.3.0`).
+Download a prebuilt binary for Linux, macOS, or Windows from the [Releases](https://github.com/bashrusakh/hfdesk/releases) page. Releases include SHA-256 checksums in `checksums.txt`; verify the downloaded asset before running it.
 
-**Install with Go.** Go 1.26 or newer is required (see [`go.mod`](go.mod)):
+Go 1.26 or newer is required to build from source. To install the CLI with Go:
 
 ```bash
 go install github.com/bashrusakh/hfdesk/cmd/hfdesk@latest
 ```
 
-**Use Docker.** The official image is `ghcr.io/bashrusakh/hfdesk:latest` — see
-[Docker](#docker).
+Windows releases include two programs:
 
-Windows has two builds; pick the one that fits (details in
-[Windows desktop app](#windows-desktop-app)):
-
-| Download | Use it for |
+| Download | Intended use |
 |---|---|
-| `hfdesk_windows_amd64_v1.3.0.exe` | a terminal, a script, a service |
-| `hfdesk-desktop_windows_amd64_v1.3.0.exe` | everyday desktop use |
+| `hfdesk_windows_amd64_<version>.exe` | Terminal, scripts, and service management. |
+| `hfdesk-desktop_windows_amd64_<version>.exe` | Desktop use with a tray icon and Logs window. |
 
-Start it:
+## Start
+
+Run the binary:
 
 ```bash
 hfdesk
 ```
 
-HFDesk opens the dashboard at [http://127.0.0.1:8080](http://127.0.0.1:8080)
-automatically. Common options:
+HFDesk opens the dashboard at <http://127.0.0.1:8080>. Remember that the interactive server still listens on all IPv4 interfaces unless the host firewall restricts it.
 
-| Option | What it does |
+| Option | Purpose |
 |---|---|
-| `--port 9090` | Serve on another port. |
+| `--port 9090` | Change the HTTP port. It does not change the bind address. |
 | `--no-open` | Do not open the browser automatically. |
-| `--token hf_xxx` | Pass a Hugging Face token. |
+| `--token hf_xxx` | Set a Hugging Face token for this run. |
 | `--cache-dir /mnt/ssd/huggingface` | Choose the cache root. |
-| `--local-dir /mnt/models` | Write real `owner/model` folders instead of the cache layout. |
-| `--log-level`, `--log-file` | Set log verbosity or write a rotating log file. |
+| `--local-dir /mnt/models` | Write real `owner/model` folders instead of the Hub cache layout. |
+| `--stall-timeout 30s` | Set the no-progress timeout for a response body. |
+| `--log-level debug`, `--log-file /var/log/hfdesk.log` | Set log verbosity and an optional rotating log file. |
 
-### Docker
+## Docker
 
-The image is `ghcr.io/bashrusakh/hfdesk:latest`. One volume keeps settings, jobs, history and the cache under `/data`:
+The official image is `ghcr.io/bashrusakh/hfdesk:latest`. One volume under `/data` persists settings, jobs, history, and the Hugging Face cache.
+
+For local access or a reverse proxy running on the same host, bind the published port to loopback:
 
 ```bash
-docker run --rm -p 8080:8080 \
+docker run --rm -p 127.0.0.1:8080:8080 \
   -v hfdesk-data:/data \
   ghcr.io/bashrusakh/hfdesk:latest
 ```
 
-`PUID`/`PGID` set the UID/GID (default `1000`); `UMASK` sets the file mask (default `022`). The shipped [docker-compose.yml](docker-compose.yml) does this. The dashboard has no authentication — read the [exposure warning](#as-a-background-service). Full reference: [docs/DOCKER.md](docs/DOCKER.md).
+The image supports `PUID` and `PGID` (default `1000`) and `UMASK` (default `022`). The repository's Compose example is [docker-compose.yml](docker-compose.yml); its current port mapping publishes on all host interfaces, so change it to `127.0.0.1:8080:8080` before using it for local-only access. Read the [Docker reference](docs/DOCKER.md) for storage, permissions, upgrades, and Compose details.
 
-## A quick tour
-
-Three habits run through the app: look before you download, never lose a
-finished byte, and keep the layout you already have.
+## What it does
 
 ### Find and inspect
 
-Search models and datasets on the Hub, sort by downloads or filter by type,
-and open a repository without leaving the dashboard. The repository's README
-renders in place, the **Files** tab shows the exact tree with tri-state
-selection, and **Community** lists discussions and pull requests.
-
-The analysis inspects the repository and gives you GGUF quantization rows with
-size, RAM estimate, and quality, plus a recommended pick. Sharded GGUF files are
-grouped into one choice, and EXL2/EXL3 bitrate branches download whole. Storage
-chips above the model list show free space before you commit to a download.
+Search Hugging Face models and datasets, inspect repository files and README content, and browse discussions and pull requests. Analysis identifies GGUF quantizations, groups shards, estimates size and RAM, and can recommend an artifact. EXL2/EXL3 branches are treated as whole downloadable variants.
 
 ![Model analysis with GGUF quantization rows, sizes, RAM estimates, and a recommended pick](docs/screenshots/hfdesk-analysis.png)
 
-*Every quantization in one table, with the recommended row marked.*
-
 ### Download and resume
 
-Downloads run with parallel connections per file and resumable partials;
-transient failures retry. Each job shows its stage, progress, speed, and ETA,
-and you can pause, cancel, or retry it. The concurrent-download limit caps how
-many jobs run at once and queues the rest in order.
+Parallel connections, resumable partial files, retries, verification, speed limits, and a queue for concurrent jobs. Each job reports its stage, progress, speed, and ETA; pause, cancel, and retry are available where the job state allows them.
 
 ![Active Jobs with a running download, speed limit, progress, and pause and cancel actions](docs/screenshots/hfdesk-jobs.png)
 
-*Live jobs, with transfer state and controls in one place.*
+### Manage local storage
 
-### Keep the cache in order
-
-Browse the standard Hugging Face cache, the friendly `models/` and `datasets/`
-views, and extra model folders such as `D:\Models` from LM Studio. See sizes
-and file counts, filter the list, rebuild friendly links, and delete a whole
-model — or remove one quantization while the blobs other entries still use
-stay in place.
+Browse the Hugging Face cache, friendly `models/` and `datasets/` views, and additional model folders. Inspect sizes, rebuild friendly links, and remove a repository or selected quantization while shared cache blobs remain protected.
 
 ![Local Cache with storage totals, search, filters, and per-repository sizes](docs/screenshots/hfdesk-cache.png)
 
-*One browser for the Hub cache, friendly views, and added model folders.*
+### Mirror and history
 
-### Mirror to another drive
-
-Point HFDesk at a NAS, a USB drive, or another machine. Compare both sides,
-push only what is missing, pull files back, or opt into verify, force, and
-delete-extra for a sync.
+Compare local storage with a NAS, USB drive, or another directory; push or pull missing files and opt into verification or stricter sync options. Completed and failed jobs remain in History with their revision, size, result, and destination.
 
 ![Mirror targets and sync controls for a NAS, USB drive, or another machine](docs/screenshots/hfdesk-mirror.png)
 
-*Compare, push, pull, and opt into the stricter sync checks.*
-
-### Review what happened
-
-Every completed or failed job lands in History with its repository, revision,
-file count, size, when it finished, result, and output directory.
-
 ![Download history with repository, status, file count, size, time, and output directory](docs/screenshots/hfdesk-history.png)
-
-*A record of completed and failed downloads.*
 
 ## Configure
 
-**Config file.** HFDesk looks for `hfdesk.json`, `hfdesk.yaml`, or `hfdesk.yml`
-in the directory you start it from, then in the binary's directory, then in your
-per-user config directory. On Linux that directory is `$XDG_CONFIG_HOME/HFDesk`
-(default `~/.config/HFDesk`); on macOS it is
-`~/Library/Application Support/HFDesk`, and on Windows `%AppData%\HFDesk`. If no
-file exists, the per-user `hfdesk.json` is used. HFDesk writes settings saved in
-the UI to the file in use and updates an existing file in place.
+**Configuration file.** HFDesk searches for `hfdesk.json`, `hfdesk.yaml`, or `hfdesk.yml` in the current working directory, then beside the executable, then in the per-user configuration directory. The default per-user locations are:
 
-**Token.** HFDesk resolves the Hugging Face token as `--token`, then `HF_TOKEN`,
-then the config file:
+| Platform | Default directory |
+|---|---|
+| Linux | `~/.config/HFDesk` (or `$XDG_CONFIG_HOME/HFDesk`) |
+| macOS | `~/Library/Application Support/HFDesk` |
+| Windows | `%AppData%\HFDesk` |
+
+Settings saved from the UI are written to the configuration file selected for that run.
+
+**Hugging Face token.** The precedence is `--token`, then `HF_TOKEN`, then the config file:
 
 ```bash
 HF_TOKEN=hf_xxx hfdesk
 ```
 
-A supervised service reads the token from its own config file and ignores
-`HF_TOKEN`.
+A supervised service uses its own configuration file and deliberately ignores `HF_TOKEN`.
 
-**Cache and local files.** `--cache-dir` sets the root for the friendly
-`models/` and `datasets/` folders, falling back to `HF_HOME`, then
-`~/.cache/huggingface`. The Hub cache lives in `<cache root>/hub`; a non-empty
-`HF_HUB_CACHE` selects that exact directory instead:
+**Cache and output paths.** `--cache-dir` selects the cache/friendly-view root; otherwise HFDesk uses `HF_HOME`, then the standard Hugging Face cache location. The Hub cache normally lives under `<cache root>/hub`; a non-empty `HF_HUB_CACHE` selects that Hub directory directly. `--local-dir` writes ordinary `owner/model` folders instead of the cache layout. Settings also supports per-type destination folders for GGUF, Safetensors/LLM, Audio, Diffusion, and Embedding downloads.
 
-```bash
-HF_HUB_CACHE=/mnt/shared-hf-store hfdesk --cache-dir /mnt/friendly-views
-```
-
-`--local-dir` writes real `owner/model` folders instead of the cache layout.
-You can also send downloads to a folder per model type under **Type folders**
-in Settings — **GGUF models**, **Safetensors / LLM**, **Audio**, **Diffusion**,
-and **Embedding**.
-
-A config file with the common settings:
+Example configuration:
 
 ```json
 {
@@ -177,14 +134,7 @@ A config file with the common settings:
   "multipart-threshold": "32MiB",
   "verify": "size",
   "retries": 4,
-  "endpoint": "https://huggingface.co"
-}
-```
-
-**Proxy.** Add a proxy block:
-
-```json
-{
+  "endpoint": "https://huggingface.co",
   "proxy": {
     "url": "socks5://proxy.internal:1080",
     "username": "user",
@@ -194,64 +144,44 @@ A config file with the common settings:
 }
 ```
 
-> [!WARNING]
-> Saved configuration can contain credentials in plaintext. On Unix the file is
-> created owner-only (`0600`).
+Configuration may contain credentials in plaintext. On Unix, HFDesk creates its configuration file with owner-only permissions (`0600`); protect existing files and backups as well.
 
 ![Settings with storage layout, local folders, type folders, and transfer controls](docs/screenshots/hfdesk-settings.png)
 
-*Settings cover the cache layout, type folders, transfer limits, and verification.*
+## Windows desktop app
 
-The storage fields the API reports are described in
-[docs/API.md](docs/API.md#settings).
+The desktop build is intended for everyday Windows use; the console build is used for
+terminals, scripts, and service commands. Keep the two executables from the **same release**
+beside each other when using the desktop app's service installation flow.
 
-## Run it your way
+The desktop app lives in the system tray. A left click opens the **Logs** window; the tray
+menu includes **Open HFDesk**, **Install service…**, service actions, and **Quit HFDesk**.
+The Logs window requires the
+[Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Without it, HFDesk reports the missing runtime while the server, tray icon, and web UI keep
+working. See [the Windows desktop host reference](docs/SERVICE.md#the-windows-desktop-host).
 
-### Windows desktop app
+## Run as a service
 
-Windows ships a console binary for terminals, scripts and services, and a
-desktop app for everyday use; pick one in [Install](#install). The desktop app
-needs the console program of the same release beside it to install the service.
-
-The desktop app lives in the tray: a left click opens **Logs** (server status,
-active jobs and live records), and the menu offers **Open HFDesk**, **Install
-service…**, the service actions and **Quit HFDesk**. **Logs** needs the
-[Microsoft Edge WebView2 Evergreen runtime](https://developer.microsoft.com/microsoft-edge/webview2/);
-without it HFDesk says so and the server, tray icon and web UI keep working.
-Details: [docs/SERVICE.md](docs/SERVICE.md#the-windows-desktop-host).
-
-### As a background service
-
-HFDesk can run headless under systemd, launchd, or the Windows Service Control
-Manager:
+HFDesk can run headless under systemd (Linux), launchd (macOS), or the Windows Service Control Manager. A service has its own config, state, and log paths; it does not reuse the interactive run's files.
 
 ```bash
 hfdesk service install
+hfdesk service start
 hfdesk service status
 ```
 
-A service installation binds loopback by default (`127.0.0.1:8080`).
+The service binds to loopback (`127.0.0.1:8080`) by default. The separate `--listen` option belongs to service installation; it is not an interactive CLI option. HFDesk still has no built-in authentication, so do not make a non-loopback service port reachable except through a controlled, authenticating proxy.
 
-```bash
-hfdesk service install --listen 0.0.0.0:8080
-```
+See [Service mode](docs/SERVICE.md) for scopes, paths, lifecycle semantics, credentials, logs, upgrades, and the Windows desktop host.
 
-> [!WARNING]
-> The dashboard has no authentication: anyone who can reach the port can use it, including deleting cached models. Keep it on loopback or behind an authenticating proxy, and make the instance reachable only through that proxy; a same-machine browser page may still reach loopback.
+## Reverse proxy
 
-See [docs/SERVICE.md](docs/SERVICE.md) for scopes, state paths, credentials,
-logs, upgrades, and platform notes.
+When a reverse proxy fronts HFDesk, add authentication at the proxy and block direct access to the backend port. The WebSocket endpoint `/api/ws` requires the browser's `Origin` to match the forwarded `Host` (including port). Use HTTP/1.1 and forward `Upgrade` and `Connection`; preserve the browser's `Host` header.
 
-### Reverse proxy
+## Build and test
 
-Point the proxy at HFDesk and keep the browser's `Host`: the `/api/ws`
-handshake is accepted only when the browser's `Origin` matches the forwarded
-`Host` (host and port), otherwise it is refused with `403`. The proxy must use
-HTTP/1.1 and forward `Upgrade` and `Connection`.
-
-## Build from source
-
-Requires Go 1.26 (see [`go.mod`](go.mod)):
+Requires Go 1.26 or newer:
 
 ```bash
 git clone https://github.com/bashrusakh/hfdesk
@@ -260,51 +190,24 @@ go build -o hfdesk ./cmd/hfdesk
 ./hfdesk
 ```
 
-Run the tests:
+Run the test suite:
 
 ```bash
 go test ./...
 go test ./... -race
 ```
 
-<details>
-<summary>Windows desktop build</summary>
-
-The desktop build uses the GUI subsystem and an embedded resource for the icon
-and application manifest:
-
-```bash
-go install github.com/akavel/rsrc@v0.10.2
-go run ./cmd/hfdesk/genico.go
-rsrc -ico cmd/hfdesk/hfdesk.ico -manifest cmd/hfdesk-desktop/hfdesk.manifest -o cmd/hfdesk-desktop/resource_windows_amd64.syso
-go build -ldflags "-H=windowsgui" -o hfdesk-desktop.exe ./cmd/hfdesk-desktop
-```
-
-Cross-compile the desktop build from another operating system:
-
-```bash
-GOOS=windows go build -ldflags "-H=windowsgui" -o hfdesk-desktop.exe ./cmd/hfdesk-desktop
-```
-
-A build without the flag or the resource still works, but opens a console
-window, and the app explains how to rebuild it correctly.
-
-</details>
+The Windows desktop build has additional GUI resources and is separate from the console binary; see the [service reference](docs/SERVICE.md#the-windows-desktop-host) for its desktop-host behavior.
 
 ## Documentation
 
-- [docs/API.md](docs/API.md) — the local JSON API reference
-- [docs/SERVICE.md](docs/SERVICE.md) — service mode reference
-- [docs/DOCKER.md](docs/DOCKER.md) — Docker reference
-- [pkg/hfdownloader/doc.go](pkg/hfdownloader/doc.go) — downloader and cache
-  correctness contract
-- [CHANGELOG.md](CHANGELOG.md) — release history, with long-form notes in
-  [docs/releases](docs/releases/README.md)
-- [CONTRIBUTING.md](CONTRIBUTING.md) — commit and pull request conventions
+- [API reference](docs/API.md) — local HTTP and WebSocket API.
+- [Service reference](docs/SERVICE.md) — service installation, lifecycle, scopes, and platform-specific behavior.
+- [Docker reference](docs/DOCKER.md) — container paths, permissions, Compose, and upgrades.
+- [Downloader contract](pkg/hfdownloader/doc.go) — canonical downloader, resume, verification, and cache-correctness rules.
+- [Changelog](CHANGELOG.md) and [long-form release notes](docs/releases/README.md).
+- [Contributing](CONTRIBUTING.md) and [agent guidance](AGENTS.md).
 
 ## Credits
 
-HFDesk is a fork of
-[bodaay/HuggingFaceModelDownloader](https://github.com/bodaay/HuggingFaceModelDownloader).
-Original copyright and license notices are retained. Licensed under the
-[Apache License 2.0](LICENSE).
+HFDesk is a fork of [bodaay/HuggingFaceModelDownloader](https://github.com/bodaay/HuggingFaceModelDownloader). Original copyright and license notices are retained. Licensed under the [Apache License 2.0](LICENSE).

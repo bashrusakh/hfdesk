@@ -174,7 +174,7 @@ Branch-variant downloads never write the shared friendly view; their blobs and p
 
 | Warning field | Meaning |
 |---|---|
-| `code` | `both_namespace_detection_degraded`. |
+| `code` | `both_namespace_detection_degraded`: the post-analysis dataset-namespace existence probe failed, so HFDesk did not establish whether the same repository also exists as a dataset. Treat that second namespace as unknown, not absent. |
 | `message` | Underlying failure text, including actionable timeout text. |
 | `causes` | Stable reason codes: `probe_timeout`, `probe_unavailable`. |
 | `retryable` | Repeating the same request may complete the optional work. |
@@ -314,7 +314,7 @@ POST /api/plan
 | `exactMatch` | Exact filter matching; no substring widening. |
 | `strictFiles` | Treat filters as exact file paths. |
 | `branchVariant` | Whole EXL2/EXL3 branch selected by revision. |
-| `appendFilterSubdir` | Apply the winning filter directory to real-download flat/friendly-view destinations; `/api/plan` stays repository-relative. |
+| `appendFilterSubdir` | On a real download, prefix flat/friendly destinations only for plan items with a non-empty `destinationSubdir` (the selected GGUF/LFS payload shapes the planner marks). Ordinary non-GGUF/non-LFS model files and dataset data rows keep repository-relative destinations. Plan paths and HF snapshot paths remain repository-relative. |
 | `shardRanges` | Narrow selected shard families to ranges. |
 | `routeKey` | Closed configured download-route key. |
 | `localDir`, `localRepo` | Destination override and folder-name override where supported. |
@@ -623,7 +623,7 @@ Local deletion uses the established traversal/symlink/root checks, flat-tree adm
 |---|---|
 | `downloaded`, `downloadStatus` | Completion and `complete`/`missing`. |
 | `storageMode` | `hf-cache` or `local`. |
-| `destinationRoot` | Hub snapshot root or app-owned payload directory. |
+| `destinationRoot` | In `hf-cache` mode, the repository cache directory under the Hub cache; branch-variant files are inside its `snapshots/<commit>/` directory. In `local` mode, the app-owned branch-variant payload directory. It is not the individual snapshot directory in HF-cache mode. |
 | `commit`, `artifactPath` | Resolved commit and completion-record path. |
 | `expectedFiles`, `files[]` | Expected count and recorded files with names/sizes. |
 
