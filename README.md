@@ -163,7 +163,7 @@ working. See [the Windows desktop host reference](docs/SERVICE.md#the-windows-de
 
 ## Run as a service
 
-HFDesk can run headless under systemd (Linux), launchd (macOS), or the Windows Service Control Manager. A service has its own config, state, and log paths; it does not reuse the interactive run's files.
+HFDesk can run under systemd (Linux), launchd (macOS), or the Windows Service Control Manager, with a separate config, state, and log directory.
 
 ```bash
 hfdesk service install
@@ -171,7 +171,7 @@ hfdesk service start
 hfdesk service status
 ```
 
-The service binds to loopback (`127.0.0.1:8080`) by default. The separate `--listen` option belongs to service installation; it is not an interactive CLI option. HFDesk still has no built-in authentication, so do not make a non-loopback service port reachable except through a controlled, authenticating proxy.
+The service binds to loopback (`127.0.0.1:8080`) by default. Use `--listen` only when installing the service; for remote access, follow the security guidance above and block direct access to the backend port.
 
 See [Service mode](docs/SERVICE.md) for scopes, paths, lifecycle semantics, credentials, logs, upgrades, and the Windows desktop host.
 
