@@ -467,7 +467,7 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | `retries` | Non-progress retry budget per file/part request. |
 | `stallTimeout` | Body-read watchdog duration; empty preserves, `0`/`0s` disables. |
 | `endpoint` | Hugging Face endpoint. |
-| `proxy` | `url`, `username`, `password`, `noProxy`, `noEnvProxy`, `insecureSkipVerify`; password is never returned. |
+| `proxy` | `url`, `username`, `password`, `noProxy`, `noEnvProxy`, `insecureSkipVerify`; password is never returned. An empty `url` clears the whole proxy configuration; omitting `proxy` preserves it. |
 | `token` | Display mask on GET; omission/null/`********…` preserves, nonempty string sets, empty clears. |
 | `availableRamBytes` | Optional GGUF recommendation RAM budget; `0`/absent unset, negative `400`. |
 | `cacheDir`, `configuredCacheDir`, `effectiveHubDir`, `hubDirSource` | Effective app/friendly root, raw preference, exact Hub root, and Hub derivation source. |

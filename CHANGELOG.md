@@ -5,6 +5,10 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+### Fixed
+
+- Clearing the proxy URL in the WebUI and saving (directly or after Reset defaults) now clears the stored proxy; switching tabs no longer restores it (#242).
+
 ## [1.3.0] - 2026-11-25
 
 Long-form notes: [docs/releases/1.3.0.md](docs/releases/1.3.0.md).
