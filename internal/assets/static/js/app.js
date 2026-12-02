@@ -5714,20 +5714,20 @@ async function loadRepositoryDetails(entry) {
       body.token = token;
     }
 
-    // Add proxy settings if URL is provided
+    // Always send proxy: an empty URL clears it; omission means preserve and is
+    // reserved for partial API updates. insecureSkipVerify stays absent so the
+    // server merges it instead of writing a value this form never displayed.
     const proxyUrl = $('#proxyUrl')?.value || '';
-    if (proxyUrl || $('#proxyNoEnvProxy')?.checked) {
-      body.proxy = {
-        url: proxyUrl,
-        username: $('#proxyUsername')?.value || '',
-        noProxy: $('#proxyNoProxy')?.value || '',
-        noEnvProxy: $('#proxyNoEnvProxy')?.checked || false
-      };
-      // Only send password if it was changed (not empty)
-      const proxyPassword = $('#proxyPassword')?.value;
-      if (proxyPassword) {
-        body.proxy.password = proxyPassword;
-      }
+    body.proxy = {
+      url: proxyUrl,
+      username: $('#proxyUsername')?.value || '',
+      noProxy: $('#proxyNoProxy')?.value || '',
+      noEnvProxy: $('#proxyNoEnvProxy')?.checked || false
+    };
+    // Only send password if it was changed (not empty)
+    const proxyPassword = $('#proxyPassword')?.value;
+    if (proxyPassword) {
+      body.proxy.password = proxyPassword;
     }
 
     try {

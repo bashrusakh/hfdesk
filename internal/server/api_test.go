@@ -1081,6 +1081,40 @@ func TestAPI_UpdateSettings(t *testing.T) {
 	}
 }
 
+func TestAPI_UpdateSettings_ClearsProxy(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Seed a full proxy through the same handler the WebUI uses, including a
+	// stored password and a field the UI never displays.
+	seed := `{"proxy":{"url":"http://proxy.example:8080","username":"user","password":"secret","noProxy":"localhost","noEnvProxy":true,"insecureSkipVerify":true}}`
+	req := httptest.NewRequest("POST", "/api/settings", bytes.NewBufferString(seed))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleUpdateSettings(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("seed proxy: expected 200, got %d", w.Code)
+	}
+	if srv.config.Proxy == nil || srv.config.Proxy.URL != "http://proxy.example:8080" {
+		t.Fatalf("seed proxy was not applied: %+v", srv.config.Proxy)
+	}
+	if !srv.config.Proxy.InsecureSkipVerify {
+		t.Fatal("seed proxy lost its insecureSkipVerify value")
+	}
+
+	// An empty url clears the whole proxy, exactly as a WebUI Save with an
+	// emptied #proxyUrl sends it. Omitted proxy fields stay a preserve/no-op.
+	req = httptest.NewRequest("POST", "/api/settings", bytes.NewBufferString(`{"proxy":{"url":""}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	srv.handleUpdateSettings(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear proxy: expected 200, got %d", w.Code)
+	}
+	if srv.config.Proxy != nil {
+		t.Errorf("an empty proxy.url must clear the stored proxy, got %+v", srv.config.Proxy)
+	}
+}
+
 func TestAPI_UpdateSettings_UpdatesCacheDir(t *testing.T) {
 	srv := newTestServer(t)
 
