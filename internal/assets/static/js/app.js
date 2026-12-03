@@ -5750,8 +5750,8 @@ async function loadRepositoryDetails(entry) {
     // Go-supported IPv6 zone identifiers such as [fe80::1%25eth0].
     const urlUserInfo = value => {
       const scheme = value.indexOf('://');
-      if (scheme <= 0) return null;
-      const start = scheme + 3;
+      const start = scheme > 0 ? scheme + 3 : (value.startsWith('//') ? 2 : -1);
+      if (start < 0) return null;
       let end = value.length;
       for (const delimiter of ['/', '?', '#']) {
         const index = value.indexOf(delimiter, start);

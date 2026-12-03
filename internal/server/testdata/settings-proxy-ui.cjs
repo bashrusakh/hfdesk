@@ -334,6 +334,15 @@ async function testRealServer() {
   assert.equal((await actual()).url, 'http://alice:replacement@[fe80::1%25eth0]:8081',
     'the password field replaces userinfo for a Go-supported URL');
 
+  await legacy({ url: '//alice:old-network-secret@proxy.example:8080' });
+  await ui.loadSettings();
+  assert.equal(nodeFor('#proxyUrl').value, '//alice:REDACTED@proxy.example:8080',
+    'GET masks credentials in a Go-supported scheme-relative proxy URL');
+  nodeFor('#proxyUrl').value = '//alice:REDACTED@edited.example:8081';
+  await clickSave();
+  assert.equal((await actual()).url, '//alice:old-network-secret@edited.example:8081',
+    'ordinary UI URL edit preserves userinfo password in scheme-relative form');
+
   await ui.loadSettings();
   ui.resetSettings();
   nodeFor('#proxyUrl').value = 'http://reset.example:8080';
