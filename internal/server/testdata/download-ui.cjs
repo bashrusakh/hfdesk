@@ -178,6 +178,7 @@ const context = {
   document: {
     readyState: 'loading', addEventListener() {},
     createElement() { return makeNode(); },
+    getElementById: id => nodes.get('#' + id) || null,
     querySelector: selector => nodes.get(selector) || null,
     querySelectorAll: () => []
   },
@@ -188,7 +189,7 @@ const context = {
     // configuration or change the server's scheduler/destination fixtures.
     if (path === '/api/settings') {
       calls.push({ path, body: options?.body ? JSON.parse(options.body) : null });
-      return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}}) };
+      return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}, proxyRevision: 'test:0'}) };
     }
     const response = await fetch(fixture.url + path, options);
     const data = await response.json();
@@ -209,7 +210,7 @@ source = source.replace('  // Start\n', `
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
-    saveSettings, resetSettings,
+    loadSettings, saveSettings, resetSettings,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
     createJobCard, updateJobCard
@@ -524,6 +525,9 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({type: 'unknown'}), '');
   // The config-only coarse key must survive a normal save and be cleared by a
   // reset, even though no form field exposes that internal key.
+  for (const id of ['hfToken', 'connections', 'maxActive', 'maxSpeed', 'retries', 'verify', 'endpoint',
+    'proxyUrl', 'proxyUsername', 'proxyPassword', 'proxyNoProxy', 'proxyNoEnvProxy']) nodes.set('#' + id, makeNode());
+  await ui.loadSettings();
   ui.state.settings.downloadRoutes = {llm: '/config-only'};
   await ui.saveSettings();
   assert.equal(calls.filter(c => c.path === '/api/settings' && c.body).at(-1).body.downloadRoutes.llm, '/config-only');

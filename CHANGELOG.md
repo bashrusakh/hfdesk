@@ -8,6 +8,10 @@ User-visible changes, newest first. Long-form notes live in
 ### Fixed
 
 - Clearing the proxy URL in the WebUI and saving (directly or after Reset defaults) now clears the stored proxy; switching tabs no longer restores it (#242).
+- Saving unrelated settings no longer clears or overwrites proxy settings when the form is still loading, another tab changed them, or the proxy has no URL.
+- Conflicting proxy edits are rejected instead of combining another tab's credentials with a new URL; newly configured proxies use the displayed environment-proxy setting.
+- Settings responses redact passwords embedded in proxy URLs; saving is blocked until the initial settings load succeeds, preventing default form values from replacing saved preferences.
+- Legacy proxy URL updates keep literal userinfo passwords (including `REDACTED`); the WebUI preserves hidden URL passwords on edits and can replace them through the existing password field.
 
 ## [1.3.0] - 2026-11-25
 

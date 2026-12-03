@@ -144,6 +144,9 @@ type Server struct {
 	// in-memory config stays the authoritative one and the job
 	// manager / persisted file are not rolled back.
 	configGen uint64
+	// proxyGen changes only when the effective proxy changes, including its
+	// hidden password. It is protected by configMu.
+	proxyGen uint64
 	// persistMu serializes the post-lock side effects of handleUpdateSettings
 	// (jobs.UpdateConfig + SaveConfigFile). The generation re-check is taken
 	// under this lock so that only the latest committed writer persists, and
@@ -217,6 +220,12 @@ func (s *Server) snapshotConfigWithGen() (Config, uint64) {
 	return s.config, s.configGen
 }
 
+func (s *Server) snapshotConfigWithProxyGen() (Config, uint64) {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.config, s.proxyGen
+}
+
 // withConfig runs fn under the write lock on a private copy of the
 // current config. The copy is stored back into s.config atomically when
 // fn returns, so a panic inside fn leaves s.config in its pre-call
@@ -235,14 +244,30 @@ func (s *Server) snapshotConfigWithGen() (Config, uint64) {
 // generation via snapshotConfigWithGen and drop the side effects if
 // it has moved.
 func (s *Server) withConfig(fn func(*Config)) (Config, uint64) {
+	cfg, gen, _ := s.withConfigIf(func(c *Config) bool {
+		fn(c)
+		return true
+	})
+	return cfg, gen
+}
+
+// withConfigIf admits and commits a config update under the same lock.
+func (s *Server) withConfigIf(fn func(*Config) bool) (Config, uint64, bool) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	c := s.config
-	fn(&c)
+	if !fn(&c) {
+		return s.config, s.configGen, false
+	}
+	oldProxy, newProxy := s.config.Proxy, c.Proxy
+	if (oldProxy == nil) != (newProxy == nil) ||
+		(oldProxy != nil && newProxy != nil && *oldProxy != *newProxy) {
+		s.proxyGen++
+	}
 	c.cacheEnv = s.config.cacheEnv
 	s.config = c
 	s.configGen++
-	return s.config, s.configGen
+	return s.config, s.configGen, true
 }
 
 // consumeTokenWrite clears the pending explicit token write intent once the

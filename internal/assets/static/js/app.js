@@ -41,6 +41,9 @@
     // over the stored preferences. It stays false on a normal (including
     // no-fetch) form so existing direct save paths keep working.
     settingsLoadFailed: false,
+    // Saving is unsafe until the first settings response has populated the
+    // form; an in-flight request is not equivalent to a failed request.
+    settingsLoaded: false,
     // rawCacheDirAvailable is true only when the server returned the additive
     // configuredCacheDir field. When false (older server), the form falls back
     // to the legacy effective cacheDir for display and only submits cacheDir
@@ -5401,6 +5404,9 @@ async function loadRepositoryDetails(entry) {
 
   let settingsTokenBaseline = '';
   let settingsTokenReset = false;
+  let settingsProxyBaseline = { url: '', username: '', noProxy: '', noEnvProxy: false };
+  let settingsProxyReset = false;
+  let settingsProxyRevision = null;
 
   function setSettingsTokenDisplay(value) {
     settingsTokenBaseline = value || '';
@@ -5427,6 +5433,7 @@ async function loadRepositoryDetails(entry) {
     }
     state.settings = data;
     state.settingsLoadFailed = false;
+    state.settingsLoaded = true;
     rememberSettingsEndpoint(data);
     // Settings are authoritative for the configured endpoint, so refresh the
     // Model Details Hub action when they (re)load after a repository was
@@ -5515,6 +5522,14 @@ async function loadRepositoryDetails(entry) {
         $('#proxyNoProxy').value = '';
         $('#proxyNoEnvProxy').checked = false;
       }
+      settingsProxyBaseline = {
+        url: $('#proxyUrl').value,
+        username: $('#proxyUsername').value,
+        noProxy: $('#proxyNoProxy').value,
+        noEnvProxy: $('#proxyNoEnvProxy').checked
+      };
+      settingsProxyRevision = typeof data.proxyRevision === 'string' ? data.proxyRevision : null;
+      settingsProxyReset = false;
     } catch (e) {
       // Dom population problems are reported but must not block an otherwise
       // successful metadata load from being saveable.
@@ -5649,10 +5664,12 @@ async function loadRepositoryDetails(entry) {
   }
 
   async function saveSettings() {
-    // Refuse to save only when a load attempt failed; an explicit failure must
-    // not POST empty/unknown values over the stored preference.
-    if (state.settingsLoadFailed) {
-      showToast('Settings are not loaded yet. Reload the page before saving.', 'error');
+    // Never submit defaults from an uninitialized form, whether its first
+    // request is still in flight or has failed.
+    if (!state.settingsLoaded || state.settingsLoadFailed) {
+      showToast(state.settingsLoadFailed
+        ? 'Could not load settings. Reload the page before saving.'
+        : 'Settings are still loading. Wait for them to load before saving.', 'error');
       return;
     }
     const layout = $('#downloadLayout')?.value || 'cache';
@@ -5714,20 +5731,70 @@ async function loadRepositoryDetails(entry) {
       body.token = token;
     }
 
-    // Always send proxy: an empty URL clears it; omission means preserve and is
-    // reserved for partial API updates. insecureSkipVerify stays absent so the
-    // server merges it instead of writing a value this form never displayed.
-    const proxyUrl = $('#proxyUrl')?.value || '';
-    body.proxy = {
-      url: proxyUrl,
+    // Omit unchanged fields so an unrelated save cannot overwrite a newer
+    // proxy, including one hidden by GET because it has no URL.
+    const proxyValues = {
+      url: $('#proxyUrl')?.value || '',
       username: $('#proxyUsername')?.value || '',
       noProxy: $('#proxyNoProxy')?.value || '',
       noEnvProxy: $('#proxyNoEnvProxy')?.checked || false
     };
-    // Only send password if it was changed (not empty)
+    const proxy = {};
+    for (const [key, value] of Object.entries(proxyValues)) {
+      if (value !== settingsProxyBaseline[key] || (key === 'url' && settingsProxyReset)) {
+        proxy[key] = value;
+      }
+    }
     const proxyPassword = $('#proxyPassword')?.value;
+    // Inspect the URL's raw authority rather than WHATWG URL: browsers reject
+    // Go-supported IPv6 zone identifiers such as [fe80::1%25eth0].
+    const urlUserInfo = value => {
+      const scheme = value.indexOf('://');
+      const start = scheme > 0 ? scheme + 3 : (value.startsWith('//') ? 2 : -1);
+      if (start < 0) return null;
+      let end = value.length;
+      for (const delimiter of ['/', '?', '#']) {
+        const index = value.indexOf(delimiter, start);
+        if (index >= 0 && index < end) end = index;
+      }
+      const authority = value.slice(start, end);
+      const at = authority.lastIndexOf('@');
+      if (at < 0) return null;
+      const raw = authority.slice(0, at);
+      const colon = raw.indexOf(':');
+      return { raw, hasPassword: colon >= 0, password: colon >= 0 ? raw.slice(colon + 1) : '' };
+    };
+    const urlHasUserInfo = value => urlUserInfo(value) !== null;
     if (proxyPassword) {
-      body.proxy.password = proxyPassword;
+      if (urlHasUserInfo(proxyValues.url)) proxy.urlPassword = proxyPassword;
+      else proxy.password = proxyPassword;
+    }
+    if (proxyValues.url && (!settingsProxyBaseline.url || settingsProxyReset)) {
+      Object.assign(proxy, proxyValues);
+      if (urlHasUserInfo(proxyValues.url)) {
+        delete proxy.password;
+        if (proxyPassword) proxy.urlPassword = proxyPassword;
+      } else {
+        proxy.password = proxyPassword || '';
+      }
+    }
+    if (Object.keys(proxy).length) {
+      if (settingsProxyRevision === null) {
+        showToast('Reload settings before changing the proxy.', 'error');
+        return;
+      }
+      body.proxy = proxy;
+      if (settingsProxyReset) proxy.resetCredentials = true;
+      if (Object.prototype.hasOwnProperty.call(proxy, 'url')) {
+        const oldUserInfo = urlUserInfo(settingsProxyBaseline.url);
+        const newUserInfo = urlUserInfo(proxyValues.url);
+        proxy.preserveURLPassword = !settingsProxyReset && !!settingsProxyBaseline.url &&
+          oldUserInfo !== null && newUserInfo !== null &&
+          oldUserInfo.hasPassword && newUserInfo.hasPassword &&
+          oldUserInfo.password === 'REDACTED' && newUserInfo.password === 'REDACTED' &&
+          !proxy.urlPassword;
+      }
+      body.proxyRevision = settingsProxyRevision;
     }
 
     try {
@@ -5738,6 +5805,9 @@ async function loadRepositoryDetails(entry) {
         // follow-up GET fails. The server remains the display source of truth.
         setSettingsTokenDisplay(body.token ? '********' : '');
       }
+      settingsProxyBaseline = proxyValues;
+      settingsProxyReset = false;
+      if (body.proxy) settingsProxyRevision = null;
       await loadSettings();
       // Clear password field after save
       if ($('#proxyPassword')) {
@@ -5813,6 +5883,7 @@ async function loadRepositoryDetails(entry) {
     setVal('#proxyPassword', '');
     setVal('#proxyNoProxy', '');
     setChecked('#proxyNoEnvProxy', false);
+    settingsProxyReset = true;
     syncStorageFields();
     showToast('Settings reset to defaults — save to apply', 'info');
   }
