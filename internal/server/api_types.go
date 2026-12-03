@@ -137,7 +137,8 @@ type SettingsResponse struct {
 	// recommended GGUF quantization; 0 means unset.
 	AvailableRAMBytes int64 `json:"availableRamBytes"`
 	// Proxy settings
-	Proxy *ProxySettingsResponse `json:"proxy,omitempty"`
+	Proxy         *ProxySettingsResponse `json:"proxy,omitempty"`
+	ProxyRevision string                 `json:"proxyRevision"`
 	// Config file paths
 	ConfigFile  string `json:"configFile,omitempty"`
 	TargetsFile string `json:"targetsFile,omitempty"`

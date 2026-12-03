@@ -467,7 +467,8 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | `retries` | Non-progress retry budget per file/part request. |
 | `stallTimeout` | Body-read watchdog duration; empty preserves, `0`/`0s` disables. |
 | `endpoint` | Hugging Face endpoint. |
-| `proxy` | `url`, `username`, `password`, `noProxy`, `noEnvProxy`, `insecureSkipVerify`; password is never returned. An empty `url` clears the whole proxy configuration; omitting `proxy` preserves it. |
+| `proxy` | `url`, `username`, `password`, `urlPassword`, `preserveURLPassword`, `resetCredentials`, `noProxy`, `noEnvProxy`, `insecureSkipVerify`; passwords are never returned, including URL-embedded userinfo passwords (shown as `REDACTED`). An empty `url` clears the whole proxy configuration; omitting `proxy` preserves it. |
+| `proxyRevision` | Opaque proxy revision returned by GET, including when `proxy` is omitted. When supplied with a POST `proxy`, the update is conditional on this revision. |
 | `token` | Display mask on GET; omission/null/`********…` preserves, nonempty string sets, empty clears. |
 | `availableRamBytes` | Optional GGUF recommendation RAM budget; `0`/absent unset, negative `400`. |
 | `cacheDir`, `configuredCacheDir`, `effectiveHubDir`, `hubDirSource` | Effective app/friendly root, raw preference, exact Hub root, and Hub derivation source. |
@@ -475,6 +476,29 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | `downloadRoutes` | Closed route-key map to destination folders. |
 
 Token handling: GET omits an unset token and otherwise returns a `********` mask; only tokens longer than four bytes include a last-four-byte suffix. POST with the token omitted, `null`, or any string beginning `********` preserves the active and stored credential; an explicit nonempty token sets both; `""` clears both. A runtime-only token is never implicitly persisted. If persistence fails, settings still apply in memory and the response says `Settings updated (warning: could not persist to config file)`. Saved files use `0600` on Unix and explicitly stored credentials remain plaintext; existing config symlinks and formats are retained.
+
+Proxy updates merge supplied fields into the current proxy; omitting `password`
+preserves it. For legacy clients, `url` is always literal: including the value
+`REDACTED` stores that exact URL password. New clients that want to preserve a
+masked URL password while editing the URL set `preserveURLPassword: true`.
+`resetCredentials: true` resets the complete proxy configuration to its zero
+defaults (including `noProxy`, `noEnvProxy`, and `insecureSkipVerify`), then
+applies the supplied fields literally; it is intended for a Reset followed by
+edits before Save. It does not prevent the same request from setting new proxy
+values or credentials explicitly.
+`urlPassword` explicitly replaces the password in URL userinfo and requires
+URL userinfo; it supports every literal value, including `REDACTED`. The WebUI
+uses the existing password input for this purpose when the URL contains userinfo;
+otherwise it retains its separate proxy `password` behavior. GET omits `proxy`
+when its URL is empty, but still supplies
+`proxyRevision`. A client can send that revision with an authored `proxy` update:
+if the proxy changed since GET (including only its hidden password), or the
+server restarted, the entire POST is rejected with HTTP 409 and no settings
+are applied. Reload settings before retrying. The revision is an opaque,
+non-secret concurrency marker, not a credential or a hash of proxy data.
+Omitting or sending `null` for `proxyRevision` retains the legacy unconditional
+merge; it has no effect when `proxy` is omitted. A successful response may still
+warn of a persistence failure as described above.
 
 Verification modes:
 

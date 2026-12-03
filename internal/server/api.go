@@ -542,7 +542,8 @@ func (s *Server) handleDismissJob(w http.ResponseWriter, r *http.Request) {
 
 // handleGetSettings returns current settings.
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	cfg := s.snapshotConfig()
+	runID := s.RunID()
+	cfg, proxyGen := s.snapshotConfigWithProxyGen()
 
 	// Don't expose full token, just indicate if set
 	tokenStatus := ""
@@ -581,12 +582,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		AvailableRAMBytes:  cfg.AvailableRAMBytes,
 		ConfigFile:         ConfigPath(),
 		TargetsFile:        runtimepaths.Current().TargetsFile(),
+		ProxyRevision:      fmt.Sprintf("%s:%d", runID, proxyGen),
 	}
 
 	// Add proxy settings (without password for security)
 	if cfg.Proxy != nil && cfg.Proxy.URL != "" {
 		resp.Proxy = &ProxySettingsResponse{
-			URL:                cfg.Proxy.URL,
+			URL:                proxyURLForSettings(cfg.Proxy.URL),
 			Username:           cfg.Proxy.Username,
 			NoProxy:            cfg.Proxy.NoProxy,
 			NoEnvProxy:         cfg.Proxy.NoEnvProxy,
@@ -622,13 +624,17 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// quantization; an explicit 0 clears the budget.
 		AvailableRAMBytes *int64 `json:"availableRamBytes,omitempty"`
 		// Proxy settings
-		Proxy *struct {
-			URL                *string `json:"url,omitempty"`
-			Username           *string `json:"username,omitempty"`
-			Password           *string `json:"password,omitempty"`
-			NoProxy            *string `json:"noProxy,omitempty"`
-			NoEnvProxy         *bool   `json:"noEnvProxy,omitempty"`
-			InsecureSkipVerify *bool   `json:"insecureSkipVerify,omitempty"`
+		ProxyRevision *string `json:"proxyRevision,omitempty"`
+		Proxy         *struct {
+			URL                 *string `json:"url,omitempty"`
+			Username            *string `json:"username,omitempty"`
+			Password            *string `json:"password,omitempty"`
+			URLPassword         *string `json:"urlPassword,omitempty"`
+			PreserveURLPassword *bool   `json:"preserveURLPassword,omitempty"`
+			ResetCredentials    *bool   `json:"resetCredentials,omitempty"`
+			NoProxy             *string `json:"noProxy,omitempty"`
+			NoEnvProxy          *bool   `json:"noEnvProxy,omitempty"`
+			InsecureSkipVerify  *bool   `json:"insecureSkipVerify,omitempty"`
 		} `json:"proxy,omitempty"`
 		// Note: ModelsDir and DatasetsDir are NOT updatable via API for security
 	}
@@ -642,10 +648,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// mutations happen here, so a 400 leaves in-memory state consistent with
 	// the persisted file.
 	var (
-		newMultipartThreshold string
-		newMaxSpeed           string
-		newStallTimeout       string
-		newDownloadRoutes     map[string]string
+		newMultipartThreshold   string
+		newMaxSpeed             string
+		newStallTimeout         string
+		newDownloadRoutes       map[string]string
+		invalidProxyURLPassword bool
 	)
 	if req.MultipartThreshold != nil && *req.MultipartThreshold != "" {
 		trimmed := strings.TrimSpace(*req.MultipartThreshold)
@@ -702,7 +709,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// before we touch the job manager or the file, so the critical section
 	// stays short. myGen is the generation we just produced; the side
 	// effects below drop themselves if a newer commit landed in between.
-	_, myGen := s.withConfig(func(c *Config) {
+	runID := s.RunID()
+	_, myGen, committed := s.withConfigIf(func(c *Config) bool {
+		if req.Proxy != nil && req.ProxyRevision != nil &&
+			*req.ProxyRevision != fmt.Sprintf("%s:%d", runID, s.proxyGen) {
+			return false
+		}
 		if req.Token != nil && !isRedactedToken(*req.Token) {
 			token := *req.Token
 			c.Token = token
@@ -761,11 +773,23 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// immutable for existing readers.
 		if req.Proxy != nil {
 			var newProxy hfdownloader.ProxyConfig
-			if c.Proxy != nil {
+			if c.Proxy != nil && (req.Proxy.ResetCredentials == nil || !*req.Proxy.ResetCredentials) {
 				newProxy = *c.Proxy
 			}
 			if req.Proxy.URL != nil {
-				newProxy.URL = *req.Proxy.URL
+				if req.Proxy.PreserveURLPassword != nil && *req.Proxy.PreserveURLPassword {
+					newProxy.URL = restoreProxyURLPassword(*req.Proxy.URL, newProxy.URL)
+				} else {
+					newProxy.URL = *req.Proxy.URL
+				}
+			}
+			if req.Proxy.URLPassword != nil {
+				parsedURL, err := url.Parse(newProxy.URL)
+				if err != nil || parsedURL.User == nil {
+					invalidProxyURLPassword = true
+					return false
+				}
+				newProxy.URL = withProxyURLPassword(newProxy.URL, *req.Proxy.URLPassword)
 			}
 			if req.Proxy.Username != nil {
 				newProxy.Username = *req.Proxy.Username
@@ -788,7 +812,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				c.Proxy = &newProxy
 			}
 		}
+		return true
 	})
+	if !committed {
+		if invalidProxyURLPassword {
+			writeError(w, http.StatusBadRequest, "Invalid proxy URL password", "urlPassword requires a proxy URL with userinfo")
+			return
+		}
+		writeError(w, http.StatusConflict, "Proxy settings changed; reload settings before saving", "")
+		return
+	}
 
 	// Side effects (job-manager update + file persistence) are serialized
 	// under persistMu, and the generation is re-checked *after* acquiring it.
@@ -824,6 +857,75 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Message: "Settings saved",
 	})
+}
+
+const proxyPasswordMask = "REDACTED"
+
+// proxyURLForSettings removes URL-embedded credentials from the settings
+// response. Invalid URLs with userinfo are handled conservatively: if they
+// cannot be parsed, do not return their authority.
+func proxyURLForSettings(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		if i := strings.Index(raw, "://"); i >= 0 {
+			rest := raw[i+3:]
+			if at := strings.LastIndex(rest, "@"); at >= 0 {
+				if slash := strings.IndexAny(rest[at+1:], "/?#"); slash >= 0 {
+					rest = rest[at+1+slash:]
+				} else {
+					rest = ""
+				}
+				return raw[:i+3] + rest
+			}
+		}
+		return ""
+	}
+	// A scheme-shaped string without an authority (for example
+	// "alice:secret@proxy") is parsed as an opaque URL. Proxy settings are
+	// consumed as URLs, but this representation cannot distinguish its
+	// credential-like prefix from ordinary opaque data; never echo it.
+	if u.Opaque != "" && u.User == nil {
+		return ""
+	}
+	if u.User != nil {
+		if _, hasPassword := u.User.Password(); hasPassword {
+			u.User = url.UserPassword(u.User.Username(), proxyPasswordMask)
+		}
+	}
+	return u.String()
+}
+
+// A masked GET value is a display placeholder, not a credential replacement.
+// Retaining the stored userinfo keeps normal edits (including host changes)
+// from losing URL-embedded authentication.
+func restoreProxyURLPassword(incoming, current string) string {
+	next, err := url.Parse(incoming)
+	if err != nil || next.User == nil {
+		return incoming
+	}
+	password, hasPassword := next.User.Password()
+	if !hasPassword || password != proxyPasswordMask {
+		return incoming
+	}
+	old, err := url.Parse(current)
+	if err != nil || old.User == nil {
+		return incoming
+	}
+	oldPassword, hadPassword := old.User.Password()
+	if !hadPassword {
+		return incoming
+	}
+	next.User = url.UserPassword(next.User.Username(), oldPassword)
+	return next.String()
+}
+
+func withProxyURLPassword(raw, password string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = url.UserPassword(u.User.Username(), password)
+	return u.String()
 }
 
 // settingsFileProjection is the shared persisted projection for updates and handover.

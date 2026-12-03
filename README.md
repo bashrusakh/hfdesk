@@ -112,6 +112,10 @@ Compare local storage with a NAS, USB drive, or another directory; push or pull 
 | Windows | `%AppData%\HFDesk` |
 
 Settings saved from the UI are written to the configuration file selected for that run.
+To remove a configured proxy, clear its URL in Settings and save, or use Reset
+defaults and save. Saving unrelated settings leaves the proxy unchanged.
+If another tab changes the proxy before you save a proxy edit, the save is
+rejected; reload Settings and reapply your changes.
 
 **Hugging Face token.** The precedence is `--token`, then `HF_TOKEN`, then the config file:
 
