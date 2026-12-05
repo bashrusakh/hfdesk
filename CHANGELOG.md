@@ -5,13 +5,18 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-05
+
+Long-form notes: [docs/releases/1.3.1.md](docs/releases/1.3.1.md).
+
+### Changed
+
+- Stalled and truncated downloads retry from validated resume data when the revision and known size allow it; some transfers restart from zero. Retries avoid a stale pooled HTTP/2 connection where the transport supports a fresh connection; the default no-progress timeout is 20 seconds (#240).
+
 ### Fixed
 
-- Clearing the proxy URL in the WebUI and saving (directly or after Reset defaults) now clears the stored proxy; switching tabs no longer restores it (#242).
-- Saving unrelated settings no longer clears or overwrites proxy settings when the form is still loading, another tab changed them, or the proxy has no URL.
-- Conflicting proxy edits are rejected instead of combining another tab's credentials with a new URL; newly configured proxies use the displayed environment-proxy setting.
-- Settings responses redact passwords embedded in proxy URLs; saving is blocked until the initial settings load succeeds, preventing default form values from replacing saved preferences.
-- Legacy proxy URL updates keep literal userinfo passwords (including `REDACTED`); the WebUI preserves hidden URL passwords on edits and can replace them through the existing password field.
+- After three consecutive WebSocket failures, the UI reports **Live updates unavailable** when the health endpoint returns a successful HTTP response, or **Offline** when it fails or times out. These labels reflect the health check, not the cause of the WebSocket failure or proof that the server is stopped; missing upgrade headers produce a rate-limited, actionable server warning (#237, #238).
+- Proxy settings can be cleared by saving an empty URL; the WebUI rejects stale edits using a proxy revision, while legacy requests without one retain merge behavior. Unrelated WebUI saves preserve the proxy after settings load; new proxies use the displayed environment-proxy setting and URL passwords remain redacted (#242, #244).
 
 ## [1.3.0] - 2026-11-25
 

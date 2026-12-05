@@ -4,6 +4,10 @@
 
 ## Current stable release
 
+- [1.3.1](1.3.1.md)
+
+## Previous stable releases
+
 - [1.3.0](1.3.0.md)
 
 ## 1.3.0 pre-release history
