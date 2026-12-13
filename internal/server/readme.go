@@ -15,9 +15,9 @@ import (
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/microcosm-cc/bluemonday/css"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	goldmarkhtml "github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/v2/extension"
+	"github.com/yuin/goldmark/v2/parser"
+	goldmarkhtml "github.com/yuin/goldmark/v2/renderer/html"
 	xhtml "golang.org/x/net/html"
 
 	"github.com/bashrusakh/hfdesk/pkg/hfdownloader"
@@ -30,13 +30,16 @@ const readmeAssetPath = "/api/readme-asset"
 // readmeMaxAsset caps how many bytes the asset proxy will stream for one image.
 const readmeMaxAsset = 32 << 20 // 32 MiB
 
-// readmeMarkdown renders GitHub-Flavored Markdown. Unsafe (raw HTML) output is
-// enabled on purpose — many Hugging Face READMEs rely on inline HTML for
-// centered logos and layout — and the result is always run through the
-// bluemonday sanitizer below before it reaches the browser.
-var readmeMarkdown = goldmark.New(
-	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithRendererOptions(goldmarkhtml.WithUnsafe()),
+// The README parser and renderer support GitHub-Flavored Markdown. Unsafe
+// (raw HTML) output is enabled on purpose — many Hugging Face READMEs rely on
+// inline HTML for centered logos and layout — and the result is always run
+// through the bluemonday sanitizer below before it reaches the browser.
+var (
+	readmeMarkdownParser = parser.New(parser.WithExtensions(extension.NewGFMParser()))
+	readmeMarkdownRenderer = goldmarkhtml.New(
+		goldmarkhtml.WithExtensions(extension.NewGFMHTMLRenderer()),
+		goldmarkhtml.WithUnsafe(),
+	)
 )
 
 // readmePolicy is the HTML sanitizer policy applied to rendered README
@@ -229,8 +232,10 @@ func renderMarkdownHTML(markdown, baseRawURL, baseBlobURL, endpointHost string, 
 // policy there because the rewriter could not strip README-authored
 // data-hf-repo* attributes.
 func renderMarkdownHTMLWithFallback(markdown, baseRawURL, baseBlobURL, endpointBase string, sanitize, fallback htmlFragmentSanitizer) string {
+	source := []byte(markdown)
+	doc := readmeMarkdownParser.Parse(source)
 	var buf bytes.Buffer
-	if err := readmeMarkdown.Convert([]byte(markdown), &buf); err != nil {
+	if err := readmeMarkdownRenderer.Render(&buf, source, doc); err != nil {
 		return ""
 	}
 	return sanitizeRewrittenHTMLWithFallback(buf.String(), baseRawURL, baseBlobURL, endpointBase, sanitize, fallback)
