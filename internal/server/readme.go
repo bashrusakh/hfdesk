@@ -35,7 +35,7 @@ const readmeMaxAsset = 32 << 20 // 32 MiB
 // inline HTML for centered logos and layout — and the result is always run
 // through the bluemonday sanitizer below before it reaches the browser.
 var (
-	readmeMarkdownParser = parser.New(parser.WithExtensions(extension.NewGFMParser()))
+	readmeMarkdownParser   = parser.New(parser.WithExtensions(extension.NewGFMParser()))
 	readmeMarkdownRenderer = goldmarkhtml.New(
 		goldmarkhtml.WithExtensions(extension.NewGFMHTMLRenderer()),
 		goldmarkhtml.WithUnsafe(),
