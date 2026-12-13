@@ -77,7 +77,7 @@ RUN BUILD_VERSION="${VERSION}" && \
 # =============================================================================
 # Final stage - minimal image
 # =============================================================================
-FROM alpine:3.19
+FROM alpine:3.25
 
 # Install ca-certificates for HTTPS, tzdata for timezones, and su-exec for the
 # entrypoint privilege drop (Alpine has no su-exec/setpriv --reuid by default).
