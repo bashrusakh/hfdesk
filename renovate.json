@@ -39,9 +39,28 @@
         "ghcr.io/bashrusakh/hfdesk"
       ],
       "enabled": false
+    },
+    {
+      "description": "Automerge stable library patch releases after CI and a three-day release age",
+      "matchDatasources": [
+        "go"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "matchCurrentVersion": "/^v?[1-9]\\d*\\./",
+      "minimumReleaseAge": "3 days",
+      "internalChecksFilter": "strict",
+      "automerge": true
     }
   ],
   "postUpdateOptions": [
     "gomodTidy"
-  ]
+  ],
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  "automergeStrategy": "squash",
+  "ignoreTests": false,
+  "internalChecksAsSuccess": false,
+  "separateMinorPatch": true
 }
