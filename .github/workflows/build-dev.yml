@@ -7,6 +7,8 @@ name: Build dev
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - renovate.json
   workflow_dispatch:
 
 permissions:
