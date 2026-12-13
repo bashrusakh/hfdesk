@@ -52,6 +52,24 @@
       "minimumReleaseAge": "3 days",
       "internalChecksFilter": "strict",
       "automerge": true
+    },
+    {
+      "description": "Automerge stable Docker Hub official image patches after CI and a three-day release age; exclude coupled toolchains",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/^(?:(?:docker\\.io|index\\.docker\\.io)\\/)?(?:library\\/)?[a-z0-9][a-z0-9._-]*$/",
+        "!/(^|\\/)(golang|node|rust)$/"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "matchCurrentVersion": "/^v?[1-9]\\d*\\./",
+      "minimumReleaseAge": "3 days",
+      "minimumReleaseAgeBehaviour": "timestamp-required",
+      "internalChecksFilter": "strict",
+      "automerge": true
     }
   ],
   "postUpdateOptions": [
