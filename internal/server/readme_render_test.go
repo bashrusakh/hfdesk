@@ -20,6 +20,7 @@ func TestRenderReadmeHTML(t *testing.T) {
 		"![badge](https://img.shields.io/badge/x-y.svg)\n\n" +
 		"[docs](docs/guide.md)\n\n" +
 		"| a | b |\n|---|---|\n| 1 | 2 |\n\n" +
+		"~~removed~~ https://example.org/\n\n" +
 		"<script>alert(1)</script>\n"
 	html := renderReadmeHTML(md,
 		"https://huggingface.co/owner/model/resolve/main/",
@@ -34,6 +35,8 @@ func TestRenderReadmeHTML(t *testing.T) {
 		{"frontmatter stripped", "license: mit", false},
 		{"title rendered", "<h1", true},
 		{"table rendered", "<table", true},
+		{"strikethrough rendered", "<del>removed</del>", true},
+		{"bare URL linked", `href="https://example.org/"`, true},
 		{"hf image proxied", "/api/readme-asset?url=", true},
 		{"resolve path encoded", "resolve%2Fmain%2Fassets%2Flogo.png", true},
 		{"absolute hf raw image normalized", "resolve%2Fmain%2Fassets%2Fabs.png", true},
