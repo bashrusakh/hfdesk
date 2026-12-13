@@ -1,6 +1,6 @@
 module github.com/bashrusakh/hfdesk
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/energye/systray v1.0.3
