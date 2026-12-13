@@ -51,15 +51,44 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }},priority=1000
 
-      - name: Build and push Docker image
+      - name: Build and stage Docker image by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=hfdesk-ci
+            type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Test release image by digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          image="$REGISTRY/$IMAGE_NAME@$DIGEST"
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = amd64
+          sh docker/smoke-test.sh "$image"
+          # QEMU can run the ARM64 binary, but the full native PID-1 identity
+          # checks above are not suitable for an emulated process.
+          docker pull --platform linux/arm64 "$image"
+          docker run --rm --platform linux/arm64 --entrypoint /usr/local/bin/hfdesk "$image" --help
+
+      - name: Publish tested image tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          args=()
+          while IFS= read -r tag; do
+            [ -z "$tag" ] || args+=(--tag "$tag")
+          done <<< "$TAGS"
+          test "${#args[@]}" -gt 0
+          docker buildx imagetools create "${args[@]}" "$REGISTRY/$IMAGE_NAME@$DIGEST"
