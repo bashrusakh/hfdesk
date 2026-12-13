@@ -85,6 +85,10 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
+      - name: Check Go module tidy
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        run: go mod tidy -diff
+
       - name: Build
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go build ./cmd/hfdesk
