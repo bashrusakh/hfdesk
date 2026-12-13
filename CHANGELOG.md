@@ -5,6 +5,16 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-14
+
+Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
+
+### Changed
+
+- Updated Markdown rendering for model READMEs and community comments to Goldmark v2.1.17, preserving GitHub-Flavored Markdown and HTML sanitization (#254, #260).
+- Updated the Go toolchain to 1.27.5, golang.org/x/net to v0.65.0, golang.org/x/sys to v0.51.0, and the Docker runtime base to Alpine 3.25 (#247, #248, #252).
+- Improved dependency maintenance and CI: Renovate automation, module tidiness checks, cached Docker builds, and release image smoke tests before publishing tags (#246, #250, #255, #256, #257, #260).
+
 ## [1.3.1] - 2026-12-05
 
 Long-form notes: [docs/releases/1.3.1.md](docs/releases/1.3.1.md).
