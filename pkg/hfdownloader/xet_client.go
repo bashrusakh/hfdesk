@@ -49,6 +49,12 @@ const (
 	xetControlMaxCASURL      = 2048
 	xetControlMaxAuthToken   = 16 * 1024
 
+	// xetDefaultMaxTransfers bounds concurrent transfers of one client well
+	// below the helper's own 64-transfer limit: each active transfer holds a
+	// checkpoint, a staging payload and a worker, so a smaller in-process
+	// bound keeps resource use predictable without a public knob.
+	xetDefaultMaxTransfers = 8
+
 	// Lifecycle bounds. Every wait in this file is bounded by one of them (or
 	// by the caller's context); none of them is a promise that the peer is
 	// healthy, only that HFDesk keeps running.
@@ -300,6 +306,9 @@ type xetHelperClientOptions struct {
 	MaxLineBytes int
 	// StderrLimit bounds the redacted stderr capture.
 	StderrLimit int
+	// MaxTransfers bounds concurrent transfers of this client. Zero uses
+	// xetDefaultMaxTransfers; it is an internal seam, not a public knob.
+	MaxTransfers int
 }
 
 // secrets lists the values the stderr capture must never expose.
@@ -541,14 +550,19 @@ type xetHelperClient struct {
 	started   bool
 	startErr  error
 
-	// mu guards the process handle, the transfer table, the handshake stage
-	// and the session state.
+	// mu guards the process handle, the transfer table, the handshake stage,
+	// the retained helper versions and the session state.
 	mu             sync.Mutex
 	proc           *xetHelperProcess
 	transfers      map[string]*xetTransferState
 	handshakeStage int // 0: await hello, 1: await handshake_ok, 2: ready
+	helperVersion  string
+	hfXetVersion   string
 	sessionErr     error
 	closing        bool
+
+	// transferSlots bounds concurrent transfers of this client.
+	transferSlots chan struct{}
 
 	sessionOnce sync.Once
 	sessionDone chan struct{}
@@ -591,12 +605,19 @@ func newXetHelperClient(opts xetHelperClientOptions) (*xetHelperClient, error) {
 	if opts.WriteTimeout <= 0 {
 		opts.WriteTimeout = xetDefaultWriteTimeout
 	}
+	if opts.MaxTransfers <= 0 {
+		opts.MaxTransfers = xetDefaultMaxTransfers
+	}
+	if opts.MaxTransfers > 64 {
+		return nil, errors.New("xet helper client: the transfer bound exceeds the helper's own limit")
+	}
 	return &xetHelperClient{
-		opts:        opts,
-		transfers:   make(map[string]*xetTransferState),
-		sessionDone: make(chan struct{}),
-		handshakeCh: make(chan xetHelperMessage, 2),
-		startGate:   make(chan struct{}, 1),
+		opts:          opts,
+		transfers:     make(map[string]*xetTransferState),
+		transferSlots: make(chan struct{}, opts.MaxTransfers),
+		sessionDone:   make(chan struct{}),
+		handshakeCh:   make(chan xetHelperMessage, 2),
+		startGate:     make(chan struct{}, 1),
 	}, nil
 }
 
@@ -675,6 +696,12 @@ func (c *xetHelperClient) handshake(parent context.Context) error {
 		c.failSession(errXetHelperIncompatible)
 		return errXetHelperIncompatible
 	}
+	helperVersion := safeXetVersion(hello.HelperVersion)
+	hfXetVersion := safeXetVersion(hello.HFXetVersion)
+	c.mu.Lock()
+	c.helperVersion = helperVersion
+	c.hfXetVersion = hfXetVersion
+	c.mu.Unlock()
 	if err := c.sendMessage(xetWireHandshake{
 		Type:          "handshake",
 		Protocol:      xetControlProtocolVersion,
@@ -691,6 +718,13 @@ func (c *xetHelperClient) handshake(parent context.Context) error {
 		c.failSession(err)
 		return err
 	}
+	// One redacted diagnostic at handshake: versions only, never the auth
+	// descriptor or any CAS value.
+	downloadLog.Info("xet helper ready",
+		"protocol", xetControlProtocolVersion,
+		"helper_version", helperVersion,
+		"hf_xet_version", hfXetVersion,
+	)
 	return nil
 }
 
@@ -1064,6 +1098,23 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		return c.sessionFailure()
 	default:
 	}
+	// Bound concurrent transfers. Waiting honors the item context, and the
+	// session is rechecked because the helper may have died while waiting.
+	select {
+	case c.transferSlots <- struct{}{}:
+		defer func() { <-c.transferSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.sessionDone:
+		return c.sessionFailure()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.sessionDone:
+		return c.sessionFailure()
+	default:
+	}
 	t, err := c.newTransfer(req)
 	if err != nil {
 		return err
@@ -1245,6 +1296,12 @@ func (c *xetHelperClient) sendStart(t *xetTransferState) error {
 // cancelTransfer asks the helper to cancel, waits a bounded time for its
 // terminal acknowledgement and escalates to kill+reap on timeout. It returns
 // the caller's cancellation error either way.
+//
+// Blast radius: the transfers of one client share one helper process. If the
+// cancelled transfer does not acknowledge within CancelTimeout, escalation
+// ends that process, so sibling transfers fail deterministically with the
+// session error; every checkpoint preserves its staging pair for a later
+// resume instead of publishing anything unproven.
 func (c *xetHelperClient) cancelTransfer(t *xetTransferState, ctx context.Context) error {
 	if err := c.sendMessage(xetWireCancel{Type: "cancel", TransferID: t.id}); err != nil {
 		c.escalate()
@@ -1279,7 +1336,8 @@ func (c *xetHelperClient) cancelTransferQuiet(t *xetTransferState) {
 }
 
 // escalate closes the helper's input, kills it and waits a bounded time for
-// the reaper. The wait goroutine remains the only reaper.
+// the reaper. The wait goroutine remains the only reaper. It ends the whole
+// shared helper, so siblings fail deterministically (see cancelTransfer).
 func (c *xetHelperClient) escalate() {
 	c.mu.Lock()
 	p := c.proc
@@ -1362,6 +1420,29 @@ func (c *xetHelperClient) stderrText() string {
 		return ""
 	}
 	return p.stderrSink.String()
+}
+
+// helperVersions returns the sanitized helper and hf-xet versions retained from
+// the handshake (empty when the helper did not report a safe value).
+func (c *xetHelperClient) helperVersions() (helperVersion, hfXetVersion string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.helperVersion, c.hfXetVersion
+}
+
+// safeXetVersion keeps only a bounded printable version string. A value that
+// could inject log content is dropped rather than partially sanitized.
+func safeXetVersion(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 128 {
+		return ""
+	}
+	for _, b := range []byte(value) {
+		if b < 0x21 || b > 0x7e {
+			return ""
+		}
+	}
+	return value
 }
 
 // validXetFileID mirrors the helper's identity bound: non-empty, bounded
