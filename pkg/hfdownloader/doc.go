@@ -864,10 +864,11 @@ the HTTP claim before its request, the Xet claim before the driver. On resume
 the flag forces the proof in every mode except "none" — including "size" —
 whenever the item carries a known digest, so a crash mid-transfer or mid-proof,
 a mismatch whose cleanup fails, or a later Verify-mode change cannot publish
-unproven all-Done ranges or units. On a mismatch the flag stays set, poison
-(a zero-length payload) is attempted only while the claim is still owned under
-the metadata gate and external item scope, and the owned discard is attempted;
-if ownership cannot be verified the poison is skipped and the durable flag
+unproven all-Done ranges or units. On a mismatch the flag stays set and the
+owned discard is attempted; nothing is published. The HTTP ranged route first
+attempts poison (a zero-length payload), only while the claim is still owned
+under the metadata gate and external item scope; the Xet route has no poison
+step. If ownership cannot be verified nothing is removed and the durable flag
 remains the guard, so the next run re-proves or discards. Publication itself is
 refused while a known digest's proof is still pending.
 Verify "none" is the explicit no-hash opt-out. The single-request `.part` has no
@@ -971,9 +972,9 @@ untouched. Own explicit-cancel cleanup runs before scope release. A preserved
 Xet pair is removed only claim-checked and only when its record is proven owned
 by the exact current fence or independent self/death evidence: after the same
 artifact was published by the HTTP route, or its blob already existed and links
-were repaired, and on explicit cancel/dismiss cleanup (the cancel path honors
-`CleanupPartialsOnCancel`). A foreign or unproven Xet record keeps its
-bytes and diagnostic; pause and internal abort preserve it. External cleanup
+were repaired, and on explicit cancel/dismiss cleanup (the in-flight cancel
+path honors `CleanupPartialsOnCancel`). A foreign or unproven Xet record keeps
+its bytes and diagnostic; pause and internal abort preserve it. External cleanup
 cannot distinguish a job's earlier bytes from another current owner of that
 destination, so it leaves the destination alone even if the cancelling job once
 wrote there.

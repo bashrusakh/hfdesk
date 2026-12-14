@@ -610,6 +610,28 @@ func (c *xetCheckpoint) close() error {
 	return err
 }
 
+// applyCancelCleanup mirrors the HTTP route's explicit-cancel rule: when the
+// checkpoint context is done, an internal abort or a disabled cleanup policy
+// preserves the pair, while an explicit cancellation with cleanup enabled
+// closes the payload and removes the owned Xet pair under the metadata gate.
+// Foreign or unproven records are never removed.
+func (c *xetCheckpoint) applyCancelCleanup(cfg Settings) {
+	if c.ctx == nil || c.ctx.Err() == nil {
+		return
+	}
+	if abortPartAttempt(c.ctx) {
+		return
+	}
+	_ = c.close()
+	if cfg.CleanupPartialsOnCancel == nil || !cfg.CleanupPartialsOnCancel() {
+		return
+	}
+	removeXetStagingIfOwned(c.opts.Staging, c.opts.Meta, c.opts.Domain)
+	// The removed staging may leave its directory chain completely empty;
+	// the chain is pruned when the destination scope is released.
+	c.opts.Domain.scheduleEmptyChainPrune(c.opts.Staging, cfg)
+}
+
 // requiresPrePublicationProof applies the shared known-digest rule to the Xet
 // pair: sha256/etag, an unpinned identity, or a ProofPending record require one
 // full-file proof before publication. Verify="none" explicitly opts out. The
