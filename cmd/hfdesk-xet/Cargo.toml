@@ -1,0 +1,20 @@
+[package]
+name = "hfdesk-xet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Native Xet reconstruction helper for HFDesk."
+license = "Apache-2.0"
+
+[lib]
+name = "hfdesk_xet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hfdesk-xet"
+path = "src/main.rs"
+
+[dependencies]
+hf-xet = { version = "=1.8.2", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
