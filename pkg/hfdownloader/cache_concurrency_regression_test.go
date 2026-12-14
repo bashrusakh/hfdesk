@@ -209,7 +209,9 @@ func TestSameProcessBootstrapContentionIsNotAForeignOwnerError(t *testing.T) {
 	}
 	defer gate.release()
 
-	shortBlobOwnershipWait(t, 300*time.Millisecond)
+	// Download also uses this budget to initialize its ownership realms.
+	// Allow slow Windows filesystem setup to finish before testing the held gate.
+	shortBlobOwnershipWait(t, 3*time.Second)
 	dlErr := Download(t.Context(), Job{Repo: "owner/model", Revision: "main"},
 		cacheConcurrencySettings(cacheDir, srv.URL, 2), func(ProgressEvent) {})
 	if dlErr == nil {
