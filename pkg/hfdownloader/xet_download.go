@@ -16,7 +16,95 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 )
+
+// xetProgressInterval bounds the rate of Xet file_progress events: the first
+// durable checkpoint is reported immediately, later ones at most once per
+// interval with the latest cumulative value. A layout of tiny units therefore
+// cannot flood the job's progress channel, and a coalesced event is never
+// stale: the pending value only ever moves forward.
+const xetProgressInterval = 200 * time.Millisecond
+
+// xetProgressEmitter turns durable Xet checkpoint commits into file_progress
+// events. Downloaded is the cumulative durably committed bytes and Total the
+// expected size. ReadBytes is deliberately never set: no Go-side network read
+// produced these bytes, so a Xet event must not imply network throughput or
+// feed the server's speed/ETA derivation. Values stay monotonic even when a
+// driver reports units from several goroutines, because only values above the
+// last emitted one are ever pending.
+type xetProgressEmitter struct {
+	emit     func(ProgressEvent)
+	path     string
+	total    int64
+	interval time.Duration
+	now      func() time.Time
+
+	mu          sync.Mutex
+	lastEmitted int64
+	lastAt      time.Time
+	pending     int64
+	hasPending  bool
+}
+
+func newXetProgressEmitter(path string, total int64, emit func(ProgressEvent)) *xetProgressEmitter {
+	return &xetProgressEmitter{emit: emit, path: path, total: total, interval: xetProgressInterval, now: time.Now}
+}
+
+// committed records one durably checkpointed cumulative value and emits it
+// when the rate bound allows; otherwise the latest value stays pending.
+func (p *xetProgressEmitter) committed(committed int64) {
+	if committed > p.total {
+		committed = p.total
+	}
+	p.mu.Lock()
+	if committed > p.lastEmitted && committed > p.pending {
+		p.pending = committed
+		p.hasPending = true
+	}
+	now := p.now()
+	if !p.hasPending || (!p.lastAt.IsZero() && now.Sub(p.lastAt) < p.interval) {
+		p.mu.Unlock()
+		return
+	}
+	value := p.pending
+	p.pending, p.hasPending = 0, false
+	p.lastEmitted = value
+	p.lastAt = now
+	p.mu.Unlock()
+	p.emit(p.event(value))
+}
+
+// flush emits the latest coalesced value, if it is newer than the last event.
+// A failed run still reports its durable coverage accurately.
+func (p *xetProgressEmitter) flush() {
+	p.mu.Lock()
+	if !p.hasPending {
+		p.mu.Unlock()
+		return
+	}
+	value := p.pending
+	p.pending, p.hasPending = 0, false
+	p.lastEmitted = value
+	p.lastAt = p.now()
+	p.mu.Unlock()
+	p.emit(p.event(value))
+}
+
+// finish emits the full-coverage event that precedes a success report.
+func (p *xetProgressEmitter) finish() {
+	p.mu.Lock()
+	p.pending, p.hasPending = 0, false
+	p.lastEmitted = p.total
+	p.lastAt = p.now()
+	p.mu.Unlock()
+	p.emit(p.event(p.total))
+}
+
+func (p *xetProgressEmitter) event(downloaded int64) ProgressEvent {
+	return ProgressEvent{Event: "file_progress", Path: p.path, Downloaded: downloaded, Total: p.total}
+}
 
 // xetDownloadOpts is one assigned Xet transfer at the Download boundary.
 type xetDownloadOpts struct {
@@ -35,6 +123,10 @@ type xetDownloadOpts struct {
 	// Auth is this file's CAS session from its auth route. It travels only to
 	// the helper's start_transfer message.
 	Auth xetAuthDescriptor
+	// Driver reconstructs the assigned units into the staging payload. The
+	// caller resolved it for this item; nil is a wiring error reported as
+	// unavailable, never an HTTP fallback.
+	Driver xetTransferDriver
 	// HTTPClient is the Hub client used to re-fetch the CAS session after the
 	// helper classified an auth error. It carries no Xet value; the seed
 	// request is bounded and never logged.
@@ -49,6 +141,10 @@ type xetDownloadOpts struct {
 // and returns the real error. The bool reports a completed known-digest proof.
 func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts xetDownloadOpts, emit func(ProgressEvent)) (contentVerified bool, err error) {
 	emit(ProgressEvent{Event: "file_preparing", Path: it.RelativePath, Message: "preparing Xet staging file"})
+	// Progress is derived from durable checkpoints only: a unit the driver
+	// wrote without a committed record is never reported, and the events carry
+	// no ReadBytes, so they cannot imply network speed or ETA.
+	progress := newXetProgressEmitter(it.RelativePath, it.Size, emit)
 	ck, err := openXetCheckpoint(ctx, it, job, xetCheckpointOpts{
 		Staging:      opts.Staging,
 		Meta:         opts.Staging + ".meta",
@@ -60,6 +156,7 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		Concurrency:   cfg.Concurrency,
 		Domain:        opts.Domain,
 		Auth:          opts.Auth,
+		OnCommit:      progress.committed,
 		// One renewal per transfer: the same bounded, no-redirect seed
 		// request the selection used, with the same Hub token. It keeps the
 		// token in Go; the helper only ever receives the resulting CAS seed.
@@ -80,14 +177,19 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 	}
 	defer func() { _ = closeCheckpoint() }()
 
-	if err := ck.run(ctx, cfg.xet.driver, opts.Descriptor); err != nil {
+	if err := ck.run(ctx, opts.Driver, opts.Descriptor); err != nil {
+		// Report the last durable coverage even when the run fails, then let
+		// the cancel policy decide the pair's fate.
+		progress.flush()
 		// An explicit cancel follows the caller's cleanup policy; an internal
 		// abort or a pause preserves the pair. The checkpoint is closed before
 		// removal so the payload can be unlinked.
 		ck.applyCancelCleanup(cfg)
 		return false, err
 	}
-	emit(ProgressEvent{Event: "file_progress", Path: it.RelativePath, Downloaded: it.Size, Total: it.Size})
+	// The transfer succeeded, so the durable layout covers the payload: the
+	// last progress event before finalizing carries full coverage.
+	progress.finish()
 
 	// The transfer finished; the known-digest proof and placement are local
 	// finalization and may be long I/O. Emit the documented finalizing phase

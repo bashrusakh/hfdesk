@@ -143,19 +143,21 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		downloadLog.Error("download failed", "repo", job.Repo, "error", err)
 	}()
 
-	// This run owns the injected Xet transport, so it closes it exactly once on
-	// every return path: success, item error, cancellation and early return.
-	// There is no return between spawning the item goroutines and wg.Wait, so
-	// the explicit call after wg.Wait is the guaranteed "no transfer active"
-	// point; the deferred call covers paths that never reach the loop. A close
-	// failure is a warning, never a transfer or job failure.
+	// This run owns the Xet transport, so it closes it exactly once on every
+	// return path: success, item error, cancellation and early return. There is
+	// no return between spawning the item goroutines and wg.Wait, so the
+	// explicit call after wg.Wait is the guaranteed "no transfer active" point;
+	// the deferred call covers paths that never reach the loop. A close failure
+	// is a warning, never a transfer or job failure.
+	xetResolver := newXetTransportResolver(cfg.xet)
 	var closeXetOnce sync.Once
 	closeXet := func() {
 		closeXetOnce.Do(func() {
-			if cfg.xet == nil || cfg.xet.close == nil {
+			t := xetResolver.resolvedTransport()
+			if t == nil || t.close == nil {
 				return
 			}
-			if cerr := cfg.xet.close(); cerr != nil {
+			if cerr := t.close(); cerr != nil {
 				downloadLog.Warn("closing the xet helper failed", "repo", job.Repo, "error", cerr)
 			}
 		})
@@ -184,24 +186,20 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 
 	// The installed Xet helper is resolved lazily, at the first file that
 	// actually reaches Xet selection: planning, a dry run, a cache hit and an
-	// all-HTTP plan never start it. The resolved per-run transport is stored in
-	// cfg so the exactly-once close owner above releases it, and the resolution
-	// itself runs once per run no matter how many items ask for it.
-	var resolveXetOnce sync.Once
+	// all-HTTP plan never start it. The resolver starts it once per run no
+	// matter how many items ask, and deliberately does not memoize a start that
+	// an item's own cancellation interrupted, so a later item retries or falls
+	// back to HTTP instead of inheriting that context error.
 	resolveXet := func(selectionCtx context.Context) *xetTransport {
-		resolveXetOnce.Do(func() {
-			if cfg.xet != nil {
-				return
-			}
+		return xetResolver.resolve(selectionCtx, func(ctx context.Context) *xetTransport {
 			dir, err := xetHelperSearchDir()
 			if err != nil {
 				downloadLog.Warn("xet helper discovery failed; keeping the HTTP transport",
 					"reason", "the directory of the running executable is unknown")
-				return
+				return nil
 			}
-			cfg.xet = newInstalledXetTransport(selectionCtx, dir)
+			return newInstalledXetTransport(ctx, dir)
 		})
-		return cfg.xet
 	}
 
 	useHFCache := cfg.CacheDir != "" || cfg.OutputDir == ""
@@ -777,6 +775,7 @@ LOOP:
 									Domain:       domain,
 									Descriptor:   *desc,
 									Auth:         seed,
+									Driver:       xet.driver,
 									HTTPClient:   httpc,
 								}, emit)
 								switch {

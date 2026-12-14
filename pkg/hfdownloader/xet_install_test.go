@@ -276,3 +276,72 @@ func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
 		t.Fatal("the helper was started for a cache hit")
 	}
 }
+
+// A helper start interrupted by the item's own context is not a verdict for
+// the run: the next item re-attempts instead of inheriting the context error.
+func TestXetTransportResolverRetriesAfterCancelledStart(t *testing.T) {
+	helperDir := t.TempDir()
+	installFakeXetHelper(t, helperDir, "success")
+	start := func(ctx context.Context) *xetTransport {
+		return newInstalledXetTransport(ctx, helperDir)
+	}
+
+	resolver := newXetTransportResolver(nil)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	first := resolver.resolve(cancelled, start)
+	if first == nil || !first.startCancelled {
+		t.Fatalf("first resolve = %+v, want a cancelled-start transport", first)
+	}
+	if _, err := first.probe(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled item's probe error = %v, want context.Canceled", err)
+	}
+
+	second := resolver.resolve(context.Background(), start)
+	if second == nil || second.driver == nil || second.startCancelled {
+		t.Fatalf("second resolve = %+v, want a re-attempted working transport", second)
+	}
+	if capability, err := second.probe(context.Background()); err != nil || capability != xetHelperCompatible {
+		t.Fatalf("second probe = %v, %v; want a compatible helper", capability, err)
+	}
+	if err := second.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A real helper failure is deterministic for the run and stays cached: later
+// items receive the same failure instead of starting the helper again.
+func TestXetTransportResolverCachesDeterministicFailure(t *testing.T) {
+	starts := 0
+	start := func(context.Context) *xetTransport {
+		starts++
+		return &xetTransport{probe: func(context.Context) (xetHelperCapability, error) {
+			return xetHelperUnavailable, errXetHelperExited
+		}}
+	}
+	resolver := newXetTransportResolver(nil)
+	first := resolver.resolve(context.Background(), start)
+	second := resolver.resolve(context.Background(), start)
+	if starts != 1 {
+		t.Fatalf("helper starts = %d, want the failure resolved once", starts)
+	}
+	if first != second {
+		t.Fatalf("later resolve = %+v, want the cached failure %+v", second, first)
+	}
+}
+
+// An injected transport is already resolved and is never started again.
+func TestXetTransportResolverUsesInjectedTransport(t *testing.T) {
+	injected := &xetTransport{probe: func(context.Context) (xetHelperCapability, error) {
+		return xetHelperCompatible, nil
+	}}
+	resolver := newXetTransportResolver(injected)
+	started := false
+	got := resolver.resolve(context.Background(), func(context.Context) *xetTransport {
+		started = true
+		return nil
+	})
+	if got != injected || started {
+		t.Fatalf("resolve = %+v, started = %v; want the injected transport without a start", got, started)
+	}
+}

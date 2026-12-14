@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 )
 
 const (
@@ -163,9 +164,14 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 	}
 	switch {
 	case probeErr != nil && (isFailFastError(probeErr) || ctx.Err() != nil):
-		return &xetTransport{probe: func(context.Context) (xetHelperCapability, error) {
-			return xetHelperUnavailable, probeErr
-		}}
+		return &xetTransport{
+			probe: func(context.Context) (xetHelperCapability, error) {
+				return xetHelperUnavailable, probeErr
+			},
+			// A start interrupted by this caller's context says nothing about
+			// the helper: the resolver must not memoize it for later items.
+			startCancelled: ctx.Err() != nil,
+		}
 	case probeErr != nil:
 		downloadLog.Warn("xet helper failed to start; keeping the HTTP transport",
 			"helper", xetHelperExecutableName(),
@@ -182,4 +188,51 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 		driver: client,
 		close:  func() error { return client.Close(context.Background()) },
 	}
+}
+
+// xetTransportResolver resolves the run's Xet transport lazily. An injected
+// transport is already resolved; otherwise the installed helper is started at
+// most once per run, so planning, a dry run, a cache hit and an all-HTTP plan
+// never start it.
+//
+// The one outcome never memoized is a start the selection context itself
+// cancelled: it describes that item, not the helper, so a later item retries
+// with its own context instead of inheriting a poisoned transport. Every other
+// outcome is deterministic for the run and cached, including nil (no helper,
+// incompatible helper, spawn failure) and a real helper failure such as a
+// crash.
+type xetTransportResolver struct {
+	mu        sync.Mutex
+	transport *xetTransport
+	resolved  bool
+}
+
+func newXetTransportResolver(injected *xetTransport) *xetTransportResolver {
+	return &xetTransportResolver{transport: injected, resolved: injected != nil}
+}
+
+// resolve returns the run's transport for one item, starting it through start
+// only when the run has not resolved one yet.
+func (r *xetTransportResolver) resolve(selectionCtx context.Context, start func(context.Context) *xetTransport) *xetTransport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.resolved {
+		return r.transport
+	}
+	t := start(selectionCtx)
+	if t != nil && t.startCancelled {
+		// Do not memoize: this item's cancellation is not a run verdict.
+		return t
+	}
+	r.transport = t
+	r.resolved = true
+	return t
+}
+
+// resolvedTransport returns the memoized transport, if any. It runs after the
+// item goroutines stopped, under the same lock for the race detector.
+func (r *xetTransportResolver) resolvedTransport() *xetTransport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.transport
 }

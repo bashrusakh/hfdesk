@@ -258,6 +258,12 @@ type xetCheckpointOpts struct {
 	// ok=false means no usable seed was granted; the classified auth error is
 	// then returned unchanged. A nil callback disables renewal.
 	RenewAuth func(ctx context.Context) (seed xetAuthDescriptor, ok bool, err error)
+	// OnCommit, when non-nil, is called after a unit's checkpoint was durably
+	// recorded, with the cumulative durable committed bytes of the layout. It
+	// runs outside the checkpoint lock and never affects the transfer: it is
+	// observability for whole units the record durably orders, never for a
+	// written-but-uncommitted prefix.
+	OnCommit func(committed int64)
 }
 
 // xetCheckpoint owns one assigned Xet staging pair. It is the Go-side
@@ -559,37 +565,15 @@ func (c *xetCheckpoint) runAttempt(ctx context.Context, driver xetTransferDriver
 
 	req := xetTransferRequest{Descriptor: desc, Staging: c.opts.Staging, Size: c.it.Size, Units: missing, Auth: c.opts.Auth}
 	report := func(u xetUnit) error {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.closed || c.out == nil {
-			return fmt.Errorf("%w: unit %d-%d reported after the driver returned", errXetUnitReport, u.Start, u.End)
-		}
-		if !u.validWithin(c.it.Size) || !assigned[u] {
-			return fmt.Errorf("%w: unit %d-%d is not one of the assigned missing units", errXetUnitReport, u.Start, u.End)
-		}
-		if done[u] {
-			return fmt.Errorf("%w: unit %d-%d was reported twice", errXetUnitReport, u.Start, u.End)
-		}
-		idx := c.layout.index(u)
-		if idx < 0 {
-			return fmt.Errorf("%w: unit %d-%d is absent from the layout", errXetUnitReport, u.Start, u.End)
-		}
-		if err := syncStagingPayload(c.out); err != nil {
-			return fmt.Errorf("sync Xet staging payload of %s before committing unit %d-%d: %w", c.it.RelativePath, u.Start, u.End, err)
-		}
-		c.layout.units[idx].Done = true
-		c.layout.units[idx].Committed = u.length()
-		// Persist the checkpoint even after cancellation: the next run must
-		// resume the unit this run already wrote. The gate wait is bounded and
-		// independent of the transfer context.
-		if err := c.writeRecordLocked(context.Background()); err != nil {
-			// The record did not durably accept the unit: keep the live layout
-			// honest so a later check cannot treat it as claimed.
-			c.layout.units[idx].Done = false
-			c.layout.units[idx].Committed = 0
+		committed, err := c.commitUnit(u, assigned, done)
+		if err != nil {
 			return err
 		}
-		done[u] = true
+		if c.opts.OnCommit != nil {
+			// Outside c.mu: the observer is a caller callback and must never
+			// delay another unit's validation or checkpoint.
+			c.opts.OnCommit(committed)
+		}
 		return nil
 	}
 
@@ -618,6 +602,56 @@ func (c *xetCheckpoint) runAttempt(ctx context.Context, driver xetTransferDriver
 	// expected size and the claim must still be ours with no other active
 	// record writer.
 	return c.finish()
+}
+
+// commitUnit validates one driver report and commits it with the #140
+// ordering: payload sync, in-memory layout, durable record replacement, claim
+// recheck. It returns the cumulative durable committed bytes only after the
+// record accepted the unit; a failed checkpoint rolls the live layout back.
+func (c *xetCheckpoint) commitUnit(u xetUnit, assigned, done map[xetUnit]bool) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.out == nil {
+		return 0, fmt.Errorf("%w: unit %d-%d reported after the driver returned", errXetUnitReport, u.Start, u.End)
+	}
+	if !u.validWithin(c.it.Size) || !assigned[u] {
+		return 0, fmt.Errorf("%w: unit %d-%d is not one of the assigned missing units", errXetUnitReport, u.Start, u.End)
+	}
+	if done[u] {
+		return 0, fmt.Errorf("%w: unit %d-%d was reported twice", errXetUnitReport, u.Start, u.End)
+	}
+	idx := c.layout.index(u)
+	if idx < 0 {
+		return 0, fmt.Errorf("%w: unit %d-%d is absent from the layout", errXetUnitReport, u.Start, u.End)
+	}
+	if err := syncStagingPayload(c.out); err != nil {
+		return 0, fmt.Errorf("sync Xet staging payload of %s before committing unit %d-%d: %w", c.it.RelativePath, u.Start, u.End, err)
+	}
+	c.layout.units[idx].Done = true
+	c.layout.units[idx].Committed = u.length()
+	// Persist the checkpoint even after cancellation: the next run must
+	// resume the unit this run already wrote. The gate wait is bounded and
+	// independent of the transfer context.
+	if err := c.writeRecordLocked(context.Background()); err != nil {
+		// The record did not durably accept the unit: keep the live layout
+		// honest so a later check cannot treat it as claimed.
+		c.layout.units[idx].Done = false
+		c.layout.units[idx].Committed = 0
+		return 0, err
+	}
+	done[u] = true
+	return c.committedLocked(), nil
+}
+
+// committedLocked is the layout's durable coverage: Done units carry their
+// whole length and an undone unit carries no trusted prefix. The caller holds
+// c.mu.
+func (c *xetCheckpoint) committedLocked() int64 {
+	var committed int64
+	for _, u := range c.layout.units {
+		committed += u.Committed
+	}
+	return committed
 }
 
 // finish requires exact live coverage, the expected payload size, the still-held

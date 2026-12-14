@@ -297,6 +297,12 @@ type xetTransport struct {
 	// its own lifecycle. A close failure is a warning, never a transfer
 	// failure.
 	close func() error
+	// startCancelled marks a transport that carries only the start failure of
+	// the caller's cancelled context. It is one item's outcome, not a
+	// capability verdict for the run, so the resolver must not memoize it: the
+	// probe still surfaces the cancellation to that item, while a later item
+	// retries the start with its own context.
+	startCancelled bool
 }
 
 // errXetTransferUnavailable reports an injected compatible helper without a
