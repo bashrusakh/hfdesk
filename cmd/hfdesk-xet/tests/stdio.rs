@@ -1,11 +1,14 @@
 // Copyright 2026
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process-level checks of the stdio boundary: framing, exit codes and the
-//! guarantee that an auth value never appears in helper output.
+//! Process-level checks of the stdio boundary: framing, exit codes, staging
+//! validation and the guarantee that an auth value never appears in helper
+//! output.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hfdesk_xet::protocol::MAX_LINE_BYTES;
 use serde_json::Value;
@@ -43,15 +46,50 @@ fn handshake(protocol: u32) -> String {
     format!("{{\"type\":\"handshake\",\"protocol\":{protocol}}}\n")
 }
 
-#[test]
-fn handshake_start_cancel_shutdown_never_echoes_the_token() {
-    let input = format!(
-        "{handshake}\
-         {{\"type\":\"start_transfer\",\"transfer_id\":\"t-1\",\"xet_file_id\":\"{id}\",\"size\":8,\"units\":[{{\"start\":0,\"end\":7}}],\"staging_path\":\"/tmp/t-1.incomplete\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"{SYNTHETIC_TOKEN}\",\"expires_at\":1700000000}}}}\n\
-         {{\"type\":\"cancel\",\"transfer_id\":\"t-1\"}}\n\
-         {{\"type\":\"shutdown\"}}\n",
-        handshake = handshake(1),
+/// One scratch directory removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "hfdesk-xet-stdio-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("scratch dir");
+        Self(path)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn start_transfer(staging: &Path, size: i64) -> String {
+    format!(
+        "{{\"type\":\"start_transfer\",\"transfer_id\":\"t-1\",\"xet_file_id\":\"{id}\",\"size\":{size},\"units\":[{{\"start\":0,\"end\":7}}],\"staging_path\":\"{staging}\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"{SYNTHETIC_TOKEN}\",\"expires_at\":1700000000}}}}\n",
         id = "c".repeat(64),
+        staging = staging.display(),
+    )
+}
+
+#[test]
+fn handshake_rejected_start_cancel_shutdown_never_echoes_the_token() {
+    let scratch = Scratch::new("redaction");
+    let missing = scratch.path("missing.incomplete");
+    let input = format!(
+        "{handshake}{start}{cancel}{shutdown}",
+        handshake = handshake(1),
+        start = start_transfer(&missing, 8),
+        cancel = "{\"type\":\"cancel\",\"transfer_id\":\"t-1\"}\n",
+        shutdown = "{\"type\":\"shutdown\"}\n",
     );
     let (code, stdout) = run_helper(input.as_bytes());
     assert_eq!(code, 0, "{stdout}");
@@ -62,10 +100,79 @@ fn handshake_start_cancel_shutdown_never_echoes_the_token() {
     assert_eq!(messages[0]["protocol"], 1);
     assert!(messages[0]["hf_xet_version"].is_string());
     assert_eq!(messages[1]["type"], "handshake_ok");
+    // The staging path does not exist: the assignment is refused, and the
+    // refusal carries neither the token nor any upstream text.
     assert_eq!(messages[2]["type"], "error");
-    assert_eq!(messages[2]["class"], "cancelled");
+    assert_eq!(messages[2]["class"], "invalid_staging_path");
     assert_eq!(messages[2]["transfer_id"], "t-1");
-    assert_eq!(messages.len(), 3);
+    // The refused assignment left no transfer to cancel.
+    assert_eq!(messages[3]["type"], "error");
+    assert_eq!(messages[3]["class"], "unknown_transfer");
+    assert_eq!(messages.len(), 4);
+}
+
+#[test]
+fn staging_must_be_an_exact_regular_file() {
+    let scratch = Scratch::new("staging");
+    let wrong_size = scratch.path("wrong.incomplete");
+    std::fs::write(&wrong_size, vec![0u8; 4]).expect("wrong-size file");
+
+    let absent = scratch.path("absent.incomplete");
+    let cases = [
+        // Declared size disagrees with the payload.
+        (wrong_size.clone(), 8),
+        // A directory is not a regular file.
+        (scratch.0.clone(), 8),
+        // A missing path is never created.
+        (absent.clone(), 8),
+    ];
+    for (path, size) in cases {
+        let input = format!(
+            "{handshake}{start}{shutdown}",
+            handshake = handshake(1),
+            start = start_transfer(&path, size),
+            shutdown = "{\"type\":\"shutdown\"}\n",
+        );
+        let (code, stdout) = run_helper(input.as_bytes());
+        assert_eq!(code, 0, "{stdout}");
+        let messages = lines(&stdout);
+        assert_eq!(
+            messages[2]["class"], "invalid_staging_path",
+            "{path:?}: {stdout}"
+        );
+    }
+    // The helper neither created the missing path nor resized the existing
+    // payload: the open has no create/truncate.
+    assert!(
+        !absent.exists(),
+        "the helper created a missing staging path"
+    );
+    assert_eq!(
+        std::fs::metadata(&wrong_size)
+            .expect("wrong-size file")
+            .len(),
+        4
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_symlink_is_refused() {
+    let scratch = Scratch::new("symlink");
+    let target = scratch.path("target.incomplete");
+    std::fs::write(&target, vec![0u8; 8]).expect("target");
+    let link = scratch.path("link.incomplete");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+    let input = format!(
+        "{handshake}{start}{shutdown}",
+        handshake = handshake(1),
+        start = start_transfer(&link, 8),
+        shutdown = "{\"type\":\"shutdown\"}\n",
+    );
+    let (code, stdout) = run_helper(input.as_bytes());
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(lines(&stdout)[2]["class"], "invalid_staging_path");
 }
 
 #[test]

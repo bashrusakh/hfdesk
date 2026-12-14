@@ -109,6 +109,22 @@ impl AuthDescriptor {
     pub(crate) fn usable(&self) -> bool {
         valid_cas_url(&self.cas_url) && !self.access_token.is_empty() && self.expires_at > 0
     }
+
+    /// CAS endpoint assigned by the supervisor.
+    pub fn cas_url(&self) -> &str {
+        &self.cas_url
+    }
+
+    /// CAS access token. Callers pass it only to the Xet session and never
+    /// log, format or persist it.
+    pub fn access_token(&self) -> &Secret {
+        &self.access_token
+    }
+
+    /// Token expiry as a Unix timestamp in seconds.
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
 }
 
 impl fmt::Debug for AuthDescriptor {
@@ -278,6 +294,21 @@ pub enum ErrorClass {
     InvalidStagingPath,
     InvalidAuth,
     Cancelled,
+    /// CAS authentication or credential failure.
+    Auth,
+    /// Network, transport, timeout or upstream availability failure.
+    Network,
+    /// Reconstruction or verification failure: upstream bytes did not match
+    /// the assigned unit, overlapped, or ended before exact coverage.
+    Integrity,
+    /// Upstream or internal protocol violation not covered by a more
+    /// specific control-stream class.
+    Protocol,
+    /// Local staging I/O failure (write or sync).
+    LocalIo,
+    /// The platform cannot open the assigned staging payload safely, so no
+    /// transfer is attempted rather than opening it loosely.
+    Unsupported,
 }
 
 /// One framed read result.
@@ -381,12 +412,21 @@ pub fn valid_staging_path(value: &str) -> bool {
         && Path::new(value).is_absolute()
 }
 
-/// Whether a CAS URL is bounded http(s) without whitespace or control bytes.
+/// Whether a CAS URL is bounded http(s) - or the filesystem `local://` CAS
+/// used by offline tests and embedded runs - without whitespace or control
+/// bytes.
 fn valid_cas_url(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_CAS_URL_LEN
-        && (value.starts_with("http://") || value.starts_with("https://"))
-        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+    if value.is_empty()
+        || value.len() > MAX_CAS_URL_LEN
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return true;
+    }
+    // `local://` addresses a directory; the empty address is not a CAS.
+    value.starts_with("local://") && value.len() > "local://".len()
 }
 
 /// The `hf-xet` version resolved in the committed lockfile.
@@ -624,6 +664,53 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!rendered.contains(SYNTHETIC_TOKEN), "{rendered}");
+    }
+
+    #[test]
+    fn cas_url_accepts_http_and_local_filesystem_endpoints() {
+        for url in [
+            "https://cas.example.test/xet",
+            "http://127.0.0.1:8080/token",
+            "local:///tmp/cas",
+        ] {
+            assert!(
+                AuthDescriptor::new(url, "token", 1).usable(),
+                "expected usable CAS URL {url}"
+            );
+        }
+        for url in [
+            "",
+            "ftp://cas.example.test",
+            // No address at all.
+            "local://",
+            "file:///tmp/cas",
+            "https://cas example.test",
+            "https://cas.example.test/\u{7f}",
+        ] {
+            assert!(
+                !AuthDescriptor::new(url, "token", 1).usable(),
+                "expected rejected CAS URL {url:?}"
+            );
+        }
+        // Empty token and zero expiry stay invalid regardless of the URL.
+        assert!(!AuthDescriptor::new("local:///tmp/cas", "", 1).usable());
+        assert!(!AuthDescriptor::new("local:///tmp/cas", "token", 0).usable());
+    }
+
+    #[test]
+    fn transfer_error_classes_have_stable_wire_names() {
+        let cases = [
+            (ErrorClass::Auth, "auth"),
+            (ErrorClass::Network, "network"),
+            (ErrorClass::Integrity, "integrity"),
+            (ErrorClass::Protocol, "protocol"),
+            (ErrorClass::LocalIo, "local_io"),
+            (ErrorClass::Unsupported, "unsupported"),
+            (ErrorClass::Cancelled, "cancelled"),
+        ];
+        for (class, want) in cases {
+            assert_eq!(serde_json::to_value(class).expect("serialize"), want);
+        }
     }
 
     #[test]
