@@ -386,7 +386,8 @@ type Settings struct {
 	// probe and the reconstruction driver. It is unexported on purpose: Xet
 	// headers, CAS credentials and the helper are internal transport details,
 	// never public configuration. Nil keeps every transfer on the HTTP path;
-	// tests inject a fake to exercise selection without spawning a process.
+	// tests inject a fake to exercise selection without spawning a process, or
+	// the sidecar client against a fake helper process.
 	xet *xetTransport
 }
 

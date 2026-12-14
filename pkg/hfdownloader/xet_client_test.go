@@ -1,0 +1,969 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+// Sidecar-client tests with a FAKE helper: the test binary re-executes itself
+// with HFDESK_XET_FAKE_HELPER set and TestMain dispatches to
+// runXetFakeHelper. The fake speaks only the JSON-lines control protocol; it
+// performs no CAS access and no reconstruction. Every scenario is selected by
+// environment so the production client code path is exercised unchanged.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	xetFakeHelperEnv   = "HFDESK_XET_FAKE_HELPER"
+	xetFakeModeEnv     = "HFDESK_XET_FAKE_MODE"
+	xetFakeMarkerEnv   = "HFDESK_XET_FAKE_MARKER"
+	xetFakeOversizeEnv = "HFDESK_XET_FAKE_OVERSIZE"
+
+	fakeXetToken  = "hf_synthetic_TOKEN_do_not_leak_0123456789"
+	fakeXetCASURL = "https://cas.example.test/xet"
+)
+
+// ── Fake helper process ────────────────────────────────────────────────
+
+// fakeXetClientMessage is the subset of client messages the fake reacts to.
+type fakeXetClientMessage struct {
+	Type        string        `json:"type"`
+	TransferID  string        `json:"transfer_id"`
+	XetFileID   string        `json:"xet_file_id"`
+	Size        int64         `json:"size"`
+	Units       []xetWireUnit `json:"units"`
+	StagingPath string        `json:"staging_path"`
+	Auth        xetWireAuth   `json:"auth"`
+}
+
+// fakeXetHelper is one fake helper instance.
+type fakeXetHelper struct {
+	out    *bufio.Writer
+	marker string
+	mode   string
+}
+
+// send writes one framed helper message.
+func (h *fakeXetHelper) send(message any) {
+	line, err := json.Marshal(message)
+	if err != nil {
+		os.Exit(98)
+	}
+	_, _ = h.out.Write(line)
+	_ = h.out.WriteByte('\n')
+	_ = h.out.Flush()
+}
+
+// record appends one line to the scenario marker file, so the test can observe
+// ordering (start received, cancel acknowledged, stdin closed) without a race.
+func (h *fakeXetHelper) record(format string, args ...any) {
+	if h.marker == "" {
+		return
+	}
+	f, err := os.OpenFile(h.marker, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(f, format+"\n", args...)
+	_ = f.Close()
+}
+
+// start reacts to one start_transfer. It returns an exit code and whether the
+// helper stops.
+func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool) {
+	units, _ := json.Marshal(msg.Units)
+	h.record("start:%s", units)
+	switch h.mode {
+	case "success":
+		for _, u := range msg.Units {
+			fakeWriteUnit(msg.StagingPath, u)
+			h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+		}
+		h.send(map[string]any{"type": "success", "transfer_id": msg.TransferID})
+	case "partial_crash":
+		u := msg.Units[0]
+		fakeWriteUnit(msg.StagingPath, u)
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+		return 7, true
+	case "duplicate_unit":
+		u := msg.Units[0]
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+	case "unknown_unit":
+		h.send(map[string]any{
+			"type":        "completed_unit",
+			"transfer_id": msg.TransferID,
+			"start":       msg.Units[0].End + 1,
+			"end":         msg.Units[0].End + 2,
+		})
+	case "error_event":
+		h.send(map[string]any{"type": "error", "class": "integrity", "fatal": false, "transfer_id": msg.TransferID})
+	case "cancel_ack", "cancel_ignore":
+		h.record("started")
+	case "stderr_secret":
+		_, _ = fmt.Fprintf(os.Stderr, "token=%s url=%s %s\n", msg.Auth.AccessToken, msg.Auth.CASURL, strings.Repeat("x", 512))
+		h.send(map[string]any{"type": "error", "class": "integrity", "fatal": false, "transfer_id": msg.TransferID})
+	case "stall_two_crash":
+		h.record("started-%d", starts)
+		if starts >= 2 {
+			return 9, true
+		}
+	}
+	return 0, false
+}
+
+// cancel reacts to one cancel message.
+func (h *fakeXetHelper) cancel(msg *fakeXetClientMessage) (int, bool) {
+	switch h.mode {
+	case "cancel_ack":
+		h.record("ack")
+		h.send(map[string]any{"type": "error", "class": "cancelled", "fatal": false, "transfer_id": msg.TransferID})
+	case "cancel_ignore":
+		h.record("cancel-ignored")
+	}
+	return 0, false
+}
+
+// runXetFakeHelper is the fake helper entry point; TestMain calls it before
+// running any test.
+func runXetFakeHelper() int {
+	h := &fakeXetHelper{
+		out:    bufio.NewWriter(os.Stdout),
+		marker: os.Getenv(xetFakeMarkerEnv),
+		mode:   os.Getenv(xetFakeModeEnv),
+	}
+	in := bufio.NewReaderSize(os.Stdin, xetControlMaxLineBytes+2)
+	h.record("helper-start")
+
+	switch h.mode {
+	case "mismatch":
+		h.send(map[string]any{"type": "hello", "protocol": 999, "helper_version": "fake"})
+		fakeDrain(in)
+		return 0
+	case "silent":
+		fakeDrain(in)
+		return 0
+	case "no_hello":
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": "t-x", "start": 0, "end": 0})
+		fakeDrain(in)
+		return 0
+	case "malformed_hello":
+		_, _ = fmt.Fprint(os.Stdout, "{not json\n")
+		fakeDrain(in)
+		return 0
+	case "oversize_hello":
+		n := 4096
+		if raw := os.Getenv(xetFakeOversizeEnv); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil {
+				n = v
+			}
+		}
+		_, _ = fmt.Fprint(os.Stdout, strings.Repeat("a", n)+"\n")
+		fakeDrain(in)
+		return 0
+	}
+
+	h.send(map[string]any{"type": "hello", "protocol": xetControlProtocolVersion, "helper_version": "fake-0.1"})
+	line, ok := fakeReadLine(in)
+	if !ok {
+		return 0
+	}
+	var handshake struct {
+		Type     string `json:"type"`
+		Protocol int    `json:"protocol"`
+	}
+	if json.Unmarshal(line, &handshake) != nil || handshake.Type != "handshake" {
+		h.send(map[string]any{"type": "error", "class": "handshake_required", "fatal": true})
+		return 2
+	}
+	if h.mode == "handshake_ok_wrong_protocol" {
+		h.send(map[string]any{"type": "handshake_ok", "protocol": xetControlProtocolVersion + 1})
+		fakeDrain(in)
+		return 0
+	}
+	if h.mode == "handshake_version_mismatch" {
+		h.send(map[string]any{"type": "error", "class": "version_mismatch", "fatal": true})
+		fakeDrain(in)
+		return 0
+	}
+	h.send(map[string]any{"type": "handshake_ok", "protocol": xetControlProtocolVersion})
+	if h.mode == "malformed" {
+		_, _ = fmt.Fprint(os.Stdout, "{oops\n")
+		fakeDrain(in)
+		return 0
+	}
+	if h.mode == "truncated" {
+		// A frame without its terminator: the client must classify the
+		// truncated stream, not accept the partial message. The process stays
+		// alive so the classification cannot be masked by an exit.
+		_, _ = fmt.Fprint(os.Stdout, `{"type":"completed_unit"`)
+		_ = os.Stdout.Close()
+		fakeDrain(in)
+		return 0
+	}
+
+	starts := 0
+	for {
+		line, ok := fakeReadLine(in)
+		if !ok {
+			h.record("eof")
+			return 0
+		}
+		var msg fakeXetClientMessage
+		if json.Unmarshal(line, &msg) != nil {
+			continue
+		}
+		switch msg.Type {
+		case "start_transfer":
+			starts++
+			if code, stop := h.start(&msg, starts); stop {
+				return code
+			}
+		case "cancel":
+			if code, stop := h.cancel(&msg); stop {
+				return code
+			}
+		case "shutdown":
+			if h.mode == "ignore_shutdown" {
+				h.record("shutdown-ignored")
+				continue
+			}
+			h.record("shutdown")
+			return 0
+		}
+	}
+}
+
+// fakeReadLine returns one line without its terminator, or ok=false at EOF.
+func fakeReadLine(r *bufio.Reader) ([]byte, bool) {
+	line, err := r.ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return nil, false
+	}
+	line = bytes.TrimSuffix(line, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	return line, true
+}
+
+// fakeDrain consumes input until EOF or a read error (for example after the
+// client killed the helper).
+func fakeDrain(r *bufio.Reader) {
+	buf := make([]byte, 4096)
+	for {
+		if _, err := r.Read(buf); err != nil {
+			return
+		}
+	}
+}
+
+// fakeWriteUnit writes one assigned unit into the staging payload and syncs
+// it, mirroring the helper's durability duty.
+func fakeWriteUnit(staging string, u xetWireUnit) {
+	if u.End < u.Start {
+		return
+	}
+	f, err := os.OpenFile(staging, os.O_RDWR, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	length := u.End - u.Start + 1
+	if length > 1<<20 {
+		return
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x5A}, int(length)), u.Start); err != nil {
+		return
+	}
+	_ = f.Sync()
+}
+
+// ── Test helpers ───────────────────────────────────────────────────────
+
+// newFakeXetClient builds a client whose helper is this test binary in the
+// requested fake mode. The marker file records the fake's lifecycle events.
+func newFakeXetClient(t *testing.T, mode string, mutate func(*xetHelperClientOptions)) (*xetHelperClient, string) {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve the test executable: %v", err)
+	}
+	marker := filepath.Join(t.TempDir(), "helper-marker")
+	opts := xetHelperClientOptions{
+		Executable:       executable,
+		ClientVersion:    "test",
+		Auth:             xetAuthDescriptor{casURL: fakeXetCASURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()},
+		HandshakeTimeout: 5 * time.Second,
+		CancelTimeout:    300 * time.Millisecond,
+		ShutdownTimeout:  5 * time.Second,
+		KillTimeout:      5 * time.Second,
+		WriteTimeout:     5 * time.Second,
+		MaxLineBytes:     xetControlMaxLineBytes,
+		StderrLimit:      1024,
+		Env: []string{
+			xetFakeHelperEnv + "=1",
+			xetFakeModeEnv + "=" + mode,
+			xetFakeMarkerEnv + "=" + marker,
+		},
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	client, err := newXetHelperClient(opts)
+	if err != nil {
+		t.Fatalf("new xet helper client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
+	return client, marker
+}
+
+// fakeXetTransferRequest is one gapped assignment over a preallocated 16-byte
+// staging payload.
+func fakeXetTransferRequest(t *testing.T) xetTransferRequest {
+	t.Helper()
+	staging := filepath.Join(t.TempDir(), "model.bin.incomplete")
+	if err := os.WriteFile(staging, make([]byte, 16), 0o644); err != nil {
+		t.Fatalf("create the staging payload: %v", err)
+	}
+	return xetTransferRequest{
+		Descriptor: xetFileDescriptor{fileID: xetTestFileID, size: 16, commit: xetTestCommit, authRoute: xetTestAuthRoute},
+		Staging:    staging,
+		Size:       16,
+		Units:      []xetUnit{{Start: 0, End: 7}, {Start: 12, End: 15}},
+	}
+}
+
+// waitXetMarker waits until the marker file contains text.
+func waitXetMarker(t *testing.T, marker, text string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(marker); err == nil && strings.Contains(string(data), text) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(marker)
+	t.Fatalf("marker %s never contained %q; content: %s", filepath.Base(marker), text, data)
+}
+
+// fakeRecordedStarts returns the unit assignments of every start_transfer the
+// fake received, in order.
+func fakeRecordedStarts(t *testing.T, marker string) [][]xetWireUnit {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read the marker: %v", err)
+	}
+	var out [][]xetWireUnit
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "start:") {
+			continue
+		}
+		var units []xetWireUnit
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "start:")), &units); err != nil {
+			t.Fatalf("parse a recorded start: %v", err)
+		}
+		out = append(out, units)
+	}
+	return out
+}
+
+// assertXetClientStopped proves every goroutine the client owns is gone: the
+// process was reaped and both pipe readers finished.
+func assertXetClientStopped(t *testing.T, client *xetHelperClient) {
+	t.Helper()
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	if process == nil {
+		return
+	}
+	for name, done := range map[string]chan struct{}{
+		"process": process.waitDone,
+		"reader":  process.readerDone,
+		"stderr":  process.stderrDone,
+	} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s goroutine did not stop", name)
+		}
+	}
+}
+
+// assertFakeUnitBytes checks that the fake wrote its 0x5A pattern exactly
+// inside the given units.
+func assertFakeUnitBytes(t *testing.T, staging string, units []xetUnit) {
+	t.Helper()
+	data, err := os.ReadFile(staging)
+	if err != nil {
+		t.Fatalf("read the staging payload: %v", err)
+	}
+	for _, u := range units {
+		for i := u.Start; i <= u.End; i++ {
+			if data[i] != 0x5A {
+				t.Fatalf("byte %d = %#x, want the helper's 0x5A", i, data[i])
+			}
+		}
+	}
+}
+
+func wireUnits(units []xetWireUnit) []xetUnit {
+	out := make([]xetUnit, len(units))
+	for i, u := range units {
+		out[i] = xetUnit{Start: u.Start, End: u.End}
+	}
+	return out
+}
+
+// ── Executable path ────────────────────────────────────────────────────
+
+func TestXetClientRequiresAnExplicitExecutablePath(t *testing.T) {
+	options := func(executable string) xetHelperClientOptions {
+		return xetHelperClientOptions{
+			Executable:       executable,
+			Auth:             xetAuthDescriptor{casURL: fakeXetCASURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()},
+			HandshakeTimeout: time.Second,
+		}
+	}
+	for _, path := range []string{"", "hfdesk-xet", "./hfdesk-xet", "relative/hfdesk-xet"} {
+		client, err := newXetHelperClient(options(path))
+		if err != nil {
+			t.Fatalf("path %q: construction: %v", path, err)
+		}
+		capability, probeErr := client.probe(context.Background())
+		if probeErr == nil {
+			t.Errorf("path %q: probe error = nil, want an explicit-path rejection", path)
+		}
+		if capability != xetHelperUnavailable {
+			t.Errorf("path %q: capability = %v, want unavailable", path, capability)
+		}
+		client.mu.Lock()
+		spawned := client.proc != nil
+		client.mu.Unlock()
+		if spawned {
+			t.Errorf("path %q: a helper process was spawned", path)
+		}
+	}
+
+	// An absent absolute executable is a capability miss, not a hard error.
+	client, err := newXetHelperClient(options(filepath.Join(t.TempDir(), "no-helper")))
+	if err != nil {
+		t.Fatalf("construction: %v", err)
+	}
+	capability, probeErr := client.probe(context.Background())
+	if probeErr != nil || capability != xetHelperUnavailable {
+		t.Fatalf("missing executable: capability = %v, error = %v; want unavailable and no error", capability, probeErr)
+	}
+
+	// A directory is not an executable.
+	client, err = newXetHelperClient(options(t.TempDir()))
+	if err != nil {
+		t.Fatalf("construction: %v", err)
+	}
+	if _, probeErr := client.probe(context.Background()); probeErr == nil {
+		t.Fatal("a directory was accepted as the helper executable")
+	}
+}
+
+// ── Handshake and capability ──────────────────────────────────────────
+
+func TestXetClientHandshakeAndShutdown(t *testing.T) {
+	client, marker := newFakeXetClient(t, "success", nil)
+	capability, err := client.probe(context.Background())
+	if err != nil || capability != xetHelperCompatible {
+		t.Fatalf("probe = %v, %v; want compatible", capability, err)
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	waitXetMarker(t, marker, "shutdown")
+	assertXetClientStopped(t, client)
+}
+
+func TestXetClientProtocolMismatchIsACapabilityMiss(t *testing.T) {
+	client, _ := newFakeXetClient(t, "mismatch", nil)
+
+	var heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	backend, desc, err := chooseXetBackend(context.Background(), server.Client(), "", server.URL+"/resolve", xetTestCommit, 64, client.probe)
+	if err != nil || backend != transferBackendHTTP || desc != nil {
+		t.Fatalf("chooseXetBackend = %v, %+v, %v; want the HTTP fallback", backend, desc, err)
+	}
+	if heads.Load() != 0 {
+		t.Fatalf("metadata requests = %d, want 0 for an incompatible helper", heads.Load())
+	}
+	// The capability miss is typed and sticky, never a silent continue.
+	if err := client.start(context.Background()); !errors.Is(err, errXetHelperIncompatible) {
+		t.Fatalf("start error = %v, want errXetHelperIncompatible", err)
+	}
+}
+
+func TestXetClientHandshakeRejectIsACapabilityMiss(t *testing.T) {
+	client, _ := newFakeXetClient(t, "handshake_version_mismatch", nil)
+	capability, err := client.probe(context.Background())
+	if err != nil || capability != xetHelperIncompatible {
+		t.Fatalf("probe = %v, %v; want incompatible and no error", capability, err)
+	}
+}
+
+func TestXetClientProtocolViolationsAreClassified(t *testing.T) {
+	for _, mode := range []string{"no_hello", "malformed_hello", "oversize_hello", "handshake_ok_wrong_protocol"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _ := newFakeXetClient(t, mode, func(o *xetHelperClientOptions) {
+				if mode == "oversize_hello" {
+					o.MaxLineBytes = 512
+					o.Env = append(o.Env, xetFakeOversizeEnv+"=4096")
+				}
+			})
+			err := client.start(context.Background())
+			if !errors.Is(err, errXetHelperProtocol) {
+				t.Fatalf("start error = %v, want a classified protocol error", err)
+			}
+			assertXetClientStopped(t, client)
+		})
+	}
+
+	t.Run("malformed_after_handshake", func(t *testing.T) {
+		client, _ := newFakeXetClient(t, "malformed", nil)
+		if err := client.start(context.Background()); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+		if !errors.Is(err, errXetHelperProtocol) {
+			t.Fatalf("transfer error = %v, want a classified protocol error", err)
+		}
+	})
+
+	t.Run("truncated_after_handshake", func(t *testing.T) {
+		client, _ := newFakeXetClient(t, "truncated", nil)
+		if err := client.start(context.Background()); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+		if !errors.Is(err, errXetHelperProtocol) {
+			t.Fatalf("transfer error = %v, want a classified truncated-stream error", err)
+		}
+	})
+}
+
+func TestXetClientHandshakeTimeoutIsBounded(t *testing.T) {
+	client, _ := newFakeXetClient(t, "silent", func(o *xetHelperClientOptions) {
+		o.HandshakeTimeout = 200 * time.Millisecond
+	})
+	start := time.Now()
+	err := client.start(context.Background())
+	if !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("start error = %v, want a classified handshake timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("handshake wait was not bounded: %s", elapsed)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// ── Transfers ─────────────────────────────────────────────────────────
+
+func TestXetClientTransferSuccess(t *testing.T) {
+	client, marker := newFakeXetClient(t, "success", nil)
+	req := fakeXetTransferRequest(t)
+	var reported []xetUnit
+	if err := client.Transfer(context.Background(), req, func(u xetUnit) error {
+		reported = append(reported, u)
+		return nil
+	}); err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if !slices.Equal(reported, req.Units) {
+		t.Fatalf("reported units = %v, want %v", reported, req.Units)
+	}
+	assertFakeUnitBytes(t, req.Staging, req.Units)
+	starts := fakeRecordedStarts(t, marker)
+	if len(starts) != 1 || !slices.Equal(wireUnits(starts[0]), req.Units) {
+		t.Fatalf("helper assignments = %v, want %v", starts, req.Units)
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+func TestXetClientConcurrentTransfers(t *testing.T) {
+	client, _ := newFakeXetClient(t, "success", nil)
+	requests := []xetTransferRequest{fakeXetTransferRequest(t), fakeXetTransferRequest(t)}
+	errs := make(chan error, len(requests))
+	for i := range requests {
+		go func(i int) {
+			errs <- client.Transfer(context.Background(), requests[i], func(xetUnit) error { return nil })
+		}(i)
+	}
+	for range requests {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Errorf("concurrent transfer: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a concurrent transfer did not finish")
+		}
+	}
+}
+
+func TestXetClientRejectsDuplicateAndUnknownUnitEvents(t *testing.T) {
+	for _, mode := range []string{"duplicate_unit", "unknown_unit"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _ := newFakeXetClient(t, mode, nil)
+			err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+			if !errors.Is(err, errXetHelperProtocol) {
+				t.Fatalf("transfer error = %v, want a classified protocol error", err)
+			}
+			if err := client.Close(context.Background()); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			assertXetClientStopped(t, client)
+		})
+	}
+}
+
+func TestXetClientHelperErrorIsReturned(t *testing.T) {
+	client, _ := newFakeXetClient(t, "error_event", nil)
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	var helperErr *xetHelperError
+	if !errors.As(err, &helperErr) || helperErr.class != "integrity" {
+		t.Fatalf("transfer error = %v, want the helper's integrity error", err)
+	}
+}
+
+func TestXetClientHelperCrashFailsTheActiveTransfer(t *testing.T) {
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	req := fakeXetTransferRequest(t)
+	var reported []xetUnit
+	err := client.Transfer(context.Background(), req, func(u xetUnit) error {
+		reported = append(reported, u)
+		return nil
+	})
+	if !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("transfer error = %v, want errXetHelperExited", err)
+	}
+	// The unit the helper reported before dying is still delivered: a retry
+	// can reuse it.
+	if len(reported) != 1 || reported[0] != req.Units[0] {
+		t.Fatalf("reported units = %v, want the first unit", reported)
+	}
+	assertFakeUnitBytes(t, req.Staging, req.Units[:1])
+}
+
+func TestXetClientHelperDeathFailsAllActiveTransfers(t *testing.T) {
+	client, marker := newFakeXetClient(t, "stall_two_crash", nil)
+	requests := []xetTransferRequest{fakeXetTransferRequest(t), fakeXetTransferRequest(t)}
+	errs := make(chan error, len(requests))
+	for i := range requests {
+		go func(i int) {
+			errs <- client.Transfer(context.Background(), requests[i], func(xetUnit) error { return nil })
+		}(i)
+	}
+	waitXetMarker(t, marker, "started-2")
+	for range requests {
+		select {
+		case err := <-errs:
+			if err == nil {
+				t.Fatal("a transfer survived the helper's death")
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a transfer did not observe the helper's death")
+		}
+	}
+}
+
+// ── Checkpoint reuse after a crash ────────────────────────────────────
+
+func TestXetCheckpointCrashThenRetryReusesCommittedUnits(t *testing.T) {
+	const size = 4096
+	staging := newXetCheckpointTestPair(t)
+	item := xetCheckpointTestItem(size)
+
+	first, _ := newFakeXetClient(t, "partial_crash", nil)
+	firstCheckpoint := openTestXetCheckpoint(t, staging, item, 4)
+	if err := firstCheckpoint.run(context.Background(), first, xetTestDescriptor(size)); !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("first run error = %v, want errXetHelperExited", err)
+	}
+	if err := firstCheckpoint.close(); err != nil {
+		t.Fatalf("close the first checkpoint: %v", err)
+	}
+	if err := first.Close(context.Background()); err != nil {
+		t.Fatalf("close the first client: %v", err)
+	}
+
+	done := doneXetUnits(readXetRecord(t, staging).XetUnits)
+	if len(done) != 1 || done[0] != (xetUnit{Start: 0, End: 1023}) {
+		t.Fatalf("durable units after the crash = %v, want the first unit", done)
+	}
+
+	second, secondMarker := newFakeXetClient(t, "success", nil)
+	secondCheckpoint := openTestXetCheckpoint(t, staging, item, 4)
+	if err := secondCheckpoint.run(context.Background(), second, xetTestDescriptor(size)); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if err := secondCheckpoint.finish(); err != nil {
+		t.Fatalf("finish the second checkpoint: %v", err)
+	}
+	if err := secondCheckpoint.close(); err != nil {
+		t.Fatalf("close the second checkpoint: %v", err)
+	}
+	if err := second.Close(context.Background()); err != nil {
+		t.Fatalf("close the second client: %v", err)
+	}
+
+	starts := fakeRecordedStarts(t, secondMarker)
+	if len(starts) != 1 {
+		t.Fatalf("second run assignments = %v, want exactly one", starts)
+	}
+	want := []xetUnit{{Start: 1024, End: 2047}, {Start: 2048, End: 3071}, {Start: 3072, End: 4095}}
+	if got := wireUnits(starts[0]); !slices.Equal(got, want) {
+		t.Fatalf("second run requested %v, want only the complement %v", got, want)
+	}
+	assertExactFile(t, staging, bytes.Repeat([]byte{0x5A}, size))
+}
+
+// ── Cancel and shutdown ──────────────────────────────────────────────
+
+func TestXetClientCancelIsAcknowledged(t *testing.T) {
+	client, marker := newFakeXetClient(t, "cancel_ack", nil)
+	req := fakeXetTransferRequest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var reported atomic.Int32
+	errs := make(chan error, 1)
+	go func() {
+		errs <- client.Transfer(ctx, req, func(xetUnit) error {
+			reported.Add(1)
+			return nil
+		})
+	}()
+	waitXetMarker(t, marker, "started")
+	start := time.Now()
+	cancel()
+	err := <-errs
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("transfer error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cancel acknowledgement took %s, want a prompt reply", elapsed)
+	}
+	waitXetMarker(t, marker, "ack")
+	if n := reported.Load(); n != 0 {
+		t.Fatalf("units reported after cancel = %d, want 0", n)
+	}
+	// An acknowledged cancel is not an escalation.
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	select {
+	case <-process.waitDone:
+		t.Fatal("helper was killed after it acknowledged the cancel")
+	default:
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+func TestXetClientCancelTimeoutKillsAndReaps(t *testing.T) {
+	client, marker := newFakeXetClient(t, "cancel_ignore", func(o *xetHelperClientOptions) {
+		o.CancelTimeout = 200 * time.Millisecond
+	})
+	req := fakeXetTransferRequest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	errs := make(chan error, 1)
+	go func() { errs <- client.Transfer(ctx, req, func(xetUnit) error { return nil }) }()
+	waitXetMarker(t, marker, "started")
+	start := time.Now()
+	cancel()
+	err := <-errs
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("transfer error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+		t.Fatalf("cancel returned after %s, before the acknowledgement timeout", elapsed)
+	}
+	waitXetMarker(t, marker, "cancel-ignored")
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	select {
+	case <-process.waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("helper was not killed and reaped after the cancel timeout")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+func TestXetClientCloseFallsBackToEOF(t *testing.T) {
+	client, marker := newFakeXetClient(t, "ignore_shutdown", nil)
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	waitXetMarker(t, marker, "shutdown-ignored")
+	waitXetMarker(t, marker, "eof")
+	assertXetClientStopped(t, client)
+}
+
+// ── Secrets and redaction ────────────────────────────────────────────
+
+func TestXetClientNeverExposesAuthValues(t *testing.T) {
+	rawLog := installRawLogger(t)
+	client, _ := newFakeXetClient(t, "stderr_secret", func(o *xetHelperClientOptions) {
+		o.StderrLimit = 256
+	})
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	if err == nil {
+		t.Fatal("expected the helper's error")
+	}
+	// Closing joins the stderr reader, so the capture is complete.
+	if closeErr := client.Close(context.Background()); closeErr != nil {
+		t.Fatalf("close: %v", closeErr)
+	}
+	captured := client.stderrText()
+	if !strings.Contains(captured, "xxx") {
+		t.Fatalf("stderr capture is empty or lost its diagnostics: %q", captured)
+	}
+	if len(captured) > 256 {
+		t.Fatalf("stderr capture = %d bytes, want at most 256", len(captured))
+	}
+	surfaces := map[string]string{
+		"error":           err.Error(),
+		"formatted error": fmt.Sprintf("%v %+v %#v", err, err, err),
+		"stderr":          captured,
+		"auth descriptor": fmt.Sprintf("%v %+v %#v", client.opts.Auth, client.opts.Auth, client.opts.Auth),
+		"log records":     rawLog.String(),
+	}
+	for name, text := range surfaces {
+		for _, secret := range []string{fakeXetToken, fakeXetCASURL} {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s carries the auth value %q: %q", name, secret, text)
+			}
+		}
+	}
+}
+
+func TestXetRedactedSinkHandlesSecretsAcrossWrites(t *testing.T) {
+	sink := newXetRedactedSink(1024, []string{"supersecret"})
+	for _, chunk := range []string{"before sup", "erse", "cret after"} {
+		if _, err := sink.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sink.finish()
+	got := sink.String()
+	for _, leak := range []string{"supersecret", "ersecret"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("captured text leaks %q: %q", leak, got)
+		}
+	}
+	if !strings.Contains(got, "before ") || !strings.Contains(got, " after") {
+		t.Errorf("captured text lost its safe diagnostics: %q", got)
+	}
+
+	// A trailing partial secret is redacted at end of stream, never exposed.
+	partial := newXetRedactedSink(64, []string{"supersecret"})
+	_, _ = partial.Write([]byte("x super"))
+	partial.finish()
+	if got := partial.String(); strings.Contains(got, "super") {
+		t.Errorf("a partial secret reached the capture: %q", got)
+	}
+}
+
+// ── Download integration ────────────────────────────────────────────
+
+// The client is injected through the existing unexported Settings.xet seam:
+// it is the xetTransferDriver, so the checkpoint engine, publication and the
+// HTTP fallback all run unchanged.
+func TestDownloadWithXetClientDriver(t *testing.T) {
+	payload := []byte("xet client driver payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+	server, counters := newXetDownloadHub(t, payload, metadata)
+	out := t.TempDir()
+
+	client, _ := newFakeXetClient(t, "success", nil)
+	transport := &xetTransport{probe: client.probe, driver: client}
+	if err := runXetDownload(t, server.URL, out, transport); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if counters.resolveHead.Load() != 1 {
+		t.Fatalf("metadata requests = %d, want 1", counters.resolveHead.Load())
+	}
+	if counters.resolveGet.Load() != 0 {
+		t.Fatalf("HTTP payload requests = %d, want 0 when the helper driver ran", counters.resolveGet.Load())
+	}
+	got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+	if err != nil {
+		t.Fatalf("read the downloaded file: %v", err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("downloaded size = %d, want %d", len(got), len(payload))
+	}
+	for i, b := range got {
+		if b != 0x5A {
+			t.Fatalf("byte %d = %#x, want the helper's write", i, b)
+		}
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// A helper crash fails the transfer and the Download, but never the HFDesk
+// process, and the staging pair is preserved for a resume.
+func TestDownloadWithXetClientCrashSurvives(t *testing.T) {
+	payload := []byte("xet client crash payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+	server, _ := newXetDownloadHub(t, payload, metadata)
+	out := t.TempDir()
+
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	transport := &xetTransport{probe: client.probe, driver: client}
+	err := runXetDownload(t, server.URL, out, transport)
+	if err == nil {
+		t.Fatal("Download succeeded after the helper crashed")
+	}
+	if !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("Download error = %v, want the helper exit classification", err)
+	}
+	staging := filepath.Join(out, "owner", "repo", "model.bin.incomplete")
+	for _, path := range []string{staging, staging + ".meta"} {
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Errorf("staging artifact %s was not preserved: %v", filepath.Base(path), statErr)
+		}
+	}
+}
