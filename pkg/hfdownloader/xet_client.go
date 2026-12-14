@@ -294,6 +294,18 @@ func (e *xetHelperError) Error() string {
 
 func (e *xetHelperError) Unwrap() error { return errXetHelperReported }
 
+// xetAuthErrorClass is the helper's fixed class for a CAS authentication or
+// credential failure: the only class a renewed CAS session may address.
+const xetAuthErrorClass = "auth"
+
+// isXetAuthError reports whether err is the helper's classified auth error.
+// Network, integrity, protocol, cancellation and local I/O failures keep their
+// own error and never trigger a renewal.
+func isXetAuthError(err error) bool {
+	var helperErr *xetHelperError
+	return errors.As(err, &helperErr) && helperErr.class == xetAuthErrorClass
+}
+
 // xetSafeErrorClass keeps only a bounded lowercase identifier from the peer.
 // Anything else becomes "unknown", so arbitrary helper text cannot smuggle a
 // secret or terminal escape into an error.

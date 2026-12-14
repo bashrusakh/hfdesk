@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 )
@@ -34,6 +35,10 @@ type xetDownloadOpts struct {
 	// Auth is this file's CAS session from its auth route. It travels only to
 	// the helper's start_transfer message.
 	Auth xetAuthDescriptor
+	// HTTPClient is the Hub client used to re-fetch the CAS session after the
+	// helper classified an auth error. It carries no Xet value; the seed
+	// request is bounded and never logged.
+	HTTPClient *http.Client
 }
 
 // downloadXet runs one Xet transfer through the typed checkpoint and publishes
@@ -55,6 +60,12 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		Concurrency:   cfg.Concurrency,
 		Domain:        opts.Domain,
 		Auth:          opts.Auth,
+		// One renewal per transfer: the same bounded, no-redirect seed
+		// request the selection used, with the same Hub token. It keeps the
+		// token in Go; the helper only ever receives the resulting CAS seed.
+		RenewAuth: func(ctx context.Context) (xetAuthDescriptor, bool, error) {
+			return fetchXetAuthSeed(ctx, opts.HTTPClient, cfg.Token, &opts.Descriptor)
+		},
 	})
 	if err != nil {
 		return false, err

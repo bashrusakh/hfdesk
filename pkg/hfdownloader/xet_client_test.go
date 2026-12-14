@@ -34,6 +34,9 @@ const (
 	xetFakeModeEnv     = "HFDESK_XET_FAKE_MODE"
 	xetFakeMarkerEnv   = "HFDESK_XET_FAKE_MARKER"
 	xetFakeOversizeEnv = "HFDESK_XET_FAKE_OVERSIZE"
+	// xetFakeEchoAuthEnv makes the fake write each received CAS session to
+	// stderr, so a test can prove the redaction capture already knows it.
+	xetFakeEchoAuthEnv = "HFDESK_XET_FAKE_ECHO_AUTH"
 
 	fakeXetToken  = "hf_synthetic_TOKEN_do_not_leak_0123456789"
 	fakeXetCASURL = "https://cas.example.test/xet"
@@ -85,23 +88,48 @@ func (h *fakeXetHelper) record(format string, args ...any) {
 	_ = f.Close()
 }
 
+// succeed writes and reports every assigned unit, then the transfer success.
+func (h *fakeXetHelper) succeed(msg *fakeXetClientMessage) {
+	for _, u := range msg.Units {
+		fakeWriteUnit(msg.StagingPath, u)
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+	}
+	h.send(map[string]any{"type": "success", "transfer_id": msg.TransferID})
+}
+
 // start reacts to one start_transfer. It returns an exit code and whether the
 // helper stops.
 func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool) {
 	units, _ := json.Marshal(msg.Units)
 	h.record("start:%s", units)
+	if os.Getenv(xetFakeEchoAuthEnv) != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "auth:%s|%s\n", msg.Auth.AccessToken, msg.Auth.CASURL)
+	}
 	switch h.mode {
 	case "record_auth":
 		// Record the framed CAS session so a test can assert it arrived over
 		// the control pipe, then complete the transfer like success.
 		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
-		fallthrough
+		h.succeed(msg)
 	case "success":
-		for _, u := range msg.Units {
+		h.succeed(msg)
+	case "auth_once":
+		// The first assignment commits one unit and then reports the
+		// classified auth error; the retry after a renewal succeeds.
+		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
+		if starts == 1 {
+			u := msg.Units[0]
 			fakeWriteUnit(msg.StagingPath, u)
 			h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+			h.send(map[string]any{"type": "error", "class": "auth", "fatal": false, "transfer_id": msg.TransferID})
+			return 0, false
 		}
-		h.send(map[string]any{"type": "success", "transfer_id": msg.TransferID})
+		h.succeed(msg)
+	case "auth_always":
+		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
+		h.send(map[string]any{"type": "error", "class": "auth", "fatal": false, "transfer_id": msg.TransferID})
+	case "network_event":
+		h.send(map[string]any{"type": "error", "class": "network", "fatal": false, "transfer_id": msg.TransferID})
 	case "partial_crash":
 		u := msg.Units[0]
 		fakeWriteUnit(msg.StagingPath, u)

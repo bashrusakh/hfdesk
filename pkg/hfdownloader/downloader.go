@@ -777,6 +777,7 @@ LOOP:
 									Domain:       domain,
 									Descriptor:   *desc,
 									Auth:         seed,
+									HTTPClient:   httpc,
 								}, emit)
 								switch {
 								case errors.Is(dlErr, errStagingHTTPResume):
