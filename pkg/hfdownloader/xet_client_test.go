@@ -797,6 +797,35 @@ func TestXetClientWriteFailureKeepsTheRecordedSessionError(t *testing.T) {
 	}
 }
 
+// The helper's read end can outlive the recorded failure while the process
+// exits, so a write that succeeds into the pipe must still surface the
+// recorded error - and must not be sent at all once the failure is known.
+func TestXetClientSendMessageSurfacesARecordedFailure(t *testing.T) {
+	client := newBareXetClient(t)
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinR.Close()
+	defer stdinW.Close()
+	client.mu.Lock()
+	client.proc = &xetHelperProcess{cmd: &exec.Cmd{}, stdin: stdinW}
+	client.mu.Unlock()
+	recorded := &xetHelperExitError{status: "control stream ended"}
+	client.failSession(recorded)
+
+	// The read end is open, so the pipe itself would accept the write.
+	if err := client.sendMessage(xetWireCancel{Type: "cancel", TransferID: "t-1"}); err != recorded {
+		t.Fatalf("sendMessage = %v, want the recorded session error %v", err, recorded)
+	}
+	if err := stdinR.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := stdinR.Read(make([]byte, 64)); n != 0 {
+		t.Fatalf("sendMessage wrote %d bytes after the session failure was recorded", n)
+	}
+}
+
 // start acquisition is context-aware: a cancelled caller does not wait behind
 // another start, and the cancelled attempt leaves no sticky failure.
 func TestXetClientStartAcquisitionHonorsContext(t *testing.T) {

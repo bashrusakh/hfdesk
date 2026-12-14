@@ -1054,6 +1054,12 @@ func (c *xetHelperClient) processExited(waitErr error) {
 
 // sendMessage frames and writes one client message. Encoding failures and
 // line-bound violations are classified; the caller's values are never quoted.
+//
+// A successful pipe write is not evidence that the session is healthy: while
+// the helper exits, its stdin read end can outlive the control-stream failure
+// the reader already recorded, so the write still lands in the pipe. The
+// recorded failure therefore decides the result before and after the write; an
+// orderly close keeps sending its best-effort shutdown message.
 func (c *xetHelperClient) sendMessage(message any) error {
 	line, err := json.Marshal(message)
 	if err != nil {
@@ -1064,9 +1070,15 @@ func (c *xetHelperClient) sendMessage(message any) error {
 	}
 	c.mu.Lock()
 	p := c.proc
+	closing := c.closing
 	c.mu.Unlock()
 	if p == nil {
 		return errXetHelperUnavailable
+	}
+	if !closing {
+		if err := c.recordedSessionFailure(); err != nil {
+			return err
+		}
 	}
 	if err := p.writeLine(append(line, '\n'), c.opts.WriteTimeout); err != nil {
 		if errors.Is(err, errXetHelperClosed) {
@@ -1078,7 +1090,18 @@ func (c *xetHelperClient) sendMessage(message any) error {
 		// the real cause; never mask it with the secondary write error.
 		return c.sessionFailure()
 	}
+	if !closing {
+		return c.recordedSessionFailure()
+	}
 	return nil
+}
+
+// recordedSessionFailure returns the session error already recorded by the
+// reader, the reaper or an orderly close, or nil while the session is healthy.
+func (c *xetHelperClient) recordedSessionFailure() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionErr
 }
 
 // Transfer implements xetTransferDriver over the control protocol. Completed
