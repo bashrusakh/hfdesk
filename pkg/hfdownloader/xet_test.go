@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -415,6 +416,27 @@ func TestChooseXetBackend(t *testing.T) {
 type xetHubCounters struct {
 	resolveHead atomic.Int32
 	resolveGet  atomic.Int32
+
+	mu     sync.Mutex
+	ranges []string
+}
+
+// recordRange keeps the Range headers of payload GETs, in order.
+func (c *xetHubCounters) recordRange(r *http.Request) {
+	rng := r.Header.Get("Range")
+	if rng == "" {
+		return
+	}
+	c.mu.Lock()
+	c.ranges = append(c.ranges, rng)
+	c.mu.Unlock()
+}
+
+// recordedRanges returns an independent copy of the recorded Range headers.
+func (c *xetHubCounters) recordedRanges() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ranges...)
 }
 
 // newXetDownloadHub serves a one-file LFS repository whose resolve endpoint
@@ -445,6 +467,7 @@ func newXetDownloadHub(t *testing.T, payload []byte, metadata http.Header) (*htt
 			if r.Header.Get("X-HFDesk-Addressing-Probe") != "1" {
 				counters.resolveGet.Add(1)
 			}
+			counters.recordRange(r)
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
 		default:
 			http.NotFound(w, r)
