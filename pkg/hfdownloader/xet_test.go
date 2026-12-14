@@ -110,9 +110,19 @@ func TestParseXetFileDescriptor(t *testing.T) {
 		route := "https://hub.example/token?a=1,2"
 		h := base()
 		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth", <https://other.example/x>; rel="next"`, route))
-		got := parseXetFileDescriptor(h, xetTestCommit)
+		got := parseXetFileDescriptor(h, xetTestCommit, 4096)
 		if got == nil || got.authRoute != route {
 			t.Fatalf("auth route = %+v, want %q", got, route)
+		}
+	})
+	t.Run("planned size mismatch is not Xet", func(t *testing.T) {
+		if got := parseXetFileDescriptor(base(), xetTestCommit, 8192); got != nil {
+			t.Fatalf("descriptor = %+v, want nil for a size mismatch", got)
+		}
+	})
+	t.Run("unknown planned size is not Xet", func(t *testing.T) {
+		if got := parseXetFileDescriptor(base(), xetTestCommit, 0); got != nil {
+			t.Fatalf("descriptor = %+v, want nil when the planned size is unknown", got)
 		}
 	})
 
@@ -120,7 +130,7 @@ func TestParseXetFileDescriptor(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := base()
 			tt.mutate(h)
-			got := parseXetFileDescriptor(h, tt.pinned)
+			got := parseXetFileDescriptor(h, tt.pinned, 4096)
 			if tt.want == nil {
 				if got != nil {
 					t.Fatalf("descriptor = %+v, want nil", got)
@@ -159,7 +169,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "tok", srv.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "tok", srv.URL+"/resolve", xetTestCommit, 1234)
 		if err != nil || desc == nil {
 			t.Fatalf("discover = %+v, %v; want a descriptor", desc, err)
 		}
@@ -187,7 +197,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		}))
 		defer hub.Close()
 
-		desc, err := discoverXetFileDescriptor(context.Background(), hub.Client(), "", hub.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), hub.Client(), "", hub.URL+"/resolve", xetTestCommit, 4321)
 		if err != nil || desc == nil {
 			t.Fatalf("discover = %+v, %v; want a descriptor from the 302 headers", desc, err)
 		}
@@ -208,7 +218,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
-		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit, 1)
 		if desc != nil || err != nil {
 			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
 		}
@@ -219,7 +229,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}))
 		defer srv.Close()
-		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit, 1)
 		if desc != nil || err != nil {
 			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
 		}
@@ -230,7 +240,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 		}))
 		defer srv.Close()
-		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit, 1)
 		if desc != nil {
 			t.Fatalf("descriptor = %+v, want nil", desc)
 		}
@@ -246,7 +256,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 	t.Run("caller cancellation surfaces", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		desc, err := discoverXetFileDescriptor(ctx, http.DefaultClient, "", "http://127.0.0.1:1/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(ctx, http.DefaultClient, "", "http://127.0.0.1:1/resolve", xetTestCommit, 1)
 		if desc != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("discover = %+v, %v; want nil descriptor and context.Canceled", desc, err)
 		}
@@ -263,7 +273,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		defer srv.Close()
 
 		start := time.Now()
-		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit, 1)
 		if desc != nil || err != nil {
 			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
 		}
@@ -279,20 +289,23 @@ func TestSelectTransferBackend(t *testing.T) {
 		name       string
 		desc       *xetFileDescriptor
 		pinned     string
+		expected   int64
 		capability xetHelperCapability
 		want       transferBackend
 	}{
-		{"valid metadata and compatible helper", valid, xetTestCommit, xetHelperCompatible, transferBackendXet},
-		{"helper unavailable", valid, xetTestCommit, xetHelperUnavailable, transferBackendHTTP},
-		{"helper incompatible", valid, xetTestCommit, xetHelperIncompatible, transferBackendHTTP},
-		{"no descriptor", nil, xetTestCommit, xetHelperCompatible, transferBackendHTTP},
-		{"commit mismatch", valid, "feedface", xetHelperCompatible, transferBackendHTTP},
-		{"no pinned commit", valid, "", xetHelperCompatible, transferBackendHTTP},
-		{"invalid descriptor", &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit}, xetTestCommit, xetHelperCompatible, transferBackendHTTP},
+		{"valid metadata and compatible helper", valid, xetTestCommit, 32, xetHelperCompatible, transferBackendXet},
+		{"helper unavailable", valid, xetTestCommit, 32, xetHelperUnavailable, transferBackendHTTP},
+		{"helper incompatible", valid, xetTestCommit, 32, xetHelperIncompatible, transferBackendHTTP},
+		{"no descriptor", nil, xetTestCommit, 32, xetHelperCompatible, transferBackendHTTP},
+		{"commit mismatch", valid, "feedface", 32, xetHelperCompatible, transferBackendHTTP},
+		{"no pinned commit", valid, "", 32, xetHelperCompatible, transferBackendHTTP},
+		{"planned size mismatch", valid, xetTestCommit, 64, xetHelperCompatible, transferBackendHTTP},
+		{"unknown planned size", valid, xetTestCommit, 0, xetHelperCompatible, transferBackendHTTP},
+		{"invalid descriptor", &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit}, xetTestCommit, 32, xetHelperCompatible, transferBackendHTTP},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := selectTransferBackend(tt.desc, tt.pinned, tt.capability); got != tt.want {
+			if got := selectTransferBackend(tt.desc, tt.pinned, tt.expected, tt.capability); got != tt.want {
 				t.Fatalf("selectTransferBackend = %v, want %v", got, tt.want)
 			}
 		})
@@ -318,7 +331,7 @@ func TestChooseXetBackend(t *testing.T) {
 
 	t.Run("nil probe keeps HTTP and makes no request", func(t *testing.T) {
 		srv, heads := newMetadataServer(t, true)
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, nil)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, nil)
 		if backend != transferBackendHTTP || desc != nil || err != nil {
 			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
 		}
@@ -330,7 +343,7 @@ func TestChooseXetBackend(t *testing.T) {
 	t.Run("unavailable helper keeps HTTP and makes no request", func(t *testing.T) {
 		srv, heads := newMetadataServer(t, true)
 		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperUnavailable, nil }
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, probe)
 		if backend != transferBackendHTTP || desc != nil || err != nil {
 			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
 		}
@@ -342,7 +355,7 @@ func TestChooseXetBackend(t *testing.T) {
 	t.Run("incompatible helper keeps HTTP and makes no request", func(t *testing.T) {
 		srv, heads := newMetadataServer(t, true)
 		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperIncompatible, nil }
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, probe)
 		if backend != transferBackendHTTP || desc != nil || err != nil {
 			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
 		}
@@ -354,7 +367,7 @@ func TestChooseXetBackend(t *testing.T) {
 	t.Run("compatible helper and metadata select Xet", func(t *testing.T) {
 		srv, heads := newMetadataServer(t, true)
 		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil }
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, probe)
 		if backend != transferBackendXet || desc == nil || err != nil {
 			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
 		}
@@ -366,9 +379,21 @@ func TestChooseXetBackend(t *testing.T) {
 	t.Run("compatible helper without metadata keeps HTTP", func(t *testing.T) {
 		srv, _ := newMetadataServer(t, false)
 		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil }
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, probe)
 		if backend != transferBackendHTTP || desc != nil || err != nil {
 			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+	})
+
+	t.Run("metadata size mismatch keeps HTTP without error", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 65, probe)
+		if backend != transferBackendHTTP || desc != nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v; want HTTP fallback on a size mismatch", backend, desc, err)
+		}
+		if heads.Load() != 1 {
+			t.Fatalf("metadata requests = %d, want 1", heads.Load())
 		}
 	})
 
@@ -376,7 +401,7 @@ func TestChooseXetBackend(t *testing.T) {
 		srv, heads := newMetadataServer(t, true)
 		integrity := errors.New("xet integrity: reconstructed size mismatch")
 		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperUnavailable, integrity }
-		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, 64, probe)
 		if backend != transferBackendHTTP || desc != nil || !errors.Is(err, integrity) {
 			t.Fatalf("choose = %v, %+v, %v; want the probe error preserved", backend, desc, err)
 		}
@@ -495,6 +520,37 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		}
 		if gotDesc.fileID != xetTestFileID || gotDesc.commit != xetTestCommit || gotDesc.authRoute != xetTestAuthRoute || gotDesc.size != int64(len(payload)) {
 			t.Fatalf("descriptor handed to the driver = %+v", gotDesc)
+		}
+		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded file = %q, %v", got, err)
+		}
+	})
+
+	t.Run("metadata size mismatch keeps the HTTP path", func(t *testing.T) {
+		mismatched := http.Header{}
+		setXetMetadataHeaders(mismatched, xetTestFileID, xetTestCommit, int64(len(payload))+1, xetTestAuthRoute)
+		srv, counters := newXetDownloadHub(t, payload, mismatched)
+		out := t.TempDir()
+		var transferCalls int
+		xet := &xetTransport{
+			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
+			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+				transferCalls++
+				return false, errors.New("xet transfer must not run for inconsistent metadata")
+			},
+		}
+		if err := runXetDownload(t, srv.URL, out, xet); err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if counters.resolveHead.Load() != 1 {
+			t.Fatalf("metadata requests = %d, want 1", counters.resolveHead.Load())
+		}
+		if counters.resolveGet.Load() == 0 {
+			t.Fatal("HTTP payload was never requested after the size mismatch")
+		}
+		if transferCalls != 0 {
+			t.Fatalf("transfer calls = %d, want 0", transferCalls)
 		}
 		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
 		if err != nil || !bytes.Equal(got, payload) {

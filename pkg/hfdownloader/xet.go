@@ -47,15 +47,21 @@ type xetFileDescriptor struct {
 	authRoute string // Link rel="xet-auth", else X-Xet-Refresh-Route
 }
 
-// validFor reports whether the descriptor describes pinnedCommit and carries
-// every field a Xet transfer needs. A descriptor alone is never capability:
-// the helper probe must also be compatible (see selectTransferBackend).
+// validFor reports whether the descriptor describes pinnedCommit, matches the
+// planned file's expected size, and carries every field a Xet transfer needs. A
+// descriptor alone is never capability: the helper probe must also be
+// compatible (see selectTransferBackend).
+//
+// The size agreement is an invariant, not a capability hint: a wrong-length
+// reconstruction stored under the expected blob key would be indistinguishable
+// from the planned file, so a mismatch -- and an unknown (zero) planned size --
+// means "not Xet", never an error.
 //
 // The file identity shares the canonical 64-hex shape with SHA-256 names but is
 // a Xet Merkle hash, not a SHA-256 digest; canonicalSHA256 is used only as that
 // shape check. A size of zero (or absent) is rejected because an empty file has
 // nothing for a Xet transfer to reconstruct.
-func (d *xetFileDescriptor) validFor(pinnedCommit string) bool {
+func (d *xetFileDescriptor) validFor(pinnedCommit string, expectedSize int64) bool {
 	if d == nil || pinnedCommit == "" {
 		return false
 	}
@@ -65,7 +71,7 @@ func (d *xetFileDescriptor) validFor(pinnedCommit string) bool {
 	if !canonicalSHA256(d.fileID) {
 		return false
 	}
-	if d.size <= 0 {
+	if d.size <= 0 || expectedSize <= 0 || d.size != expectedSize {
 		return false
 	}
 	return validXetAuthRoute(d.authRoute)
@@ -73,9 +79,10 @@ func (d *xetFileDescriptor) validFor(pinnedCommit string) bool {
 
 // parseXetFileDescriptor builds a descriptor from resolve response headers. It
 // returns nil unless every retained field is present and usable for
-// pinnedCommit: a missing/mismatched commit, a missing or malformed Xet hash, a
-// missing size, and a missing/malformed auth route all mean "not Xet".
-func parseXetFileDescriptor(header http.Header, pinnedCommit string) *xetFileDescriptor {
+// pinnedCommit and expectedSize: a missing/mismatched commit, a missing or
+// malformed Xet hash, a missing or inconsistent size, and a missing/malformed
+// auth route all mean "not Xet".
+func parseXetFileDescriptor(header http.Header, pinnedCommit string, expectedSize int64) *xetFileDescriptor {
 	desc := &xetFileDescriptor{
 		fileID:    strings.ToLower(strings.TrimSpace(header.Get(headerXetHash))),
 		commit:    strings.TrimSpace(header.Get(headerRepoCommit)),
@@ -84,7 +91,7 @@ func parseXetFileDescriptor(header http.Header, pinnedCommit string) *xetFileDes
 	if size, err := strconv.ParseInt(strings.TrimSpace(header.Get(headerXetLinkedSize)), 10, 64); err == nil {
 		desc.size = size
 	}
-	if !desc.validFor(pinnedCommit) {
+	if !desc.validFor(pinnedCommit, expectedSize) {
 		return nil
 	}
 	return desc
@@ -200,11 +207,12 @@ var xetMetadataTimeout = 10 * time.Second
 // direct 200 file-info response and the legacy 302 redirect.
 //
 // A nil descriptor with a nil error means "no Xet capability" (a non-Xet file,
-// a mirror/endpoint without the metadata, a malformed or unpinned response), so
-// the caller keeps HTTP. An error is reserved for outcomes that must not be
-// silently converted into an HTTP fallback: caller cancellation and an
-// authentication reject (401/403).
-func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string) (*xetFileDescriptor, error) {
+// a mirror/endpoint without the metadata, a malformed response, or metadata
+// that disagrees with the pinned commit or the planned size), so the caller
+// keeps HTTP. An error is reserved for outcomes that must not be silently
+// converted into an HTTP fallback: caller cancellation and an authentication
+// reject (401/403).
+func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, expectedSize int64) (*xetFileDescriptor, error) {
 	if pinnedCommit == "" {
 		// Unpinned metadata may describe different bytes than the planned
 		// revision; it is never Xet capability.
@@ -244,7 +252,7 @@ func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, to
 	default:
 		return nil, nil
 	}
-	return parseXetFileDescriptor(resp.Header, pinnedCommit), nil
+	return parseXetFileDescriptor(resp.Header, pinnedCommit, expectedSize), nil
 }
 
 // xetHelperCapability is the injected native Xet helper's reported state.
@@ -289,11 +297,11 @@ type xetTransport struct {
 var errXetTransferUnavailable = errors.New("xet helper is compatible but no transfer driver is installed")
 
 // selectTransferBackend is the single backend-selection rule for one file: Xet
-// only when the descriptor is valid for the pinned commit AND the helper
-// capability is compatible; every other combination stays on HTTP. It is pure
-// and deterministic.
-func selectTransferBackend(desc *xetFileDescriptor, pinnedCommit string, capability xetHelperCapability) transferBackend {
-	if !desc.validFor(pinnedCommit) {
+// only when the descriptor is valid for the pinned commit and the planned size
+// AND the helper capability is compatible; every other combination stays on
+// HTTP. It is pure and deterministic.
+func selectTransferBackend(desc *xetFileDescriptor, pinnedCommit string, expectedSize int64, capability xetHelperCapability) transferBackend {
+	if !desc.validFor(pinnedCommit, expectedSize) {
 		return transferBackendHTTP
 	}
 	if capability != xetHelperCompatible {
@@ -305,9 +313,10 @@ func selectTransferBackend(desc *xetFileDescriptor, pinnedCommit string, capabil
 // chooseXetBackend is the transport decision Download uses for one file. The
 // injected probe runs BEFORE metadata discovery, so an absent or incompatible
 // helper costs no request. Capability/setup misses (no helper, incompatible
-// helper, no usable metadata, endpoint without the metadata) return the HTTP
-// backend; probe and discovery errors that must not be masked are returned.
-func chooseXetBackend(ctx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, probe xetHelperProbe) (transferBackend, *xetFileDescriptor, error) {
+// helper, no usable metadata, metadata inconsistent with the pinned commit or
+// planned size, endpoint without the metadata) return the HTTP backend; probe
+// and discovery errors that must not be masked are returned.
+func chooseXetBackend(ctx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, expectedSize int64, probe xetHelperProbe) (transferBackend, *xetFileDescriptor, error) {
 	if probe == nil {
 		return transferBackendHTTP, nil, nil
 	}
@@ -318,11 +327,11 @@ func chooseXetBackend(ctx context.Context, httpc *http.Client, token, resolveURL
 	if capability != xetHelperCompatible {
 		return transferBackendHTTP, nil, nil
 	}
-	desc, err := discoverXetFileDescriptor(ctx, httpc, token, resolveURL, pinnedCommit)
+	desc, err := discoverXetFileDescriptor(ctx, httpc, token, resolveURL, pinnedCommit, expectedSize)
 	if err != nil {
 		return transferBackendHTTP, nil, err
 	}
-	if selectTransferBackend(desc, pinnedCommit, capability) != transferBackendXet {
+	if selectTransferBackend(desc, pinnedCommit, expectedSize, capability) != transferBackendXet {
 		return transferBackendHTTP, nil, nil
 	}
 	return transferBackendXet, desc, nil
