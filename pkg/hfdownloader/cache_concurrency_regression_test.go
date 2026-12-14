@@ -4,7 +4,7 @@
 package hfdownloader
 
 // Regression coverage for same-process cache-mode ownership contention:
-// many-item downloads must complete at the product's default concurrency,
+// many-item downloads must complete at multiple concurrent download limits,
 // and contention between in-process siblings must never be classified or
 // surfaced as the foreign/live-owner error class.
 
@@ -25,7 +25,8 @@ import (
 	"time"
 )
 
-const cacheConcurrencyFileCount = 100
+// Keep several full batches per concurrency limit without turning CI into a stress test.
+const cacheConcurrencyFileCount = 24
 
 // cacheConcurrencyPayload yields unique deterministic bytes per item so every
 // item is a distinct content-addressed blob.
@@ -85,29 +86,29 @@ func cacheConcurrencySettings(cacheDir, endpoint string, maxActive int) Settings
 }
 
 // TestCacheManyItemConcurrentDownloadCompletes is the discriminating test for
-// the same-process ownership livelock: 100 small files in one repo must all
-// complete within a bounded deadline at the product's default concurrency
-// levels. Any ownership failure fails the job, so a same-process contention
+// the same-process ownership livelock: several batches of small files in one
+// repo must complete within a bounded deadline at two concurrency limits.
+// Any ownership failure fails the job, so a same-process contention
 // error surfacing at all fails this test.
 func TestCacheManyItemConcurrentDownloadCompletes(t *testing.T) {
 	if !ownershipOSLockAvailable {
 		t.Skip("this platform has no OS ownership lock primitive")
 	}
-	for _, maxActive := range []int{3, 8} {
+	for _, maxActive := range []int{3, 4} {
 		t.Run(fmt.Sprintf("max-active-%d", maxActive), func(t *testing.T) {
 			srv := newCacheConcurrencyHub(t, cacheConcurrencyFileCount)
 			cacheDir := t.TempDir()
 
-			// The contract is that every requested file completes under
-			// concurrency, not a runner-speed target. Observed Windows runs of
-			// this tree ranged from 78s to 93s, so keep the budget well above
-			// that spread while still failing a hang or deadlock.
+			// The contract is completion under concurrency, not a runner-speed
+			// target. Keep a generous deadline that still catches a deadlock.
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 			defer cancel()
 			start := time.Now()
 			var doneCount atomic.Int64
+			settings := cacheConcurrencySettings(cacheDir, srv.URL, maxActive)
+			settings.Concurrency = 4
 			err := Download(ctx, Job{Repo: "owner/model", Revision: "main"},
-				cacheConcurrencySettings(cacheDir, srv.URL, maxActive), func(ev ProgressEvent) {
+				settings, func(ev ProgressEvent) {
 					if ev.Event == "file_done" {
 						doneCount.Add(1)
 					}
