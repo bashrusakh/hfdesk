@@ -114,6 +114,16 @@ progress bar. A writing file with no sibling still transferring from the
 network also raises the job-level `writing` phase; speed and ETA keep their
 byte-rate meaning and are hidden by the UI while the phase is shown.
 
+The Xet transport reports `file_progress` from durable checkpoints rather than
+from network reads: after a unit is durably committed, `Downloaded` is the
+cumulative whole-unit coverage and `Total` the expected size, rate-bounded so a
+layout of tiny units cannot flood the channel and always carrying the latest
+value. These events never set `ReadBytes`, `LastReadAt` or `LastLocalWriteAt`,
+so they cannot imply network speed or ETA, and a unit the driver wrote without
+a durable checkpoint is never reported. The last event before success always
+carries full coverage. `MaxSpeed` and `StallTimeout` do not bound the helper's
+transfer; that remains an explicit gap of the Xet transport.
+
 # Filter Matching
 
 Filters are matched case-insensitively against repository-relative paths of any

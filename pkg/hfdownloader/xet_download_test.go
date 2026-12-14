@@ -589,3 +589,163 @@ func TestDownloadXetFinalizingPrecedesProofExactlyOnce(t *testing.T) {
 		t.Fatalf("event order = %v, want file_finalizing before file_done", events)
 	}
 }
+
+// The emitter rate-bounds durable checkpoints but never loses the latest
+// value: coalesced reports surface as one event with the newest cumulative
+// bytes, older reports never move the value back, and the success event always
+// covers the whole file.
+func TestXetProgressEmitterCoalescesToTheLatestValue(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var got []ProgressEvent
+	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev) })
+	p.now = func() time.Time { return clock }
+
+	p.committed(100) // the first checkpoint is reported immediately
+	clock = clock.Add(10 * time.Millisecond)
+	p.committed(200) // coalesced
+	clock = clock.Add(10 * time.Millisecond)
+	p.committed(300) // replaces the pending 200
+	p.committed(150) // an older report never moves the value back
+	if len(got) != 1 {
+		t.Fatalf("events before the interval elapsed = %d, want only the first", len(got))
+	}
+	clock = clock.Add(xetProgressInterval)
+	p.committed(300) // the interval elapsed: report the latest, not 200
+	p.flush()        // nothing newer is pending
+	p.finish()       // full coverage precedes success
+
+	var values []int64
+	for _, ev := range got {
+		values = append(values, ev.Downloaded)
+		if ev.Event != "file_progress" || ev.Path != "model.bin" || ev.Total != 1000 {
+			t.Errorf("event = %+v, want a complete file_progress envelope", ev)
+		}
+		if ev.ReadBytes != 0 || !ev.LastReadAt.IsZero() || !ev.LastLocalWriteAt.IsZero() || ev.Bytes != 0 {
+			t.Errorf("event %+v invented network or activity bytes", ev)
+		}
+	}
+	if want := []int64{100, 300, 1000}; !slices.Equal(values, want) {
+		t.Fatalf("progress values = %v, want %v", values, want)
+	}
+}
+
+// A failed run still flushes its newest durable value instead of dropping it.
+func TestXetProgressEmitterFlushesPendingOnFailure(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var got []int64
+	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev.Downloaded) })
+	p.now = func() time.Time { return clock }
+
+	p.committed(400) // immediate
+	p.committed(500) // pending
+	p.flush()
+
+	if want := []int64{400, 500}; !slices.Equal(got, want) {
+		t.Fatalf("flushed progress = %v, want %v", got, want)
+	}
+}
+
+// xetProgressOf returns the file_progress events for path between file_start
+// and file_finalizing.
+func xetProgressOf(t *testing.T, events []ProgressEvent, path string) []ProgressEvent {
+	t.Helper()
+	startAt := slices.IndexFunc(events, func(ev ProgressEvent) bool { return ev.Event == "file_start" && ev.Path == path })
+	finalizingAt := slices.IndexFunc(events, func(ev ProgressEvent) bool { return ev.Event == "file_finalizing" && ev.Path == path })
+	if startAt < 0 || finalizingAt < 0 || finalizingAt < startAt {
+		t.Fatalf("event sequence %v has no file_start..file_finalizing window for %s", events, path)
+	}
+	var progress []ProgressEvent
+	for _, ev := range events[startAt+1 : finalizingAt] {
+		if ev.Event == "file_progress" {
+			progress = append(progress, ev)
+		}
+	}
+	return progress
+}
+
+// Every Xet progress event stands for whole units the record durably
+// committed: monotonic cumulative coverage, no partial prefix, no network
+// bytes or speed inputs, and full coverage as the last event before success.
+func TestDownloadXetProgressReportsDurableUnits(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+	driver := &fakeXetDriver{payload: payload, order: []int{3, 1, 0, 2}}
+	cfg.xet = xetTestTransport(driver)
+
+	var events []ProgressEvent
+	err := Download(context.Background(), Job{Repo: "owner/model", Revision: "main"}, cfg, func(ev ProgressEvent) {
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	progress := xetProgressOf(t, events, "model.bin")
+	if len(progress) < 2 {
+		t.Fatalf("progress events = %d, want at least the first unit and full coverage", len(progress))
+	}
+	if bound := len(driver.reports) + 1; len(progress) > bound {
+		t.Fatalf("progress events = %d, want at most one per committed unit plus success (%d)", len(progress), bound)
+	}
+	unit := int64(len(payload)) / int64(cfg.Concurrency)
+	var last int64
+	for _, ev := range progress {
+		if ev.Total != int64(len(payload)) {
+			t.Errorf("event total = %d, want %d", ev.Total, len(payload))
+		}
+		if ev.ReadBytes != 0 || !ev.LastReadAt.IsZero() || !ev.LastLocalWriteAt.IsZero() {
+			t.Errorf("event %+v invented network bytes or activity for the Xet transport", ev)
+		}
+		if ev.Downloaded < last {
+			t.Errorf("progress went backwards: %d after %d", ev.Downloaded, last)
+		}
+		if ev.Downloaded <= 0 || ev.Downloaded > ev.Total {
+			t.Errorf("progress %d outside (0,total]", ev.Downloaded)
+		}
+		if ev.Downloaded%unit != 0 {
+			t.Errorf("progress %d is not whole-unit coverage (%d-byte units)", ev.Downloaded, unit)
+		}
+		last = ev.Downloaded
+	}
+	if last != int64(len(payload)) {
+		t.Fatalf("last progress = %d, want full coverage %d before file_finalizing", last, len(payload))
+	}
+}
+
+// A unit the driver wrote but never durably checkpointed is never reported.
+func TestDownloadXetNoProgressForUncommittedUnit(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+	// The first 1024-byte unit (4 workers over 4096 bytes) is written, then the
+	// driver stops before reporting it.
+	driver := &fakeXetDriver{payload: payload, crashAfterWrite: map[xetUnit]bool{{Start: 0, End: 1023}: true}}
+	cfg.xet = xetTestTransport(driver)
+
+	var progress []ProgressEvent
+	err := Download(context.Background(), Job{Repo: "owner/model", Revision: "main"}, cfg, func(ev ProgressEvent) {
+		if ev.Event == "file_progress" {
+			progress = append(progress, ev)
+		}
+	})
+	if err == nil || !errors.Is(err, errSimulatedXetCrash) {
+		t.Fatalf("Download error = %v, want the simulated crash", err)
+	}
+	if len(progress) != 0 {
+		t.Fatalf("progress events = %+v, want none for an uncommitted unit", progress)
+	}
+	if got := doneXetUnits(readXetRecord(t, repo.IncompletePath(sha)).XetUnits); len(got) != 0 {
+		t.Fatalf("durable units = %v, want none after an uncommitted write", got)
+	}
+}
