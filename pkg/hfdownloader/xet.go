@@ -283,13 +283,19 @@ const (
 
 // xetTransport is the injected native-Xet boundary: the helper capability
 // probe plus the reconstruction driver the Go checkpoint engine assigns units
-// to. The helper, its protocol and the CAS session are not implemented here;
-// Settings.xet stays nil in production and every transfer keeps the HTTP path.
+// to. The helper binary and its CAS session are external; xet_client.go is the
+// Go side of the control protocol. Settings.xet stays nil in production and
+// every transfer keeps the HTTP path until a caller injects the transport.
 // Tests inject a fake to exercise selection and the transfer boundary without
-// spawning a process.
+// spawning a process, or the real client against a fake helper process.
 type xetTransport struct {
 	probe  xetHelperProbe
 	driver xetTransferDriver
+	// close releases the helper this run owns. It is called exactly once by
+	// Download, after every item goroutine stopped; nil means the driver owns
+	// its own lifecycle. A close failure is a warning, never a transfer
+	// failure.
+	close func() error
 }
 
 // errXetTransferUnavailable reports an injected compatible helper without a

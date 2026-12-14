@@ -57,6 +57,7 @@ type fakeXetHelper struct {
 	out    *bufio.Writer
 	marker string
 	mode   string
+	active int
 }
 
 // send writes one framed helper message.
@@ -116,6 +117,9 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 		h.send(map[string]any{"type": "error", "class": "integrity", "fatal": false, "transfer_id": msg.TransferID})
 	case "cancel_ack", "cancel_ignore":
 		h.record("started")
+	case "count_active":
+		h.active++
+		h.record("active:%d", h.active)
 	case "stderr_secret":
 		_, _ = fmt.Fprintf(os.Stderr, "token=%s url=%s %s\n", msg.Auth.AccessToken, msg.Auth.CASURL, strings.Repeat("x", 512))
 		h.send(map[string]any{"type": "error", "class": "integrity", "fatal": false, "transfer_id": msg.TransferID})
@@ -136,6 +140,9 @@ func (h *fakeXetHelper) cancel(msg *fakeXetClientMessage) (int, bool) {
 		h.send(map[string]any{"type": "error", "class": "cancelled", "fatal": false, "transfer_id": msg.TransferID})
 	case "cancel_ignore":
 		h.record("cancel-ignored")
+	case "count_active":
+		h.active--
+		h.send(map[string]any{"type": "error", "class": "cancelled", "fatal": false, "transfer_id": msg.TransferID})
 	}
 	return 0, false
 }
@@ -179,7 +186,7 @@ func runXetFakeHelper() int {
 		return 0
 	}
 
-	h.send(map[string]any{"type": "hello", "protocol": xetControlProtocolVersion, "helper_version": "fake-0.1"})
+	h.send(map[string]any{"type": "hello", "protocol": xetControlProtocolVersion, "helper_version": "fake-0.1", "hf_xet_version": "0.0.1-fake"})
 	line, ok := fakeReadLine(in)
 	if !ok {
 		return 0
@@ -1128,6 +1135,268 @@ func TestXetRedactedSinkHandlesSecretsAcrossWrites(t *testing.T) {
 	partial.finish()
 	if got := partial.String(); strings.Contains(got, "super") {
 		t.Errorf("a partial secret reached the capture: %q", got)
+	}
+}
+
+// ── Per-run ownership, transfer bound and diagnostics ────────────────
+
+// recordingXetCloser is the transport's per-run close owner in tests. It
+// records calls and whether a transfer was still active at close time.
+type recordingXetCloser struct {
+	calls   atomic.Int32
+	active  *atomic.Int32
+	overlap atomic.Bool
+	err     error
+}
+
+func (r *recordingXetCloser) close() error {
+	r.calls.Add(1)
+	if r.active != nil && r.active.Load() != 0 {
+		r.overlap.Store(true)
+	}
+	return r.err
+}
+
+// observingXetDriver tracks in-flight transfers around another driver.
+type observingXetDriver struct {
+	inner  xetTransferDriver
+	active atomic.Int32
+}
+
+func (d *observingXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	d.active.Add(1)
+	defer d.active.Add(-1)
+	return d.inner.Transfer(ctx, req, completed)
+}
+
+// fakeMarkerMaxActive returns the highest concurrency the fake recorded.
+func fakeMarkerMaxActive(t *testing.T, marker string) int {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read the marker: %v", err)
+	}
+	max := 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "active:") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(line, "active:"))
+		if err != nil {
+			t.Fatalf("parse a recorded concurrency %q: %v", line, err)
+		}
+		if n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+func TestXetClientHandshakeVersions(t *testing.T) {
+	rawLog := installRawLogger(t)
+	client, _ := newFakeXetClient(t, "success", nil)
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	helperVersion, hfXetVersion := client.helperVersions()
+	if helperVersion != "fake-0.1" || hfXetVersion != "0.0.1-fake" {
+		t.Fatalf("helper versions = %q/%q, want fake-0.1/0.0.1-fake", helperVersion, hfXetVersion)
+	}
+	out := rawLog.String()
+	for _, want := range []string{"fake-0.1", "0.0.1-fake"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the handshake log does not mention %q: %s", want, out)
+		}
+	}
+	for _, secret := range []string{fakeXetToken, fakeXetCASURL} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the handshake log carries the auth value %q: %s", secret, out)
+		}
+	}
+}
+
+// More transfers than the bound are requested; the fake helper records how
+// many start_transfer messages were concurrently in flight.
+func TestXetClientBoundsConcurrentTransfers(t *testing.T) {
+	client, marker := newFakeXetClient(t, "count_active", nil)
+	const requests = xetDefaultMaxTransfers + 4
+	reqs := make([]xetTransferRequest, requests)
+	for i := range reqs {
+		reqs[i] = fakeXetTransferRequest(t)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	results := make(chan error, requests)
+	for i := range reqs {
+		go func(i int) {
+			results <- client.Transfer(ctx, reqs[i], func(xetUnit) error { return nil })
+		}(i)
+	}
+	waitXetMarker(t, marker, fmt.Sprintf("active:%d", xetDefaultMaxTransfers))
+	// Give an unbounded implementation time to exceed the bound.
+	time.Sleep(300 * time.Millisecond)
+	if got := fakeMarkerMaxActive(t, marker); got != xetDefaultMaxTransfers {
+		t.Fatalf("concurrent start_transfer messages = %d, want the bound %d", got, xetDefaultMaxTransfers)
+	}
+	cancel()
+	for range reqs {
+		select {
+		case <-results:
+		case <-time.After(15 * time.Second):
+			t.Fatal("a bounded transfer did not return")
+		}
+	}
+}
+
+// A transfer waiting for a slot returns on its item context instead of
+// waiting for a running transfer.
+func TestXetClientTransferSlotWaitHonorsContext(t *testing.T) {
+	client, marker := newFakeXetClient(t, "count_active", func(o *xetHelperClientOptions) {
+		o.MaxTransfers = 1
+	})
+	reqs := []xetTransferRequest{fakeXetTransferRequest(t), fakeXetTransferRequest(t)}
+
+	heldCtx, heldCancel := context.WithCancel(context.Background())
+	defer heldCancel()
+	heldErr := make(chan error, 1)
+	go func() { heldErr <- client.Transfer(heldCtx, reqs[0], func(xetUnit) error { return nil }) }()
+	waitXetMarker(t, marker, "active:1")
+
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- client.Transfer(waitCtx, reqs[1], func(xetUnit) error { return nil }) }()
+	time.Sleep(100 * time.Millisecond) // let it block on the slot
+	waitCancel()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting transfer error = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a transfer waiting for a slot ignored its context")
+	}
+	if got := fakeMarkerMaxActive(t, marker); got != 1 {
+		t.Fatalf("concurrent starts = %d, want 1", got)
+	}
+	heldCancel()
+	select {
+	case <-heldErr:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the holding transfer did not return")
+	}
+}
+
+// The injected transport is closed exactly once on success, after the last
+// transfer stopped.
+func TestDownloadClosesXetTransportOnceOnSuccess(t *testing.T) {
+	payload := []byte("xet per-run owner payload")
+	server, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	client, _ := newFakeXetClient(t, "success", nil)
+	driver := &observingXetDriver{inner: client}
+	closer := &recordingXetCloser{active: &driver.active}
+	transport := &xetTransport{probe: client.probe, driver: driver, close: closer.close}
+
+	if err := runXetDownload(t, server.URL, t.TempDir(), transport); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if got := closer.calls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+	if closer.overlap.Load() {
+		t.Fatal("the xet transport was closed while a transfer was active")
+	}
+}
+
+// The injected transport is closed exactly once when an item fails.
+func TestDownloadClosesXetTransportOnceOnItemError(t *testing.T) {
+	payload := []byte("xet per-run owner error payload")
+	server, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	driver := &observingXetDriver{inner: client}
+	closer := &recordingXetCloser{active: &driver.active}
+	transport := &xetTransport{probe: client.probe, driver: driver, close: closer.close}
+
+	if err := runXetDownload(t, server.URL, t.TempDir(), transport); err == nil {
+		t.Fatal("Download succeeded after the driver failed")
+	}
+	if got := closer.calls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+	if closer.overlap.Load() {
+		t.Fatal("the xet transport was closed while a transfer was active")
+	}
+}
+
+// The injected transport is closed exactly once when the run is cancelled.
+func TestDownloadClosesXetTransportOnceOnCancel(t *testing.T) {
+	payload := []byte("xet per-run owner cancel payload")
+	server, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	outputDir := t.TempDir()
+	ownershipDir := t.TempDir()
+	client, marker := newFakeXetClient(t, "cancel_ignore", func(o *xetHelperClientOptions) {
+		o.CancelTimeout = 100 * time.Millisecond
+	})
+	driver := &observingXetDriver{inner: client}
+	closer := &recordingXetCloser{active: &driver.active}
+	transport := &xetTransport{probe: client.probe, driver: driver, close: closer.close}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- Download(ctx, Job{Repo: "owner/repo", Revision: "main"}, Settings{
+			OutputDir:    outputDir,
+			OwnershipDir: ownershipDir,
+			Endpoint:     server.URL,
+			Verify:       "size",
+			xet:          transport,
+		}, nil)
+	}()
+	waitXetMarker(t, marker, "started")
+	cancel()
+	err := <-result
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Download error = %v, want cancellation", err)
+	}
+	if got := closer.calls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+	if closer.overlap.Load() {
+		t.Fatal("the xet transport was closed while a transfer was active")
+	}
+}
+
+// An early return (here a validation failure) still closes the transport, and
+// its close error never replaces the real error.
+func TestDownloadClosesXetTransportOnceOnEarlyReturn(t *testing.T) {
+	closer := &recordingXetCloser{err: errors.New("simulated xet close failure")}
+	transport := &xetTransport{close: closer.close}
+	err := Download(context.Background(), Job{}, Settings{xet: transport}, nil)
+	if err == nil || err.Error() != "missing repo" {
+		t.Fatalf("Download error = %v, want the validation error", err)
+	}
+	if got := closer.calls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+}
+
+// A close failure after a completed run is a warning, not a failure.
+func TestDownloadXetCloseFailureIsAWarning(t *testing.T) {
+	rawLog := installRawLogger(t)
+	payload := []byte("xet per-run owner close payload")
+	server, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	client, _ := newFakeXetClient(t, "success", nil)
+	closer := &recordingXetCloser{err: errors.New("simulated xet close failure")}
+	transport := &xetTransport{probe: client.probe, driver: client, close: closer.close}
+
+	if err := runXetDownload(t, server.URL, t.TempDir(), transport); err != nil {
+		t.Fatalf("a close failure turned a completed run into %v", err)
+	}
+	if got := closer.calls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+	if !strings.Contains(rawLog.String(), "closing the xet helper failed") {
+		t.Fatalf("the close failure was not logged: %s", rawLog.String())
 	}
 }
 

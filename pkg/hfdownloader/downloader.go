@@ -142,6 +142,26 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		}
 		downloadLog.Error("download failed", "repo", job.Repo, "error", err)
 	}()
+
+	// This run owns the injected Xet transport, so it closes it exactly once on
+	// every return path: success, item error, cancellation and early return.
+	// There is no return between spawning the item goroutines and wg.Wait, so
+	// the explicit call after wg.Wait is the guaranteed "no transfer active"
+	// point; the deferred call covers paths that never reach the loop. A close
+	// failure is a warning, never a transfer or job failure.
+	var closeXetOnce sync.Once
+	closeXet := func() {
+		closeXetOnce.Do(func() {
+			if cfg.xet == nil || cfg.xet.close == nil {
+				return
+			}
+			if cerr := cfg.xet.close(); cerr != nil {
+				downloadLog.Warn("closing the xet helper failed", "repo", job.Repo, "error", cerr)
+			}
+		})
+	}
+	defer closeXet()
+
 	if err := validate(job, cfg); err != nil {
 		return err
 	}
@@ -999,6 +1019,11 @@ LOOP:
 	}
 
 	wg.Wait()
+
+	// Every item goroutine has stopped: the run-owned Xet helper may be
+	// released now. The deferred call makes this exactly-once; a close failure
+	// was already reduced to a warning.
+	closeXet()
 
 	// Aggregate the "resume state unusable without HTTP range support"
 	// condition into one warning for the whole download: the condition is
