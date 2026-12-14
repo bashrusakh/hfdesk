@@ -1,0 +1,53 @@
+name: Save Go Docker compiler cache
+description: Export and save only populated Go compiler and module mounts
+inputs:
+  builder:
+    description: Buildx builder name
+    required: true
+  platform:
+    description: Native build architecture
+    required: true
+  toolchain:
+    description: Actual installed Go toolchain hash
+    required: true
+  key:
+    description: New immutable archive key
+    required: true
+  prefix:
+    description: Cache identity without generation
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Export and validate populated Go caches
+      shell: bash
+      env:
+        BUILDER: ${{ inputs.builder }}
+        PLATFORM: ${{ inputs.platform }}
+        IDENTITY: ${{ inputs.toolchain }}
+        KEY: ${{ inputs.key }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        set -euo pipefail
+        tmp=$(mktemp -d)
+        trap 'sudo rm -rf "$tmp"' EXIT
+        # Stream a tarball rather than copying a tree of read-only Go module
+        # directories through the local file-sync exporter (observed EOF).
+        timeout 180s docker buildx build --builder "$BUILDER" --platform "linux/$PLATFORM" \
+          --file Dockerfile --target go-cache-export \
+          --build-arg SOURCE_DATE_EPOCH=0 --build-arg "GO_CACHE_TOOLCHAIN=$IDENTITY" \
+          --build-arg "GO_CACHE_SEED=$KEY" --output "type=tar,dest=$tmp/cache.tar" .
+        bash .github/scripts/go-docker-cache.sh unpack "$tmp/cache.tar" "$tmp/unpacked" "$IDENTITY"
+        rm "$tmp/cache.tar"
+        sudo rm -rf .ci-cache
+        mkdir .ci-cache
+        mv "$tmp/unpacked/go-mod" "$tmp/unpacked/go-build" .ci-cache/
+        printf '%s\n' "$PREFIX" > .ci-cache/identity
+    - name: Save validated Go cache
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          .ci-cache/go-mod
+          .ci-cache/go-build
+          .ci-cache/identity
+        key: ${{ inputs.key }}

@@ -43,16 +43,27 @@
 # =============================================================================
 
 # Build stage
-FROM golang:1.27.5-alpine AS builder
+FROM golang:1.27.5-alpine AS go-toolchain
 
 # Install build dependencies
 RUN apk add --no-cache git ca-certificates
 
+ENV GOTOOLCHAIN=local
+RUN set -eu; \
+    go version > /tmp/go-toolchain; \
+    apk info -v >> /tmp/go-toolchain; \
+    sort /tmp/go-toolchain | sha256sum | cut -d ' ' -f 1 > /go-cache-toolchain; \
+    rm /tmp/go-toolchain
+
+FROM scratch AS go-cache-identity
+COPY --from=go-toolchain /go-cache-toolchain /toolchain
+
+FROM go-toolchain AS go-builder
 WORKDIR /src
 
 # Cache dependencies
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 # Copy only build inputs, not CI files, documentation, or packaging scripts.
 COPY cmd/ ./cmd/
@@ -66,7 +77,16 @@ COPY VERSION ./VERSION
 # tracked VERSION file as a fallback for local builds. "latest" is a Docker tag
 # alias, not a release version, so it is treated as unset.
 ARG VERSION=""
-RUN BUILD_VERSION="${VERSION}" && \
+ARG GO_CACHE_SEED
+ARG GO_CACHE_TOOLCHAIN
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eu; \
+    key="$(cat /go-cache-toolchain)"; \
+    if [ -n "${GO_CACHE_TOOLCHAIN:-}" ]; then test "$GO_CACHE_TOOLCHAIN" = "$key"; fi; \
+    : "${GO_CACHE_SEED:-}"; \
+    export GOCACHE="/root/.cache/go-build/$key"; \
+    BUILD_VERSION="${VERSION}" && \
     if [ -z "$BUILD_VERSION" ] || [ "$BUILD_VERSION" = "latest" ]; then \
       BUILD_VERSION="$(cat VERSION 2>/dev/null | tr -d '[:space:]')"; \
     fi && \
@@ -76,6 +96,23 @@ RUN BUILD_VERSION="${VERSION}" && \
       exit 1; \
     fi && \
     CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.Version=${BUILD_VERSION}" -o /hfdesk ./cmd/hfdesk
+
+# Export populated cache mounts separately; never include them in the image.
+FROM go-toolchain AS go-cache-collect
+ARG GO_CACHE_SEED
+ARG GO_CACHE_TOOLCHAIN
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eu; \
+    key="$(cat /go-cache-toolchain)"; \
+    test "$GO_CACHE_TOOLCHAIN" = "$key"; \
+    test -n "$GO_CACHE_SEED"; \
+    mkdir -p /export/go-mod "/export/go-build/$key"; \
+    cp -a /go/pkg/mod/. /export/go-mod/; \
+    cp -a "/root/.cache/go-build/$key/." "/export/go-build/$key/"
+
+FROM scratch AS go-cache-export
+COPY --from=go-cache-collect /export/ /
 
 # =============================================================================
 # Final stage - minimal image
@@ -87,7 +124,7 @@ FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata su-exec
 
 # Copy binary and entrypoint from builder
-COPY --from=builder /hfdesk /usr/local/bin/hfdesk
+COPY --from=go-builder /hfdesk /usr/local/bin/hfdesk
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

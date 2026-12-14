@@ -1,9 +1,15 @@
 name: Docker Build & Publish
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      checked:
+        description: Source CI already passed in the calling release workflow
+        type: boolean
+        default: false
+      tag:
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       tag:
@@ -16,7 +22,17 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  source-checks:
+    if: ${{ inputs.checked != true }}
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      release_build: true
+
   build-platform:
+    needs: source-checks
+    if: ${{ !cancelled() && (needs.source-checks.result == 'success' || (inputs.checked == true && needs.source-checks.result == 'skipped')) }}
     name: Build and test Docker image (${{ matrix.platform }})
     strategy:
       fail-fast: true
@@ -40,6 +56,7 @@ jobs:
       - name: Verify native runner
         run: test "$(uname -m)" = "${{ matrix.machine }}"
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@v4
       - name: Log in to Container Registry
         uses: docker/login-action@v4
@@ -58,8 +75,15 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }},priority=1000
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }},priority=1000
 
+      - name: Prepare Go Docker caches
+        id: go-cache
+        continue-on-error: true
+        uses: ./.github/actions/go-docker-cache
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          platform: ${{ matrix.platform }}
       - name: Build and stage platform image by digest
         id: build
         uses: docker/build-push-action@v7
@@ -70,6 +94,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
+            GO_CACHE_TOOLCHAIN=${{ steps.go-cache.outputs.toolchain }}
+            GO_CACHE_SEED=${{ steps.go-cache.outputs.seed }}
           cache-from: |
             type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-${{ matrix.platform }}
             type=gha,scope=hfdesk-ci
@@ -87,6 +113,16 @@ jobs:
           test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$PLATFORM"
           sh docker/smoke-test.sh "$image"
           docker run --rm --entrypoint /usr/local/bin/hfdesk "$image" --help
+      - name: Save populated Go Docker caches
+        if: ${{ steps.go-cache.outputs.needs-save == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/go-docker-cache-save
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          platform: ${{ matrix.platform }}
+          toolchain: ${{ steps.go-cache.outputs.toolchain }}
+          key: ${{ steps.go-cache.outputs.key }}
+          prefix: ${{ steps.go-cache.outputs.prefix }}
       - name: Save tested platform digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -133,7 +169,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }},priority=1000
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }},priority=1000
 
       - uses: actions/download-artifact@v8
         with:

@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_build:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,17 +31,22 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Test Go cache policy
+        run: |
+          bash .github/scripts/go-ci-cache.test.sh
+          bash .github/scripts/go-docker-cache.test.sh
       - name: Classify changes
         id: diff
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FULL_CI: ${{ inputs.release_build == true || github.event_name == 'workflow_dispatch' }}
         run: |
           set -eu
           # Unknown history or an empty diff: validate config and run full CI.
           skip_app=true
           validate_config=false
-          if [ -z "$BASE_SHA" ] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null ||
+          if [ "$FULL_CI" = true ] || [ -z "$BASE_SHA" ] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null ||
              ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths" ||
              [ ! -s "$RUNNER_TEMP/changed-paths" ]; then
             skip_app=false
@@ -82,20 +92,52 @@ jobs:
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.5"
-          cache: true
+          go-version-file: go.mod
+          cache: false
 
+      - name: Identify Go CI cache
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        id: go-ci-cache
+        env:
+          DEPS: ${{ hashFiles('go.mod', 'go.sum') }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/go-ci-cache.sh key "$DEPS" >> "$GITHUB_OUTPUT"
+      - name: Restore Go CI cache
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        id: go-ci-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-ci-cache.outputs.mod }}
+            ${{ steps.go-ci-cache.outputs.build }}
+            .ci-go-cache/manifest
+          key: ${{ steps.go-ci-cache.outputs.key }}
+          restore-keys: |
+            ${{ steps.go-ci-cache.outputs.prefix }}-
+            ${{ steps.go-ci-cache.outputs.toolchain-prefix }}-
+      - name: Inspect restored Go CI cache
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        id: go-ci-plan
+        env:
+          MOD: ${{ steps.go-ci-cache.outputs.mod }}
+          BUILD: ${{ steps.go-ci-cache.outputs.build }}
+          PREFIX: ${{ steps.go-ci-cache.outputs.prefix }}
+          MATCHED: ${{ steps.go-ci-restore.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/go-ci-cache.sh plan "$MOD" "$BUILD" .ci-go-cache/manifest "$PREFIX" "$MATCHED" >> "$GITHUB_OUTPUT"
       - name: Check Go module tidy
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go mod tidy -diff
 
-      - name: Build
-        if: ${{ needs.changes.outputs.skip_app != 'true' }}
-        run: go build ./cmd/hfdesk
-
       - name: Vet
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go vet ./...
+
+      - name: Build
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        run: go build ./cmd/hfdesk
 
       - name: Test
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
@@ -124,24 +166,54 @@ jobs:
           # Bound the payload: the step checks contracts, not performance, and the 1 GiB default would dominate the runner's wall clock and disk.
           BENCHSIZE: "67108864"
         run: go test ./pkg/hfdownloader -run '^$' -bench '.' -benchtime=1x
+      - name: Validate populated Go CI cache
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        id: go-ci-final
+        env:
+          MOD: ${{ steps.go-ci-cache.outputs.mod }}
+          BUILD: ${{ steps.go-ci-cache.outputs.build }}
+          NEEDS_SAVE: ${{ steps.go-ci-plan.outputs.needs-save }}
+          OLD_MODULES: ${{ steps.go-ci-plan.outputs.modules }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/go-ci-cache.sh finalize "$MOD" "$BUILD" .ci-go-cache/manifest "$NEEDS_SAVE" "$OLD_MODULES" >> "$GITHUB_OUTPUT"
+      - name: Save populated Go CI cache
+        if: ${{ needs.changes.outputs.skip_app != 'true' && steps.go-ci-final.outputs.save == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ${{ steps.go-ci-cache.outputs.mod }}
+            ${{ steps.go-ci-cache.outputs.build }}
+            .ci-go-cache/manifest
+          key: ${{ steps.go-ci-cache.outputs.key }}
 
   # The Go jobs never touch the Docker surface. Exercise the real entrypoint
   # image so PUID/PGID, the non-root drop, the --user path, symlink refusal, and
   # argument validation cannot regress silently.
   docker:
-    needs: [changes, go]
-    if: ${{ !cancelled() }}
+    needs: [changes, go, go-windows, go-macos]
+    if: ${{ !cancelled() && inputs.release_build != true }}
     name: Docker entrypoint
     runs-on: ubuntu-latest
 
     steps:
-      - name: Require successful Linux checks
+      - name: Require successful source checks
         env:
           CHANGES: ${{ needs.changes.result }}
           GO: ${{ needs.go.result }}
+          WINDOWS: ${{ needs.go-windows.result }}
+          MACOS: ${{ needs.go-macos.result }}
+          SKIP_APP: ${{ needs.changes.outputs.skip_app }}
         run: |
+          set -eu
           test "$CHANGES" = success
           test "$GO" = success
+          case "$SKIP_APP" in
+            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
       - name: Checkout
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: actions/checkout@v7
@@ -157,7 +229,16 @@ jobs:
         run: docker compose -f docker-compose.yml config --quiet
 
       - uses: docker/setup-buildx-action@v4
+        id: buildx
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
+      - name: Prepare Go Docker caches
+        id: go-cache
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
+        continue-on-error: true
+        uses: ./.github/actions/go-docker-cache
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          platform: amd64
       - name: Build image
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: docker/build-push-action@v7
@@ -165,6 +246,9 @@ jobs:
           context: .
           load: true
           tags: hfdesk:ci
+          build-args: |
+            GO_CACHE_TOOLCHAIN=${{ steps.go-cache.outputs.toolchain }}
+            GO_CACHE_SEED=${{ steps.go-cache.outputs.seed }}
           cache-from: |
             type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-amd64
             type=gha,scope=hfdesk-ci
@@ -173,12 +257,23 @@ jobs:
       - name: Smoke-test entrypoint
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         run: sh docker/smoke-test.sh hfdesk:ci
+      - name: Save populated Go Docker caches
+        if: ${{ steps.go-cache.outputs.needs-save == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/go-docker-cache-save
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          platform: amd64
+          toolchain: ${{ steps.go-cache.outputs.toolchain }}
+          key: ${{ steps.go-cache.outputs.key }}
+          prefix: ${{ steps.go-cache.outputs.prefix }}
+
 
   # Exercise native state-file replacement and selected-cache path locality. The full suite
   # has separate pre-existing Windows-compatibility gaps.
   go-windows:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.skip_app == 'false' }}
     name: Go checks (Windows)
     runs-on: windows-latest
 
@@ -192,11 +287,11 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
-      - name: Build
-        run: go build ./...
-
       - name: Vet
         run: go vet ./...
+
+      - name: Build
+        run: go build ./...
 
       - name: Test native state replacement
         run: go test ./internal/server -run 'Test(WindowsReplaceJobsStateFileUsesNativeReplacement|ReplaceJobsStateFile)' -v
@@ -299,7 +394,7 @@ jobs:
   # it to the full suite is a separate, deliberate step.
   go-macos:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.skip_app == 'false' }}
     name: Go checks (macOS)
     runs-on: macos-latest
     # A macOS runner is slow and a stalled lifecycle test would occupy it
@@ -317,11 +412,11 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
-      - name: Build
-        run: go build ./...
-
       - name: Vet
         run: go vet ./...
+
+      - name: Build
+        run: go build ./...
 
 
       # The service package covers the launchd manager, the plutil -lint
@@ -336,3 +431,34 @@ jobs:
       # platform would otherwise stay unnoticed until a macOS installation.
       - name: Test command layer
         run: go test ./cmd/hfdesk -v
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, go, go-windows, go-macos, docker]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all applicable checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          GO: ${{ needs.go.result }}
+          WINDOWS: ${{ needs.go-windows.result }}
+          MACOS: ${{ needs.go-macos.result }}
+          DOCKER: ${{ needs.docker.result }}
+          SKIP_APP: ${{ needs.changes.outputs.skip_app }}
+          RELEASE: ${{ inputs.release_build == true }}
+        run: |
+          set -eu
+          test "$CHANGES" = success
+          test "$GO" = success
+          case "$SKIP_APP" in
+            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
+          if [ "$RELEASE" = true ]; then
+            test "$SKIP_APP" = false
+            test "$DOCKER" = skipped
+          else
+            test "$DOCKER" = success
+          fi

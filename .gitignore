@@ -53,3 +53,7 @@ V3_Feature_Mirror_Internal.md
 V3_Feature_CacheViewer_Internal.md
 V3_Feature_SmartDownloader_Internal.md
 V3_Progress_Internal.md
+
+# Local CI cache archives
+.ci-cache/
+.ci-go-cache/

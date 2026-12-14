@@ -15,6 +15,7 @@ on:
       - go.sum
       - VERSION
       - .github/workflows/build-dev.yml
+      - '!**/*_test.go'
   workflow_dispatch:
 
 permissions:
