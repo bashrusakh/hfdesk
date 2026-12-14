@@ -526,6 +526,25 @@ automatically: it is refused with `ErrStagingOwnershipUnproven` and its record
 and payload are preserved for the operator. Already-published blobs, completed
 files and the snapshot/friendly entries are untouched.
 
+The Xet transport shares that logical staging pair but not its record
+semantics. A Xet record is version 5 with a transport discriminator and
+`xet_units` instead of HTTP ranges; its units are absolute inclusive output
+ranges, and a unit is Done only after the whole unit was written, the payload
+synced, and the record durably replaced. A partial unit prefix is never
+trusted, so a crash between a write and its checkpoint can only lose work,
+never claim bytes the record did not durably order. The discriminator, not the
+version number, decides the record family: the HTTP route preserves a
+proven-owned Xet record instead of discarding it as an unknown version, and the
+Xet checkpoint preserves a proven-owned HTTP v4 pair so an existing HTTP resume
+keeps its transport. Neither transport inherits the other's committed bytes,
+and an older HTTP-only build fails safe on the unsupported version after
+ownership proof. The Xet file identity is not a content proof: the
+known-digest SHA-256 proof still runs in Go over the staging payload before
+publication. The driver receives only the staging payload and its assigned
+units, never the record or a final path: Go validates every reported unit,
+orders each checkpoint behind its payload sync, and places the result under the
+still-held claim.
+
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported
 with an actionable retry error if it remains. A shared reader can prevent an
@@ -835,18 +854,22 @@ verification (no known digest) remains a post-publication check and can report
 a mismatch then. Size checks are only a fallback for files without a trusted
 hash.
 
-Durable proof gate: a multipart staging record persists a `ProofPending` flag.
-It is set and flushed before any known-digest proof starts (fresh sha256/etag,
-an unpinned identity) and cleared and flushed only after the proof succeeds,
-immediately before publication. On resume the flag forces the proof in every
-mode except "none" — including "size" — whenever the item carries a known
-digest, so a crash mid-proof, a mismatch whose cleanup fails, or a later
-Verify-mode change cannot publish unproven all-Done ranges. On a mismatch the
-flag stays set, poison (a zero-length payload) is attempted only while the claim
-is still owned under the metadata gate and external item scope, and the owned
-discard is attempted; if ownership cannot be verified the poison is skipped and
-the durable flag remains the guard, so the next run re-proves or discards.
-Publication itself is refused while a known digest's proof is still pending.
+Durable proof gate: a multipart staging record persists a `ProofPending` flag,
+and so does the typed Xet record. It is set and flushed before any known-digest
+proof starts (fresh sha256/etag, an unpinned identity) and cleared and flushed
+only after the proof succeeds, immediately before publication. Both claims
+compute it from the same shared rule (known digest, Verify mode, pinned
+identity, an already-pending record) and persist it before the transfer runs:
+the HTTP claim before its request, the Xet claim before the driver. On resume
+the flag forces the proof in every mode except "none" — including "size" —
+whenever the item carries a known digest, so a crash mid-transfer or mid-proof,
+a mismatch whose cleanup fails, or a later Verify-mode change cannot publish
+unproven all-Done ranges or units. On a mismatch the flag stays set, poison
+(a zero-length payload) is attempted only while the claim is still owned under
+the metadata gate and external item scope, and the owned discard is attempted;
+if ownership cannot be verified the poison is skipped and the durable flag
+remains the guard, so the next run re-proves or discards. Publication itself is
+refused while a known digest's proof is still pending.
 Verify "none" is the explicit no-hash opt-out. The single-request `.part` has no
 separate proof-pending flag (its `framing_complete` field records response
 framing, not a content proof): when a proof is required (sha256/etag, inherited
@@ -944,7 +967,13 @@ the writer. `tmp-<name>` maps to the logical `blobs/<name>` key; the
 `tmp-path-` namespace remains disjoint from canonical blob domains. Flat cleanup
 uses the destination item path and acquires no sibling `.incomplete.lock` file.
 With an exclusive holder or an unproven record, cleanup leaves artifacts
-untouched. Own explicit-cancel cleanup runs before scope release. External cleanup
+untouched. Own explicit-cancel cleanup runs before scope release. A preserved
+Xet pair is removed only claim-checked and only when its record is proven owned
+by the exact current fence or independent self/death evidence: after the same
+artifact was published by the HTTP route, or its blob already existed and links
+were repaired, and on explicit cancel/dismiss cleanup (the cancel path honors
+`CleanupPartialsOnCancel`). A foreign or unproven Xet record keeps its
+bytes and diagnostic; pause and internal abort preserve it. External cleanup
 cannot distinguish a job's earlier bytes from another current owner of that
 destination, so it leaves the destination alone even if the cancelling job once
 wrote there.

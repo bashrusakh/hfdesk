@@ -131,6 +131,45 @@ func TestCleanupJobPartFiles_RespectsLiveClaim(t *testing.T) {
 		}
 	})
 
+	t.Run("same process instance Xet staging is removed", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		blobsDir := filepath.Join(cacheDir, "hub", "models--owner--repo", "blobs")
+		if err := os.MkdirAll(blobsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sha := strings.Repeat("e", 64)
+		dst := filepath.Join(blobsDir, "tmp-"+sha)
+		staging := filepath.Join(blobsDir, sha+".incomplete")
+		metaPath := staging + ".meta"
+		if err := os.WriteFile(staging, make([]byte, total), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		meta := IncompleteMeta{
+			PID:       os.Getpid(),
+			Instance:  processInstanceToken,
+			Host:      processHostname,
+			StartedAt: time.Now().UTC(),
+			Size:      total,
+			Version:   xetStagingMetaVersion,
+			Transport: transportXet,
+			Repo:      "o/r",
+			Path:      "x.bin",
+			XetUnits:  []RangeProgress{{Start: 0, End: total - 1}},
+		}
+		if err := writeStagingMeta(metaPath, &meta); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := CleanupJobPartFiles(Settings{CacheDir: cacheDir}, []string{dst}); err != nil {
+			t.Fatalf("CleanupJobPartFiles: %v", err)
+		}
+		for _, p := range []string{staging, metaPath} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Errorf("own paused Xet staging %s survived cleanup (stat err=%v)", filepath.Base(p), err)
+			}
+		}
+	})
+
 	t.Run("in-process active claim survives even with our token", func(t *testing.T) {
 		cacheDir := t.TempDir()
 		blobsDir := filepath.Join(cacheDir, "hub", "models--owner--repo", "blobs")

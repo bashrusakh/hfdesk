@@ -46,8 +46,11 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		Meta:         opts.Staging + ".meta",
 		Commit:       opts.Commit,
 		CommitPinned: opts.CommitPinned,
-		Concurrency:  cfg.Concurrency,
-		Domain:       opts.Domain,
+		// The current selection's proof requirement is persisted by the claim
+		// before the driver runs; a resumed pending flag is kept on top.
+		ProofRequired: requiresKnownDigestProof(it, cfg, opts.CommitPinned, false),
+		Concurrency:   cfg.Concurrency,
+		Domain:        opts.Domain,
 	})
 	if err != nil {
 		return false, err
@@ -66,6 +69,11 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		return false, err
 	}
 	emit(ProgressEvent{Event: "file_progress", Path: it.RelativePath, Downloaded: it.Size, Total: it.Size})
+
+	// The transfer finished; the known-digest proof and placement are local
+	// finalization and may be long I/O. Emit the documented finalizing phase
+	// exactly once, before the proof, and never again after publication.
+	emit(ProgressEvent{Event: "file_finalizing", Path: it.RelativePath, Message: "verifying"})
 
 	// Xet completion is not permission to publish. The same proof the HTTP
 	// routes require still runs here, over the Xet staging payload, and the

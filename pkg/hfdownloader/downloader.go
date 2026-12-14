@@ -615,6 +615,9 @@ LOOP:
 					}
 					return
 				}
+				// The blob exists and its links are repaired: a preserved Xet
+				// pair is obsolete resume state now, removed only if owned.
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
 				recordSkippedBlobLink(it, finalRel, filterSubdir)
 				if _, loaded := skipOnce.LoadOrStore(finalRel, struct{}{}); !loaded {
 					emit(ProgressEvent{Event: "file_done", Path: finalRel, Message: "skip (blob exists)"})
@@ -693,6 +696,7 @@ LOOP:
 				// injected compatible helper there is no metadata request and
 				// the HTTP path is unchanged. A cache item without a canonical
 				// blob digest has no assigned Xet pair, so it keeps HTTP.
+				httpMultipart := multipartRan
 				if cfg.xet != nil && plan.CommitPinned && it.LFS && resumeStaging == "" &&
 					(!useHFCache || blobDirect) {
 					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
@@ -726,7 +730,16 @@ LOOP:
 								Domain:       domain,
 								Descriptor:   *desc,
 							}, emit)
-							if dlErr == nil && blobDirect {
+							switch {
+							case errors.Is(dlErr, errStagingHTTPResume):
+								// The Xet checkpoint preserved an HTTP-owned pair
+								// and ran no transfer. Hand the item back to the
+								// HTTP route, which resumes or discards that pair
+								// under its own rules, instead of failing it.
+								contentVerified, dlErr = false, nil
+								xetRan = false
+								multipartRan = httpMultipart
+							case dlErr == nil && blobDirect:
 								// The payload is now the published blob: the
 								// existing post-transfer link branch runs once.
 								multipartRan = true
@@ -759,6 +772,9 @@ LOOP:
 						return
 					}
 				}
+				// The blob exists and its links are repaired: a preserved Xet
+				// pair is obsolete resume state now, removed only if owned.
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
 				recordSkippedBlobLink(it, finalRel, filterSubdir)
 				if cfg.OnPartialFile != nil {
 					cfg.OnPartialFile(dst, true)
@@ -806,7 +822,10 @@ LOOP:
 
 			// Final verification/store may be long local I/O with no progress
 			// events; expose the finalizing phase instead of appearing stuck.
-			emit(ProgressEvent{Event: "file_finalizing", Path: finalRel, Message: "verifying"})
+			// The Xet route already emitted it before its own hash proof.
+			if !xetRan {
+				emit(ProgressEvent{Event: "file_finalizing", Path: finalRel, Message: "verifying"})
+			}
 
 			// Settings.Verify also applies to LFS. contentVerified avoids repeating a
 			// required pre-publication proof; this layer checks size or the no-digest
@@ -945,6 +964,9 @@ LOOP:
 			if obsoleteVersionedStaging != "" {
 				removeStagingArtifactsIfUnowned(obsoleteVersionedStaging, obsoleteVersionedStaging+".meta", domain)
 			}
+			// The artifact is published: a Xet pair preserved around this HTTP
+			// transfer is obsolete resume state, removed only under its claim.
+			removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
 
 			// File is now at its final location; the partial (dst in HF
 			// cache, dst+".part*" in legacy) is gone. Deregister so the
@@ -1347,12 +1369,17 @@ func pruneEmptyDir(dir string, realm *ownershipRealm) bool {
 	return true
 }
 
-// cleanupLegacyPartials removes single-request and legacy multipart artifacts
-// under the caller-held destination domain.
+// cleanupLegacyPartials removes single-request, legacy multipart and preserved
+// Xet artifacts under the caller-held destination domain. Xet state is removed
+// only when its record is proven owned; a foreign or unproven pair survives.
 func cleanupLegacyPartials(dst string, domain *blobDomain) {
 	removePartialWithIdentity(dst)
 	if err := removeMultipartResumeFiles(dst, domain); err != nil {
 		downloadLog.Warn("cleanup multipart resume files failed", "path", dst, "error", err)
+	}
+	removeXetStagingIfOwned(dst+".incomplete", dst+".incomplete.meta", domain)
+	if staging := blobStagingForTemp(dst); staging != "" && domain.coversStaging(staging) {
+		removeXetStagingIfOwned(staging, staging+".meta", domain)
 	}
 }
 
@@ -1448,17 +1475,25 @@ func CleanupJobPartFiles(settings Settings, dsts []string) error {
 	return nil
 }
 
+// blobStagingForTemp derives the blob-keyed ranged staging path for a
+// canonical tmp-<sha> cache destination, or "" for any other name.
+func blobStagingForTemp(dst string) string {
+	sha, ok := strings.CutPrefix(filepath.Base(dst), "tmp-")
+	if !ok || sha == "" || !canonicalSHA256(sha) {
+		return ""
+	}
+	// lgtm[go/path-injection]
+	return filepath.Join(filepath.Dir(dst), sha+".incomplete")
+}
+
 // removeBlobStagingForTemp derives and removes blob-keyed ranged state for a
 // canonical tmp-<sha> destination. It requires the covering domain and uses
 // record-checked cleanup; other names are untouched.
 func removeBlobStagingForTemp(dst string, domain *blobDomain) {
-	base := filepath.Base(dst)
-	sha, ok := strings.CutPrefix(base, "tmp-")
-	if !ok || sha == "" || !canonicalSHA256(sha) {
+	staging := blobStagingForTemp(dst)
+	if staging == "" {
 		return
 	}
-	// lgtm[go/path-injection]
-	staging := filepath.Join(filepath.Dir(dst), sha+".incomplete")
 	if !domain.coversStaging(staging) {
 		downloadLog.Warn("skip cleanup of blob staging not covered by the destination ownership domain",
 			"path", dst, "staging", staging)
