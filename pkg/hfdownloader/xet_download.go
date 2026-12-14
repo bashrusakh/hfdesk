@@ -31,6 +31,9 @@ type xetDownloadOpts struct {
 	CommitPinned bool
 	Domain       *blobDomain
 	Descriptor   xetFileDescriptor
+	// Auth is this file's CAS session from its auth route. It travels only to
+	// the helper's start_transfer message.
+	Auth xetAuthDescriptor
 }
 
 // downloadXet runs one Xet transfer through the typed checkpoint and publishes
@@ -51,6 +54,7 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		ProofRequired: requiresKnownDigestProof(it, cfg, opts.CommitPinned, false),
 		Concurrency:   cfg.Concurrency,
 		Domain:        opts.Domain,
+		Auth:          opts.Auth,
 	})
 	if err != nil {
 		return false, err

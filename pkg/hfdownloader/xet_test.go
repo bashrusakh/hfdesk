@@ -24,6 +24,14 @@ var (
 	xetTestFileID    = strings.Repeat("ab", 32)
 	xetTestCommit    = "deadbeefcafe"
 	xetTestAuthRoute = "https://hub.example/api/models/owner/repo/xet-read-token/deadbeefcafe"
+
+	// xetTestAuthPath is where the fake Hub serves the CAS seed.
+	xetTestAuthPath = "/xet-read-token"
+
+	// The synthetic CAS session the fake Hub grants. They are never real
+	// credentials.
+	fakeXetSeedCASURL = "https://cas.example.test/xet"
+	fakeXetSeedToken  = "hf_synthetic_CAS_SEED_do_not_leak_9876543210"
 )
 
 // setXetMetadataHeaders writes the pinned resolve metadata headers of a
@@ -412,13 +420,27 @@ func TestChooseXetBackend(t *testing.T) {
 	})
 }
 
+// xetHubSeed is the CAS session the fake Hub's auth route grants by default.
+type xetHubSeed struct {
+	casURL string
+	token  string
+	expiry int64
+}
+
 // xetHubCounters observes which requests a Download test hub receives.
 type xetHubCounters struct {
 	resolveHead atomic.Int32
 	resolveGet  atomic.Int32
+	// authCalls counts requests to the Xet auth route.
+	authCalls atomic.Int32
 
-	mu     sync.Mutex
-	ranges []string
+	// seed is served by the default auth route.
+	seed xetHubSeed
+
+	mu       sync.Mutex
+	ranges   []string
+	authAuth []string
+	authHost []string
 }
 
 // recordRange keeps the Range headers of payload GETs, in order.
@@ -439,24 +461,66 @@ func (c *xetHubCounters) recordedRanges() []string {
 	return append([]string(nil), c.ranges...)
 }
 
+// recordAuth keeps the Authorization header and Host of every auth request.
+func (c *xetHubCounters) recordAuth(r *http.Request) {
+	c.mu.Lock()
+	c.authAuth = append(c.authAuth, r.Header.Get("Authorization"))
+	c.authHost = append(c.authHost, r.Host)
+	c.mu.Unlock()
+}
+
+// recordedAuth returns independent copies of the recorded auth requests.
+func (c *xetHubCounters) recordedAuth() (auth, host []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.authAuth...), append([]string(nil), c.authHost...)
+}
+
 // newXetDownloadHub serves a one-file LFS repository whose resolve endpoint
-// answers HEAD with metadata (when non-nil) and GET with payload.
+// answers HEAD with metadata (when non-nil) and GET with payload. A Xet auth
+// route in the metadata is rewritten to this server, which serves the default
+// CAS seed, so Xet selection exercises a real auth round trip.
 func newXetDownloadHub(t *testing.T, payload []byte, metadata http.Header) (*httptest.Server, *xetHubCounters) {
 	t.Helper()
+	return newXetDownloadHubAuth(t, payload, metadata, nil)
+}
+
+// newXetDownloadHubAuth is newXetDownloadHub with an override for the auth
+// route handler; nil serves the default seed.
+func newXetDownloadHubAuth(t *testing.T, payload []byte, metadata http.Header, authHandler http.HandlerFunc) (*httptest.Server, *xetHubCounters) {
+	t.Helper()
 	sha := singleTestSHA(payload)
-	counters := &xetHubCounters{}
+	counters := &xetHubCounters{seed: xetHubSeed{
+		casURL: fakeXetSeedCASURL,
+		token:  fakeXetSeedToken,
+		expiry: time.Now().Add(time.Hour).Unix(),
+	}}
 	node := fmt.Sprintf(`{"type":"file","path":"model.bin","size":%d,"lfs":{"oid":%q,"size":%d,"sha256":%q}}`,
 		len(payload), sha, len(payload), sha)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/revision/main"):
 			_, _ = w.Write([]byte(fmt.Sprintf(`{"sha":%q}`, xetTestCommit)))
 		case strings.Contains(r.URL.Path, "/tree/"):
 			_, _ = w.Write([]byte("[" + node + "]"))
+		case strings.HasSuffix(r.URL.Path, xetTestAuthPath):
+			counters.authCalls.Add(1)
+			counters.recordAuth(r)
+			if authHandler != nil {
+				authHandler(w, r)
+				return
+			}
+			w.Header().Set(headerXetCASURL, counters.seed.casURL)
+			w.Header().Set(headerXetAccessToken, counters.seed.token)
+			w.Header().Set(headerXetTokenExpiry, strconv.FormatInt(counters.seed.expiry, 10))
+			w.WriteHeader(http.StatusOK)
 		case strings.Contains(r.URL.Path, "/resolve/"):
 			if r.Method == http.MethodHead {
 				counters.resolveHead.Add(1)
-				for name, values := range metadata {
+				served := metadata.Clone()
+				rewriteXetAuthRoute(served, srv.URL+xetTestAuthPath)
+				for name, values := range served {
 					for _, value := range values {
 						w.Header().Add(name, value)
 					}
@@ -475,6 +539,33 @@ func newXetDownloadHub(t *testing.T, payload []byte, metadata http.Header) (*htt
 	}))
 	t.Cleanup(srv.Close)
 	return srv, counters
+}
+
+// rewriteXetAuthRoute points the metadata's Xet auth route at the test Hub so
+// selection reaches a served seed instead of an external host.
+func rewriteXetAuthRoute(h http.Header, route string) {
+	if h == nil {
+		return
+	}
+	if len(h.Values(headerLink)) > 0 {
+		var links []string
+		for _, line := range h.Values(headerLink) {
+			for _, lv := range splitLinkValues(line) {
+				if linkRelMatches(lv.params, xetAuthRel) {
+					links = append(links, fmt.Sprintf("<%s>; rel=%q", route, xetAuthRel))
+				} else {
+					links = append(links, fmt.Sprintf("<%s>;%s", lv.target, lv.params))
+				}
+			}
+		}
+		h.Del(headerLink)
+		for _, link := range links {
+			h.Add(headerLink, link)
+		}
+	}
+	if h.Get(headerXetRefreshRoute) != "" {
+		h.Set(headerXetRefreshRoute, route)
+	}
 }
 
 func runXetDownload(t *testing.T, endpoint, out string, xet *xetTransport) error {
@@ -542,7 +633,7 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 			t.Fatalf("driver calls = %d, want 1", len(driver.requests))
 		}
 		gotDesc := driver.descs[0]
-		if gotDesc.fileID != xetTestFileID || gotDesc.commit != xetTestCommit || gotDesc.authRoute != xetTestAuthRoute || gotDesc.size != int64(len(payload)) {
+		if gotDesc.fileID != xetTestFileID || gotDesc.commit != xetTestCommit || gotDesc.authRoute != srv.URL+xetTestAuthPath || gotDesc.size != int64(len(payload)) {
 			t.Fatalf("descriptor handed to the driver = %+v", gotDesc)
 		}
 		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))

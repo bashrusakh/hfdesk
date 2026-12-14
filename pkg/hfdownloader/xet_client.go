@@ -113,8 +113,28 @@ func validXetCASURL(value string) bool {
 	return strings.HasPrefix(value, "local://") && len(value) > len("local://")
 }
 
+// xetAuthSecrets lists the spellings of one auth descriptor that a diagnostic
+// surface must never expose: the token, its Authorization header form, and the
+// CAS URL (which may embed credentials).
+func xetAuthSecrets(a xetAuthDescriptor) []string {
+	var out []string
+	if a.token != "" {
+		out = append(out, a.token, "Bearer "+a.token)
+	}
+	if a.casURL != "" {
+		out = append(out, a.casURL)
+	}
+	return out
+}
+
 func (a xetAuthDescriptor) String() string   { return "xet CAS auth " + xetRedactedText }
 func (a xetAuthDescriptor) GoString() string { return a.String() }
+
+// Format redacts every verb, so no formatting directive (%v, %+v, %#v, %q,
+// %x, %d, ...) can expose a value.
+func (a xetAuthDescriptor) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, xetRedactedText)
+}
 
 // xetWireAuth is the auth object of start_transfer. It must be serializable,
 // so the values live in exported fields; every formatting method is redacted
@@ -127,6 +147,11 @@ type xetWireAuth struct {
 
 func (a xetWireAuth) String() string   { return "xet CAS auth " + xetRedactedText }
 func (a xetWireAuth) GoString() string { return a.String() }
+
+// Format redacts every verb for the wire form too.
+func (a xetWireAuth) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, xetRedactedText)
+}
 
 // Client-to-helper wire messages. They carry control data only.
 type xetWireHandshake struct {
@@ -313,14 +338,7 @@ type xetHelperClientOptions struct {
 
 // secrets lists the values the stderr capture must never expose.
 func (o xetHelperClientOptions) secrets() []string {
-	var out []string
-	if o.Auth.token != "" {
-		out = append(out, o.Auth.token, "Bearer "+o.Auth.token)
-	}
-	if o.Auth.casURL != "" {
-		out = append(out, o.Auth.casURL)
-	}
-	return out
+	return xetAuthSecrets(o.Auth)
 }
 
 // xetTransferEventKind is one unit report or the transfer's terminal outcome.
@@ -346,6 +364,7 @@ type xetTransferState struct {
 	staging   string
 	size      int64
 	units     []xetUnit
+	auth      xetAuthDescriptor
 	assigned  map[xetUnit]bool
 	completed map[xetUnit]bool
 	finished  bool
@@ -576,9 +595,11 @@ type xetHelperClient struct {
 
 // newXetHelperClient validates the static configuration. The executable path
 // is validated when the process is started, so an absent helper stays a
-// capability miss.
+// capability miss. The CAS session may be supplied per transfer instead of
+// statically (the installed helper learns it from the Hub's auth route), so a
+// zero Auth is accepted; a partially filled one is rejected.
 func newXetHelperClient(opts xetHelperClientOptions) (*xetHelperClient, error) {
-	if !opts.Auth.valid() {
+	if opts.Auth != (xetAuthDescriptor{}) && !opts.Auth.valid() {
 		return nil, errors.New("xet helper client: the CAS auth descriptor is incomplete or invalid")
 	}
 	if opts.MaxLineBytes == 0 {
@@ -1274,6 +1295,7 @@ func (c *xetHelperClient) newTransfer(req xetTransferRequest) (*xetTransferState
 		staging:   req.Staging,
 		size:      req.Size,
 		units:     append([]xetUnit(nil), req.Units...),
+		auth:      req.Auth,
 		assigned:  make(map[xetUnit]bool, len(req.Units)),
 		completed: make(map[xetUnit]bool, len(req.Units)),
 		// One unit report per assigned unit plus one terminal message always
@@ -1295,8 +1317,17 @@ func (c *xetHelperClient) removeTransfer(id string) {
 	c.mu.Unlock()
 }
 
-// sendStart assigns the transfer. Auth values are serialized only here.
+// sendStart assigns the transfer. Auth values are serialized only here, and
+// only after the stderr capture learned them.
 func (c *xetHelperClient) sendStart(t *xetTransferState) error {
+	auth := t.auth
+	if !auth.valid() {
+		auth = c.opts.Auth
+	}
+	if !auth.valid() {
+		return errors.New("xet helper client: no usable CAS session for the transfer")
+	}
+	c.learnAuthSecrets(auth)
 	wire := xetWireStartTransfer{
 		Type:        "start_transfer",
 		TransferID:  t.id,
@@ -1304,9 +1335,9 @@ func (c *xetHelperClient) sendStart(t *xetTransferState) error {
 		Size:        t.size,
 		StagingPath: t.staging,
 		Auth: xetWireAuth{
-			CASURL:      c.opts.Auth.casURL,
-			AccessToken: c.opts.Auth.token,
-			ExpiresAt:   c.opts.Auth.expiresAt,
+			CASURL:      auth.casURL,
+			AccessToken: auth.token,
+			ExpiresAt:   auth.expiresAt,
 		},
 	}
 	wire.Units = make([]xetWireUnit, len(t.units))
@@ -1314,6 +1345,17 @@ func (c *xetHelperClient) sendStart(t *xetTransferState) error {
 		wire.Units[i] = xetWireUnit{Start: u.Start, End: u.End}
 	}
 	return c.sendMessage(wire)
+}
+
+// learnAuthSecrets extends the stderr redaction capture with a transfer's auth
+// values before they are written to the helper.
+func (c *xetHelperClient) learnAuthSecrets(auth xetAuthDescriptor) {
+	c.mu.Lock()
+	p := c.proc
+	c.mu.Unlock()
+	if p != nil {
+		p.stderrSink.addSecrets(xetAuthSecrets(auth))
+	}
 }
 
 // cancelTransfer asks the helper to cancel, waits a bounded time for its
@@ -1511,6 +1553,29 @@ func newXetRedactedSink(limit int, secrets []string) *xetRedactedSink {
 		}
 	}
 	return s
+}
+
+// addSecrets extends the redaction set. It is called with the auth values of a
+// transfer before that transfer is written to the helper; the sink's own mutex
+// makes it safe against the stderr reader.
+func (s *xetRedactedSink) addSecrets(secrets []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		known := false
+		for _, existing := range s.secrets {
+			if string(existing) == secret {
+				known = true
+				break
+			}
+		}
+		if !known {
+			s.secrets = append(s.secrets, []byte(secret))
+		}
+	}
 }
 
 // Write always accepts the whole chunk: the capture is bounded by keeping at

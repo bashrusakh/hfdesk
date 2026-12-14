@@ -208,12 +208,15 @@ func (l xetLayout) index(u xetUnit) int {
 // xetTransferRequest is the complete assignment for one Xet transfer. Units
 // are absolute file offsets and exactly the complement of durable coverage at
 // request time. Staging is the assigned .incomplete payload; the driver never
-// receives the record, final paths or cache links.
+// receives the record, final paths or cache links. Auth is the CAS session of
+// this file; it is a secret and must only reach the helper's framed
+// start_transfer message.
 type xetTransferRequest struct {
 	Descriptor xetFileDescriptor
 	Staging    string
 	Size       int64
 	Units      []xetUnit
+	Auth       xetAuthDescriptor
 }
 
 // xetTransferDriver reconstructs the assigned units into the assigned staging
@@ -242,6 +245,9 @@ type xetCheckpointOpts struct {
 	Concurrency int
 	// Domain is the caller-held ownership domain covering the staging pair.
 	Domain *blobDomain
+	// Auth is this file's CAS session from the descriptor's auth route. It is
+	// copied into the transfer request and never into the record.
+	Auth xetAuthDescriptor
 }
 
 // xetCheckpoint owns one assigned Xet staging pair. It is the Go-side
@@ -501,7 +507,7 @@ func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc 
 		return c.finish()
 	}
 
-	req := xetTransferRequest{Descriptor: desc, Staging: c.opts.Staging, Size: c.it.Size, Units: missing}
+	req := xetTransferRequest{Descriptor: desc, Staging: c.opts.Staging, Size: c.it.Size, Units: missing, Auth: c.opts.Auth}
 	report := func(u xetUnit) error {
 		c.mu.Lock()
 		defer c.mu.Unlock()

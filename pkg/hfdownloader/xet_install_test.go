@@ -16,18 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
-
-// xetInstallTestAuth is a synthetic CAS session descriptor. The fake helper
-// never contacts CAS; the values only let the client accept a transfer.
-func xetInstallTestAuth() xetAuthDescriptor {
-	return xetAuthDescriptor{
-		casURL:    fakeXetCASURL,
-		token:     fakeXetToken,
-		expiresAt: time.Now().Add(time.Hour).Unix(),
-	}
-}
 
 // withXetHelperSearchDir points installed-helper discovery at dir.
 func withXetHelperSearchDir(t *testing.T, dir string) {
@@ -35,14 +24,6 @@ func withXetHelperSearchDir(t *testing.T, dir string) {
 	original := xetHelperSearchDir
 	xetHelperSearchDir = func() (string, error) { return dir, nil }
 	t.Cleanup(func() { xetHelperSearchDir = original })
-}
-
-// withXetInstalledAuth sets the CAS descriptor used for the installed helper.
-func withXetInstalledAuth(t *testing.T, auth xetAuthDescriptor) {
-	t.Helper()
-	original := xetInstalledAuth
-	xetInstalledAuth = auth
-	t.Cleanup(func() { xetInstalledAuth = original })
 }
 
 // installFakeXetHelper places this test binary under the platform helper name
@@ -90,14 +71,12 @@ func xetMarkerMissing(t *testing.T, marker string) bool {
 }
 
 func TestInstalledXetTransportAbsent(t *testing.T) {
-	withXetInstalledAuth(t, xetInstallTestAuth())
 	if tr := newInstalledXetTransport(context.Background(), t.TempDir()); tr != nil {
 		t.Fatalf("transport = %+v, want nil for an absent helper", tr)
 	}
 }
 
 func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
-	withXetInstalledAuth(t, xetInstallTestAuth())
 	t.Run("directory", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, xetHelperExecutableName()), 0o755); err != nil {
@@ -127,7 +106,6 @@ func TestInstalledXetTransportIncompatibleIsACapabilityMiss(t *testing.T) {
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "mismatch")
-	withXetInstalledAuth(t, xetInstallTestAuth())
 
 	if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
 		if tr.close != nil {
@@ -152,7 +130,6 @@ func TestInstalledXetTransportSpawnFailureFallsBack(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, xetHelperExecutableName()), []byte("not an executable image\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	withXetInstalledAuth(t, xetInstallTestAuth())
 
 	if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
 		if tr.close != nil {
@@ -174,7 +151,6 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 	pathDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, pathDir, "success")
 	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	withXetInstalledAuth(t, xetInstallTestAuth())
 
 	if tr := newInstalledXetTransport(context.Background(), t.TempDir()); tr != nil {
 		_ = tr.close()
@@ -203,7 +179,6 @@ func TestInstalledXetTransportRunsADownloadAndClosesOnce(t *testing.T) {
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, "success")
 	withXetHelperSearchDir(t, helperDir)
-	withXetInstalledAuth(t, xetInstallTestAuth())
 
 	out := t.TempDir()
 	if err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
@@ -262,7 +237,6 @@ func TestDownloadWithIncompatibleInstalledHelperKeepsHTTP(t *testing.T) {
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, "mismatch")
 	withXetHelperSearchDir(t, helperDir)
-	withXetInstalledAuth(t, xetInstallTestAuth())
 	payload := []byte("incompatible helper payload")
 	server, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
 
@@ -294,7 +268,6 @@ func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, "success")
 	withXetHelperSearchDir(t, helperDir)
-	withXetInstalledAuth(t, xetInstallTestAuth())
 
 	if err := runXetDownload(t, server.URL, out, nil); err != nil {
 		t.Fatalf("second Download: %v", err)
