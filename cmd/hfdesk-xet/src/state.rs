@@ -64,6 +64,12 @@ impl TransferState {
     pub fn xet_file_id(&self) -> &str {
         &self.xet_file_id
     }
+
+    /// Minimal CAS session descriptor. The data plane reads it once to build
+    /// the authenticated stream group and never formats it.
+    pub fn auth(&self) -> &AuthDescriptor {
+        &self.auth
+    }
 }
 
 /// Why the helper stops reading the control stream.
@@ -240,14 +246,23 @@ impl Helper {
         if self.transfers.remove(&cancel.transfer_id).is_none() {
             return Outcome::reject(ErrorClass::UnknownTransfer, Some(cancel.transfer_id));
         }
-        // The skeleton has no upstream work to abort; dropping the assignment
-        // and its auth descriptor is the whole cancellation.
+        // A transfer with a running worker is cancelled by the driver, which
+        // aborts its streams and waits for the worker before acknowledging.
+        // Here there is no worker, so dropping the assignment and its auth
+        // descriptor is the whole cancellation.
         Outcome::reject(ErrorClass::Cancelled, Some(cancel.transfer_id))
     }
 
+    /// Removes an assignment without emitting a message. The data plane uses
+    /// it when a transfer cannot be launched; the caller reports the failure.
+    pub fn discard_transfer(&mut self, transfer_id: &str) -> bool {
+        self.transfers.remove(transfer_id).is_some()
+    }
+
     fn shutdown(&mut self) -> Outcome {
-        // No reconstruction runs yet, so there is no upstream work or writer
-        // to stop; dropping the assignments releases their auth values.
+        // The driver calls shutdown only after every transfer worker stopped,
+        // so there is no upstream work or writer left; dropping the
+        // assignments releases their auth values.
         self.transfers.clear();
         Outcome {
             replies: Vec::new(),
