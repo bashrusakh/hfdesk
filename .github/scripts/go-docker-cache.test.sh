@@ -14,10 +14,13 @@ prefix=$(printf '%s\n' "$actual" | get prefix)
 toolchain=$(printf '%s\n' "$actual" | get toolchain-prefix)
 new_key=$(printf '%s\n' "$actual" | get key)
 sed 's/^FROM alpine:/FROM alpine-other:/; s|^FROM amneziavpn/|FROM other/|' Dockerfile > "$tmp/docker"
-test "$(key "$id" "$deps" "$tmp/docker")" = "$actual"
-sed 's/^FROM golang:/FROM golang-other:/' Dockerfile > "$tmp/docker"
-test "$(key "$id" "$deps" "$tmp/docker")" != "$actual"
-test "$(key "$other_id" "$deps" Dockerfile)" != "$actual"
+runtime_key=$(key "$id" "$deps" "$tmp/docker")
+test "$runtime_key" = "$actual"
+sed 's/^FROM golang:/FROM golang:cache-test-/' Dockerfile > "$tmp/docker"
+changed_image_key=$(key "$id" "$deps" "$tmp/docker")
+test "$changed_image_key" != "$actual"
+changed_identity_key=$(key "$other_id" "$deps" Dockerfile)
+test "$changed_identity_key" != "$actual"
 fallback=$(key "$id" "$other_deps" Dockerfile)
 test "$(printf '%s\n' "$fallback" | get toolchain-prefix)" = "$toolchain"
 test "$(printf '%s\n' "$fallback" | get prefix)" != "$prefix"
