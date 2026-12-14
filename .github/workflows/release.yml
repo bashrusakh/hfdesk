@@ -130,10 +130,70 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # Only Linux amd64 has a verified native Xet chain (Hub -> CAS ->
+  # publication) and a safe staging open. Do not cross-compile the helper for
+  # arm64, macOS or Windows here: Windows reports the safe open as unsupported,
+  # and macOS/arm64 are untested, so those artifacts stay HTTP-only.
+  build-xet-helper:
+    name: Build Xet helper linux-amd64
+    needs: release-input
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get version
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      # Exact compiler pin in the repository's toolchain style; it is the
+      # verified build toolchain, not a declared MSRV. The runner image ships
+      # rustup, so no extra action is needed to select the version.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      - name: Build helper
+        working-directory: cmd/hfdesk-xet
+        run: cargo build --release --locked
+
+      # The helper prints its hello line first and exits cleanly on EOF: this
+      # proves the artifact actually runs on the runner, not just that it links.
+      - name: Smoke-test helper
+        working-directory: cmd/hfdesk-xet
+        run: printf '' | timeout 30 ./target/release/hfdesk-xet
+
+      - name: Stage release asset
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          cp cmd/hfdesk-xet/target/release/hfdesk-xet "dist/hfdesk-xet_linux_amd64_${TAG}"
+          file "dist/hfdesk-xet_linux_amd64_${TAG}"
+          ls -l dist/
+
+      # The gated publication job collects this artifact; no build job
+      # publishes to the GitHub release directly.
+      - name: Upload helper for the RPM
+        uses: actions/upload-artifact@v7
+        with:
+          name: hfdesk-xet-helper-linux-amd64
+          path: dist/hfdesk-xet_linux_amd64_${{ steps.version.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   linux-desktop:
     name: Build Linux RPM
     runs-on: ubuntu-latest
-    needs: [release-input, build]
+    needs: [release-input, build, build-xet-helper]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -159,10 +219,15 @@ jobs:
         with:
           name: release-binaries-linux-amd64
           path: /tmp/rpm-sources
+      - uses: actions/download-artifact@v8
+        with:
+          name: hfdesk-xet-helper-linux-amd64
+          path: /tmp/rpm-sources/xet-helper
       - name: Stage sources
         run: |
           set -eu
           mv /tmp/rpm-sources/hfdesk_linux_amd64_* /tmp/rpm-sources/hfdesk_linux_amd64
+          mv /tmp/rpm-sources/xet-helper/hfdesk-xet_linux_amd64_* /tmp/rpm-sources/hfdesk-xet_linux_amd64
           cp packaging/rpm/hfdesk.desktop packaging/rpm/hfdesk.svg LICENSE README.md /tmp/rpm-sources/
 
       - name: Build RPM
@@ -175,7 +240,8 @@ jobs:
             --define "_rpmdir /tmp/rpm-output" \
             --define "_srcrpmdir /tmp/rpm-output" \
             --define "appversion ${VERSION}" \
-            --define "hfdesk_rpm_version ${RPM_VERSION}"
+            --define "hfdesk_rpm_version ${RPM_VERSION}" \
+            --define "with_xet_helper 1"
 
       - name: Stage RPM artifacts
         run: |
@@ -193,7 +259,7 @@ jobs:
 
   publish-release:
     name: Publish complete GitHub release
-    needs: [release-input, source-checks, build, linux-desktop, docker]
+    needs: [release-input, source-checks, build, linux-desktop, docker, build-xet-helper]
     runs-on: ubuntu-latest
     permissions:
       contents: write
