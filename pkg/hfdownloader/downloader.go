@@ -686,7 +686,7 @@ LOOP:
 				// injected compatible helper there is no metadata request and
 				// the HTTP path is unchanged.
 				if cfg.xet != nil && plan.CommitPinned && it.LFS {
-					backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, cfg.xet.probe)
+					backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, cfg.xet.probe)
 					switch {
 					case xerr != nil:
 						// Capability misses already returned HTTP; auth and
