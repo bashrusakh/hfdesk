@@ -1,0 +1,605 @@
+// Copyright 2025
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var (
+	xetTestFileID    = strings.Repeat("ab", 32)
+	xetTestCommit    = "deadbeefcafe"
+	xetTestAuthRoute = "https://hub.example/api/models/owner/repo/xet-read-token/deadbeefcafe"
+)
+
+// setXetMetadataHeaders writes the pinned resolve metadata headers of a
+// Xet-backed file onto h.
+func setXetMetadataHeaders(h http.Header, fileID, commit string, size int64, authRoute string) {
+	h.Set(headerXetHash, fileID)
+	h.Set(headerRepoCommit, commit)
+	h.Set(headerXetLinkedSize, strconv.FormatInt(size, 10))
+	h.Set(headerLink, fmt.Sprintf("<%s>; rel=%q", authRoute, xetAuthRel))
+}
+
+func TestParseXetFileDescriptor(t *testing.T) {
+	base := func() http.Header {
+		h := http.Header{}
+		setXetMetadataHeaders(h, xetTestFileID, xetTestCommit, 4096, xetTestAuthRoute)
+		return h
+	}
+	full := &xetFileDescriptor{fileID: xetTestFileID, size: 4096, commit: xetTestCommit, authRoute: xetTestAuthRoute}
+
+	tests := []struct {
+		name   string
+		mutate func(http.Header)
+		pinned string
+		want   *xetFileDescriptor
+	}{
+		{"direct metadata", func(http.Header) {}, xetTestCommit, full},
+		{"unpinned commit is never capability", func(http.Header) {}, "", nil},
+		{"uppercase hash is normalized", func(h http.Header) {
+			h.Set(headerXetHash, strings.ToUpper(xetTestFileID))
+		}, xetTestCommit, full},
+		{"commit mismatch", func(h http.Header) {
+			h.Set(headerRepoCommit, "feedface")
+		}, xetTestCommit, nil},
+		{"missing commit", func(h http.Header) {
+			h.Del(headerRepoCommit)
+		}, xetTestCommit, nil},
+		{"missing hash", func(h http.Header) {
+			h.Del(headerXetHash)
+		}, xetTestCommit, nil},
+		{"malformed hash", func(h http.Header) {
+			h.Set(headerXetHash, "not-a-xet-hash")
+		}, xetTestCommit, nil},
+		{"short hex hash", func(h http.Header) {
+			h.Set(headerXetHash, "abcd")
+		}, xetTestCommit, nil},
+		{"missing size", func(h http.Header) {
+			h.Del(headerXetLinkedSize)
+		}, xetTestCommit, nil},
+		{"malformed size", func(h http.Header) {
+			h.Set(headerXetLinkedSize, "many")
+		}, xetTestCommit, nil},
+		{"zero size", func(h http.Header) {
+			h.Set(headerXetLinkedSize, "0")
+		}, xetTestCommit, nil},
+		{"missing auth route", func(h http.Header) {
+			h.Del(headerLink)
+		}, xetTestCommit, nil},
+		{"malformed auth route", func(h http.Header) {
+			h.Set(headerLink, `<not a url>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"non-http auth route", func(h http.Header) {
+			h.Set(headerLink, `<ftp://hub.example/token>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"legacy refresh route fallback", func(h http.Header) {
+			h.Del(headerLink)
+			h.Set(headerXetRefreshRoute, xetTestAuthRoute)
+		}, xetTestCommit, full},
+		{"link is preferred over refresh route", func(h http.Header) {
+			h.Set(headerXetRefreshRoute, "https://legacy.example/token")
+		}, xetTestCommit, full},
+		{"malformed link does not fall back to refresh route", func(h http.Header) {
+			h.Set(headerLink, `<not a url>; rel="xet-auth"`)
+			h.Set(headerXetRefreshRoute, xetTestAuthRoute)
+		}, xetTestCommit, nil},
+		{"unrelated link rel is skipped", func(h http.Header) {
+			h.Set(headerLink, fmt.Sprintf(`<https://other.example/x>; rel="next", <%s>; rel="xet-auth"`, xetTestAuthRoute))
+		}, xetTestCommit, full},
+		{"rel with multiple relation types", func(h http.Header) {
+			h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-reconstruction-info xet-auth"`, xetTestAuthRoute))
+		}, xetTestCommit, full},
+	}
+	// The comma case wants a descriptor with the comma-bearing route; it is
+	// expressed separately to keep the table's want values literal.
+	t.Run("comma inside auth URL does not split the link", func(t *testing.T) {
+		route := "https://hub.example/token?a=1,2"
+		h := base()
+		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth", <https://other.example/x>; rel="next"`, route))
+		got := parseXetFileDescriptor(h, xetTestCommit)
+		if got == nil || got.authRoute != route {
+			t.Fatalf("auth route = %+v, want %q", got, route)
+		}
+	})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := base()
+			tt.mutate(h)
+			got := parseXetFileDescriptor(h, tt.pinned)
+			if tt.want == nil {
+				if got != nil {
+					t.Fatalf("descriptor = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("descriptor = nil, want a usable descriptor")
+			}
+			if *got != *tt.want {
+				t.Fatalf("descriptor = %+v, want %+v", *got, *tt.want)
+			}
+		})
+	}
+}
+
+func TestDiscoverXetFileDescriptor(t *testing.T) {
+	t.Run("direct 200 form", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Method != http.MethodHead {
+				t.Errorf("method = %s, want HEAD", r.Method)
+			}
+			if got := r.Header.Get("Accept"); got != xetFileInfoAccept {
+				t.Errorf("Accept = %q, want %q", got, xetFileInfoAccept)
+			}
+			if got := r.Header.Get("Accept-Encoding"); got != "identity" {
+				t.Errorf("Accept-Encoding = %q, want identity", got)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer tok" {
+				t.Errorf("Authorization = %q, want bearer token", got)
+			}
+			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 1234, xetTestAuthRoute)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "tok", srv.URL+"/resolve", xetTestCommit)
+		if err != nil || desc == nil {
+			t.Fatalf("discover = %+v, %v; want a descriptor", desc, err)
+		}
+		if desc.fileID != xetTestFileID || desc.size != 1234 || desc.commit != xetTestCommit || desc.authRoute != xetTestAuthRoute {
+			t.Fatalf("descriptor = %+v", *desc)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("metadata requests = %d, want exactly 1", got)
+		}
+	})
+
+	t.Run("legacy 302 form without following the CDN redirect", func(t *testing.T) {
+		var cdnHits atomic.Int32
+		cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cdnHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer cdn.Close()
+		var requests atomic.Int32
+		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 4321, xetTestAuthRoute)
+			w.Header().Set("Location", cdn.URL+"/blob")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer hub.Close()
+
+		desc, err := discoverXetFileDescriptor(context.Background(), hub.Client(), "", hub.URL+"/resolve", xetTestCommit)
+		if err != nil || desc == nil {
+			t.Fatalf("discover = %+v, %v; want a descriptor from the 302 headers", desc, err)
+		}
+		if desc.size != 4321 {
+			t.Fatalf("size = %d, want 4321", desc.size)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("metadata requests = %d, want exactly 1", got)
+		}
+		if got := cdnHits.Load(); got != 0 {
+			t.Fatalf("CDN redirect followed %d times, want 0", got)
+		}
+	})
+
+	t.Run("plain LFS resolve has no Xet metadata", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		if desc != nil || err != nil {
+			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
+		}
+	})
+
+	t.Run("custom endpoint without the metadata endpoint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		if desc != nil || err != nil {
+			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
+		}
+	})
+
+	t.Run("authentication reject is not a capability miss", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		if desc != nil {
+			t.Fatalf("descriptor = %+v, want nil", desc)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("error = %v, want a 401 *APIError", err)
+		}
+		if !errors.Is(err, ErrUnauthorized) || !isFailFastError(err) {
+			t.Fatalf("error = %v, want fail-fast unauthorized classification", err)
+		}
+	})
+
+	t.Run("caller cancellation surfaces", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		desc, err := discoverXetFileDescriptor(ctx, http.DefaultClient, "", "http://127.0.0.1:1/resolve", xetTestCommit)
+		if desc != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("discover = %+v, %v; want nil descriptor and context.Canceled", desc, err)
+		}
+	})
+
+	t.Run("internal metadata timeout is a capability miss", func(t *testing.T) {
+		orig := xetMetadataTimeout
+		xetMetadataTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { xetMetadataTimeout = orig })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		start := time.Now()
+		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit)
+		if desc != nil || err != nil {
+			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("metadata request was not bounded: %s", elapsed)
+		}
+	})
+}
+
+func TestSelectTransferBackend(t *testing.T) {
+	valid := &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit, authRoute: xetTestAuthRoute}
+	tests := []struct {
+		name       string
+		desc       *xetFileDescriptor
+		pinned     string
+		capability xetHelperCapability
+		want       transferBackend
+	}{
+		{"valid metadata and compatible helper", valid, xetTestCommit, xetHelperCompatible, transferBackendXet},
+		{"helper unavailable", valid, xetTestCommit, xetHelperUnavailable, transferBackendHTTP},
+		{"helper incompatible", valid, xetTestCommit, xetHelperIncompatible, transferBackendHTTP},
+		{"no descriptor", nil, xetTestCommit, xetHelperCompatible, transferBackendHTTP},
+		{"commit mismatch", valid, "feedface", xetHelperCompatible, transferBackendHTTP},
+		{"no pinned commit", valid, "", xetHelperCompatible, transferBackendHTTP},
+		{"invalid descriptor", &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit}, xetTestCommit, xetHelperCompatible, transferBackendHTTP},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := selectTransferBackend(tt.desc, tt.pinned, tt.capability); got != tt.want {
+				t.Fatalf("selectTransferBackend = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestChooseXetBackend(t *testing.T) {
+	newMetadataServer := func(t *testing.T, metadata bool) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var heads atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				heads.Add(1)
+			}
+			if metadata {
+				setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 64, xetTestAuthRoute)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &heads
+	}
+
+	t.Run("nil probe keeps HTTP and makes no request", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, nil)
+		if backend != transferBackendHTTP || desc != nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+		if heads.Load() != 0 {
+			t.Fatalf("metadata requests = %d, want 0", heads.Load())
+		}
+	})
+
+	t.Run("unavailable helper keeps HTTP and makes no request", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperUnavailable, nil }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		if backend != transferBackendHTTP || desc != nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+		if heads.Load() != 0 {
+			t.Fatalf("metadata requests = %d, want 0", heads.Load())
+		}
+	})
+
+	t.Run("incompatible helper keeps HTTP and makes no request", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperIncompatible, nil }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		if backend != transferBackendHTTP || desc != nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+		if heads.Load() != 0 {
+			t.Fatalf("metadata requests = %d, want 0", heads.Load())
+		}
+	})
+
+	t.Run("compatible helper and metadata select Xet", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		if backend != transferBackendXet || desc == nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+		if heads.Load() != 1 {
+			t.Fatalf("metadata requests = %d, want 1", heads.Load())
+		}
+	})
+
+	t.Run("compatible helper without metadata keeps HTTP", func(t *testing.T) {
+		srv, _ := newMetadataServer(t, false)
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		if backend != transferBackendHTTP || desc != nil || err != nil {
+			t.Fatalf("choose = %v, %+v, %v", backend, desc, err)
+		}
+	})
+
+	t.Run("probe error is not converted into HTTP fallback", func(t *testing.T) {
+		srv, heads := newMetadataServer(t, true)
+		integrity := errors.New("xet integrity: reconstructed size mismatch")
+		probe := func(context.Context) (xetHelperCapability, error) { return xetHelperUnavailable, integrity }
+		backend, desc, err := chooseXetBackend(context.Background(), srv.Client(), "", srv.URL, xetTestCommit, probe)
+		if backend != transferBackendHTTP || desc != nil || !errors.Is(err, integrity) {
+			t.Fatalf("choose = %v, %+v, %v; want the probe error preserved", backend, desc, err)
+		}
+		if heads.Load() != 0 {
+			t.Fatalf("metadata requests = %d, want 0", heads.Load())
+		}
+	})
+}
+
+// xetHubCounters observes which requests a Download test hub receives.
+type xetHubCounters struct {
+	resolveHead atomic.Int32
+	resolveGet  atomic.Int32
+}
+
+// newXetDownloadHub serves a one-file LFS repository whose resolve endpoint
+// answers HEAD with metadata (when non-nil) and GET with payload.
+func newXetDownloadHub(t *testing.T, payload []byte, metadata http.Header) (*httptest.Server, *xetHubCounters) {
+	t.Helper()
+	sha := singleTestSHA(payload)
+	counters := &xetHubCounters{}
+	node := fmt.Sprintf(`{"type":"file","path":"model.bin","size":%d,"lfs":{"oid":%q,"size":%d,"sha256":%q}}`,
+		len(payload), sha, len(payload), sha)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/revision/main"):
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"sha":%q}`, xetTestCommit)))
+		case strings.Contains(r.URL.Path, "/tree/"):
+			_, _ = w.Write([]byte("[" + node + "]"))
+		case strings.Contains(r.URL.Path, "/resolve/"):
+			if r.Method == http.MethodHead {
+				counters.resolveHead.Add(1)
+				for name, values := range metadata {
+					for _, value := range values {
+						w.Header().Add(name, value)
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Header.Get("X-HFDesk-Addressing-Probe") != "1" {
+				counters.resolveGet.Add(1)
+			}
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, counters
+}
+
+func runXetDownload(t *testing.T, endpoint, out string, xet *xetTransport) error {
+	t.Helper()
+	return Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+		OutputDir:    out,
+		OwnershipDir: t.TempDir(),
+		Endpoint:     endpoint,
+		Verify:       "size",
+		xet:          xet,
+	}, nil)
+}
+
+func TestDownloadXetTransportBoundary(t *testing.T) {
+	payload := []byte("xet transport boundary payload")
+	metadata := func() http.Header {
+		h := http.Header{}
+		setXetMetadataHeaders(h, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+		return h
+	}
+
+	t.Run("no injected helper keeps the HTTP path", func(t *testing.T) {
+		srv, counters := newXetDownloadHub(t, payload, metadata())
+		out := t.TempDir()
+		if err := runXetDownload(t, srv.URL, out, nil); err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if counters.resolveHead.Load() != 0 {
+			t.Fatalf("metadata requests = %d, want 0 without a helper", counters.resolveHead.Load())
+		}
+		if counters.resolveGet.Load() == 0 {
+			t.Fatal("HTTP payload was never requested")
+		}
+		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded file = %q, %v", got, err)
+		}
+	})
+
+	t.Run("compatible helper transfers through the injected driver", func(t *testing.T) {
+		srv, counters := newXetDownloadHub(t, payload, metadata())
+		out := t.TempDir()
+		var (
+			transferCalls int
+			gotDesc       xetFileDescriptor
+		)
+		xet := &xetTransport{
+			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
+			transfer: func(_ context.Context, desc xetFileDescriptor, dst string) (bool, error) {
+				transferCalls++
+				gotDesc = desc
+				return false, os.WriteFile(dst, payload, 0o644)
+			},
+		}
+		if err := runXetDownload(t, srv.URL, out, xet); err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if counters.resolveHead.Load() != 1 {
+			t.Fatalf("metadata requests = %d, want 1", counters.resolveHead.Load())
+		}
+		if counters.resolveGet.Load() != 0 {
+			t.Fatalf("HTTP payload requests = %d, want 0 when the Xet driver ran", counters.resolveGet.Load())
+		}
+		if transferCalls != 1 {
+			t.Fatalf("transfer calls = %d, want 1", transferCalls)
+		}
+		if gotDesc.fileID != xetTestFileID || gotDesc.commit != xetTestCommit || gotDesc.authRoute != xetTestAuthRoute || gotDesc.size != int64(len(payload)) {
+			t.Fatalf("descriptor handed to the driver = %+v", gotDesc)
+		}
+		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded file = %q, %v", got, err)
+		}
+	})
+
+	t.Run("skipped file performs no metadata discovery", func(t *testing.T) {
+		srv, counters := newXetDownloadHub(t, payload, metadata())
+		out := t.TempDir()
+		base, err := DestinationBase(out, "owner/repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(base, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(base, "model.bin"), payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var probeCalls, transferCalls int
+		xet := &xetTransport{
+			probe: func(context.Context) (xetHelperCapability, error) {
+				probeCalls++
+				return xetHelperCompatible, nil
+			},
+			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+				transferCalls++
+				return false, nil
+			},
+		}
+		var events []ProgressEvent
+		err = Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+			OutputDir:    out,
+			OwnershipDir: t.TempDir(),
+			Endpoint:     srv.URL,
+			Verify:       "size",
+			xet:          xet,
+		}, func(ev ProgressEvent) { events = append(events, ev) })
+		if err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if counters.resolveHead.Load() != 0 || counters.resolveGet.Load() != 0 {
+			t.Fatalf("resolve requests = head %d, get %d; want none for a skipped file", counters.resolveHead.Load(), counters.resolveGet.Load())
+		}
+		if probeCalls != 0 || transferCalls != 0 {
+			t.Fatalf("probe/transfer calls = %d/%d, want 0/0", probeCalls, transferCalls)
+		}
+		var skipped bool
+		for _, ev := range events {
+			if ev.Event == "file_done" && strings.HasPrefix(ev.Message, "skip") {
+				skipped = true
+			}
+			if ev.Event == "file_start" {
+				t.Fatalf("skipped file started a transfer: %+v", ev)
+			}
+		}
+		if !skipped {
+			t.Fatal("no skip event emitted")
+		}
+	})
+
+	t.Run("authentication reject is not masked as HTTP fallback", func(t *testing.T) {
+		sha := singleTestSHA(payload)
+		var resolveGets atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/revision/main"):
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"sha":%q}`, xetTestCommit)))
+			case strings.Contains(r.URL.Path, "/tree/"):
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`[{"type":"file","path":"model.bin","size":%d,"lfs":{"oid":%q,"size":%d,"sha256":%q}}]`,
+					len(payload), sha, len(payload), sha)))
+			case strings.Contains(r.URL.Path, "/resolve/"):
+				if r.Method == http.MethodHead {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if r.Header.Get("X-HFDesk-Addressing-Probe") != "1" {
+					resolveGets.Add(1)
+				}
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var transfers int
+		xet := &xetTransport{
+			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
+			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+				transfers++
+				return false, nil
+			},
+		}
+		err := runXetDownload(t, srv.URL, t.TempDir(), xet)
+		if err == nil || !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("Download error = %v, want unauthorized", err)
+		}
+		if transfers != 0 {
+			t.Fatalf("transfer calls = %d, want 0 after an auth reject", transfers)
+		}
+		if resolveGets.Load() != 0 {
+			t.Fatalf("HTTP payload requests = %d, want 0 (no fallback)", resolveGets.Load())
+		}
+	})
+}

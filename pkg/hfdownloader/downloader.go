@@ -678,12 +678,41 @@ LOOP:
 			// avoid a second hash. A HEAD-ETag-only check has no known digest and
 			// remains the post-publication exception.
 			var contentVerified bool
+			xetRan := false
 			if dlErr == nil {
-				if multipartRan {
-					contentVerified, dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, mpOpts, emit)
-				} else {
-					contentVerified, dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst,
-						singleOpts{Commit: plan.Commit, CommitPinned: plan.CommitPinned, Domain: domain}, emit)
+				// Xet capability is consulted only here, where a transport is
+				// actually chosen: never for a skip/cache-hit decision and
+				// never during planning. The probe runs first, so without an
+				// injected compatible helper there is no metadata request and
+				// the HTTP path is unchanged.
+				if cfg.xet != nil && plan.CommitPinned && it.LFS {
+					backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, cfg.xet.probe)
+					switch {
+					case xerr != nil:
+						// Capability misses already returned HTTP; auth and
+						// other hard failures keep their error instead of
+						// being converted into a fallback.
+						dlErr = xerr
+					case backend == transferBackendXet:
+						if cfg.xet.transfer == nil {
+							dlErr = errXetTransferUnavailable
+						} else {
+							xetRan = true
+							// The Xet driver writes one staging payload like
+							// the single-request route; ranged resume state and
+							// its publication bookkeeping do not apply.
+							multipartRan = false
+							contentVerified, dlErr = cfg.xet.transfer(fileCtx, *desc, dst)
+						}
+					}
+				}
+				if dlErr == nil && !xetRan {
+					if multipartRan {
+						contentVerified, dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, mpOpts, emit)
+					} else {
+						contentVerified, dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst,
+							singleOpts{Commit: plan.Commit, CommitPinned: plan.CommitPinned, Domain: domain}, emit)
+					}
 				}
 			}
 			if blobDirect && multipartRan && !directBlobPublished {
