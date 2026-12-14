@@ -66,6 +66,10 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 	defer func() { _ = closeCheckpoint() }()
 
 	if err := ck.run(ctx, cfg.xet.driver, opts.Descriptor); err != nil {
+		// An explicit cancel follows the caller's cleanup policy; an internal
+		// abort or a pause preserves the pair. The checkpoint is closed before
+		// removal so the payload can be unlinked.
+		ck.applyCancelCleanup(cfg)
 		return false, err
 	}
 	emit(ProgressEvent{Event: "file_progress", Path: it.RelativePath, Downloaded: it.Size, Total: it.Size})
@@ -84,6 +88,9 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		}
 		sum, herr := computeSHA256Ctx(ctx, opts.Staging)
 		if herr != nil {
+			// A cancellation during the proof applies the same policy as
+			// during the transfer; a real I/O error preserves the pair.
+			ck.applyCancelCleanup(cfg)
 			if cerr := ctx.Err(); cerr != nil {
 				return false, cerr
 			}
