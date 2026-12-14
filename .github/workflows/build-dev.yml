@@ -1,14 +1,20 @@
 name: Build dev
 
-# Builds a test binary for every pushed branch (not just main) so a change
+# Builds test binaries on changes to build inputs in any pushed branch so a change
 # can be smoke-tested from the workflow-run artifact before merging. A
 # pull_request trigger is deliberately omitted: branches live in this repo,
 # so it would only duplicate the push run.
 on:
   push:
     branches: ['**']
-    paths-ignore:
-      - renovate.json
+    paths:
+      - 'cmd/**'
+      - 'internal/**'
+      - 'pkg/**'
+      - go.mod
+      - go.sum
+      - VERSION
+      - .github/workflows/build-dev.yml
   workflow_dispatch:
 
 permissions:

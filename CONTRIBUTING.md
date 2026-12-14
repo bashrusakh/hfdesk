@@ -32,6 +32,17 @@ Run the full test suite before opening a pull request. The race run is especiall
 
 For UI changes, run HFDesk and exercise the affected flow in a browser. For downloads, test a representative repository and verify the resulting files and cache paths, not only the API response.
 
+## CI and container builds
+
+Linux, Windows and macOS Go checks run independently; the PR Docker entrypoint
+build waits for the Linux Go checks. Development Windows artifacts are built
+only on pushes changing binary inputs (or on manual dispatch).
+
+Docker releases build and smoke-test AMD64 and ARM64 images on native runners
+before promoting a multi-platform manifest from the two tested digests.
+Platform-specific registry caches are shared for reading; only main or
+version-tag publication writes them. PR builds keep their Actions cache.
+
 ## Branches and commits
 
 Use a focused branch for each change. Suggested prefixes are `feature/`, `fix/`, `chore/`, and `docs/`; they are conventions, not a required branch-protection rule.
