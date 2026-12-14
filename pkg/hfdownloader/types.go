@@ -381,6 +381,13 @@ type Settings struct {
 	// used for snapshot paths. It is intended for callers that must reserve the
 	// concrete destinations for the full plan lifecycle.
 	OnPlanComplete func(plan Plan)
+
+	// xet is the injected native-Xet transport boundary. It is unexported on
+	// purpose: Xet headers, CAS credentials and the helper are internal
+	// transport details, never public configuration. Nil keeps every transfer
+	// on the HTTP path; tests inject a fake to exercise selection without
+	// spawning a process.
+	xet *xetTransport
 }
 
 // ProgressEvent represents a progress update during download.

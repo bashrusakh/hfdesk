@@ -1,0 +1,329 @@
+// Copyright 2025
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// This file is the internal Xet transport boundary. It keeps Xet capability at
+// the file-metadata/transport layer: a descriptor parsed from one pinned
+// resolve metadata response, and a selection rule that chooses Xet only when
+// that descriptor is usable AND an injected helper-capability probe reports a
+// compatible helper. Nothing here leaks into PlanItem, Job, the API or the UI,
+// and no Hub token, Xet header or CAS credential is exported.
+//
+// The native helper, its protocol, the reconstruction/CAS session, the resume
+// record and the Go sidecar client are deliberately NOT implemented here; this
+// package only defines the boundary they will plug into.
+
+const (
+	// xetFileInfoAccept asks the resolve endpoint for the direct 200
+	// file-info form instead of the legacy 302 CDN redirect.
+	xetFileInfoAccept = "application/vnd.xet-fileinfo+json"
+
+	headerXetHash         = "X-Xet-Hash"
+	headerXetLinkedSize   = "X-Linked-Size"
+	headerXetRefreshRoute = "X-Xet-Refresh-Route"
+	headerRepoCommit      = "X-Repo-Commit"
+	headerLink            = "Link"
+	xetAuthRel            = "xet-auth"
+)
+
+// xetFileDescriptor is the Xet capability descriptor for one planned file,
+// retained from a pinned resolve metadata response. It stays at the
+// file-metadata/transport boundary and is never part of a public shape.
+type xetFileDescriptor struct {
+	fileID    string // X-Xet-Hash: the Xet file identity
+	size      int64  // X-Linked-Size: the actual file size
+	commit    string // X-Repo-Commit: the commit the metadata describes
+	authRoute string // Link rel="xet-auth", else X-Xet-Refresh-Route
+}
+
+// validFor reports whether the descriptor describes pinnedCommit and carries
+// every field a Xet transfer needs. A descriptor alone is never capability:
+// the helper probe must also be compatible (see selectTransferBackend).
+//
+// The file identity shares the canonical 64-hex shape with SHA-256 names but is
+// a Xet Merkle hash, not a SHA-256 digest; canonicalSHA256 is used only as that
+// shape check. A size of zero (or absent) is rejected because an empty file has
+// nothing for a Xet transfer to reconstruct.
+func (d *xetFileDescriptor) validFor(pinnedCommit string) bool {
+	if d == nil || pinnedCommit == "" {
+		return false
+	}
+	if d.commit == "" || !strings.EqualFold(d.commit, pinnedCommit) {
+		return false
+	}
+	if !canonicalSHA256(d.fileID) {
+		return false
+	}
+	if d.size <= 0 {
+		return false
+	}
+	return validXetAuthRoute(d.authRoute)
+}
+
+// parseXetFileDescriptor builds a descriptor from resolve response headers. It
+// returns nil unless every retained field is present and usable for
+// pinnedCommit: a missing/mismatched commit, a missing or malformed Xet hash, a
+// missing size, and a missing/malformed auth route all mean "not Xet".
+func parseXetFileDescriptor(header http.Header, pinnedCommit string) *xetFileDescriptor {
+	desc := &xetFileDescriptor{
+		fileID:    strings.ToLower(strings.TrimSpace(header.Get(headerXetHash))),
+		commit:    strings.TrimSpace(header.Get(headerRepoCommit)),
+		authRoute: xetAuthRoute(header),
+	}
+	if size, err := strconv.ParseInt(strings.TrimSpace(header.Get(headerXetLinkedSize)), 10, 64); err == nil {
+		desc.size = size
+	}
+	if !desc.validFor(pinnedCommit) {
+		return nil
+	}
+	return desc
+}
+
+// xetAuthRoute extracts the Xet auth route: the Link rel="xet-auth" target is
+// preferred, and the legacy X-Xet-Refresh-Route header is used only when no
+// such link is present.
+func xetAuthRoute(header http.Header) string {
+	if route := linkRelTarget(header.Values(headerLink), xetAuthRel); route != "" {
+		return route
+	}
+	return strings.TrimSpace(header.Get(headerXetRefreshRoute))
+}
+
+// validXetAuthRoute reports whether route is an absolute http(s) URL, the
+// shape of both Hub auth-route forms.
+func validXetAuthRoute(route string) bool {
+	if route == "" {
+		return false
+	}
+	u, err := url.Parse(route)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// linkValue is one "<target>; params" entry of a Link header.
+type linkValue struct {
+	target string
+	params string
+}
+
+// linkRelTarget returns the target of the first Link value whose rel parameter
+// names rel.
+func linkRelTarget(headerValues []string, rel string) string {
+	for _, line := range headerValues {
+		for _, lv := range splitLinkValues(line) {
+			if linkRelMatches(lv.params, rel) {
+				return lv.target
+			}
+		}
+	}
+	return ""
+}
+
+// splitLinkValues splits one Link header line into its link-values. Commas
+// inside a "<...>" URI reference do not start a new value; a comma starts one
+// only when the next non-space character is "<".
+func splitLinkValues(line string) []linkValue {
+	var out []linkValue
+	for {
+		lt := strings.IndexByte(line, '<')
+		if lt < 0 {
+			return out
+		}
+		gt := strings.IndexByte(line[lt+1:], '>')
+		if gt < 0 {
+			return out
+		}
+		gt += lt + 1
+		target := strings.TrimSpace(line[lt+1 : gt])
+		rest := line[gt+1:]
+		end := len(rest)
+		for i := 0; i < len(rest); i++ {
+			if rest[i] != ',' {
+				continue
+			}
+			j := i + 1
+			for j < len(rest) && (rest[j] == ' ' || rest[j] == '\t') {
+				j++
+			}
+			if j < len(rest) && rest[j] == '<' {
+				end = i
+				break
+			}
+		}
+		out = append(out, linkValue{target: target, params: rest[:end]})
+		if end == len(rest) {
+			return out
+		}
+		line = rest[end+1:]
+	}
+}
+
+// linkRelMatches reports whether a link-value's parameters carry rel with one
+// of its (space-separated, case-insensitive) relation types equal to want.
+func linkRelMatches(params, want string) bool {
+	for _, param := range strings.Split(params, ";") {
+		kv := strings.SplitN(param, "=", 2)
+		if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "rel") {
+			continue
+		}
+		value := strings.Trim(strings.TrimSpace(kv[1]), `"`)
+		for _, token := range strings.Fields(value) {
+			if strings.EqualFold(token, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// xetMetadataTimeout bounds the one optional Xet metadata request. It is a
+// package variable (not a public API) so tests can lower it deterministically,
+// mirroring headForETagTimeout.
+var xetMetadataTimeout = 10 * time.Second
+
+// discoverXetFileDescriptor performs at most ONE bounded resolve metadata
+// request and returns the Xet descriptor it carries. Both established forms are
+// read from the response headers without following the CDN redirect: the
+// direct 200 file-info response and the legacy 302 redirect.
+//
+// A nil descriptor with a nil error means "no Xet capability" (a non-Xet file,
+// a mirror/endpoint without the metadata, a malformed or unpinned response), so
+// the caller keeps HTTP. An error is reserved for outcomes that must not be
+// silently converted into an HTTP fallback: caller cancellation and an
+// authentication reject (401/403).
+func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string) (*xetFileDescriptor, error) {
+	if pinnedCommit == "" {
+		// Unpinned metadata may describe different bytes than the planned
+		// revision; it is never Xet capability.
+		return nil, nil
+	}
+	reqCtx, cancel := context.WithTimeout(parentCtx, xetMetadataTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, resolveURL, nil)
+	if err != nil {
+		return nil, nil
+	}
+	addAuth(req, token)
+	req.Header.Set("Accept", xetFileInfoAccept)
+	req.Header.Set("Accept-Encoding", "identity")
+
+	// Read metadata from a redirect response itself; never contact the CDN
+	// location before a transport has actually been chosen.
+	noRedirect := *httpc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		// Check the CALLER's context: the internal metadata timeout is a
+		// capability miss, only genuine cancellation is an error.
+		if cerr := parentCtx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, nil
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusFound:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		// Auth is not a capability miss: surface it in the same *APIError
+		// vocabulary as a transfer response so it is never masked by HTTP.
+		return nil, classifyFileResponse(resp, resolveURL)
+	default:
+		return nil, nil
+	}
+	return parseXetFileDescriptor(resp.Header, pinnedCommit), nil
+}
+
+// xetHelperCapability is the injected native Xet helper's reported state.
+type xetHelperCapability int
+
+const (
+	// xetHelperUnavailable means no helper is installed.
+	xetHelperUnavailable xetHelperCapability = iota
+	// xetHelperIncompatible means a helper exists but cannot serve this build.
+	xetHelperIncompatible
+	// xetHelperCompatible means the helper can serve Xet transfers.
+	xetHelperCompatible
+)
+
+// xetHelperProbe reports the native Xet helper capability. Capability misses
+// return a capability value and no error. A non-nil error is reserved for
+// failures that must not be masked by an HTTP fallback (authentication,
+// integrity, ownership, local I/O); it is propagated unchanged.
+type xetHelperProbe func(context.Context) (xetHelperCapability, error)
+
+// transferBackend is the transport chosen for one file transfer.
+type transferBackend int
+
+const (
+	transferBackendHTTP transferBackend = iota
+	transferBackendXet
+)
+
+// xetTransport is the injected native-Xet boundary. P1a ships no production
+// implementation: the helper, its protocol and the CAS session arrive in a
+// later package, so Settings.xet stays nil and every transfer keeps the HTTP
+// path. Tests inject a fake to exercise selection and handoff without spawning
+// a process.
+type xetTransport struct {
+	probe    xetHelperProbe
+	transfer func(ctx context.Context, desc xetFileDescriptor, dst string) (contentVerified bool, err error)
+}
+
+// errXetTransferUnavailable reports an injected compatible helper without a
+// transfer implementation. It is a wiring error, never a capability miss, so
+// it is not converted into an HTTP fallback.
+var errXetTransferUnavailable = errors.New("xet helper is compatible but no transfer driver is installed")
+
+// selectTransferBackend is the single backend-selection rule for one file: Xet
+// only when the descriptor is valid for the pinned commit AND the helper
+// capability is compatible; every other combination stays on HTTP. It is pure
+// and deterministic.
+func selectTransferBackend(desc *xetFileDescriptor, pinnedCommit string, capability xetHelperCapability) transferBackend {
+	if !desc.validFor(pinnedCommit) {
+		return transferBackendHTTP
+	}
+	if capability != xetHelperCompatible {
+		return transferBackendHTTP
+	}
+	return transferBackendXet
+}
+
+// chooseXetBackend is the transport decision Download uses for one file. The
+// injected probe runs BEFORE metadata discovery, so an absent or incompatible
+// helper costs no request. Capability/setup misses (no helper, incompatible
+// helper, no usable metadata, endpoint without the metadata) return the HTTP
+// backend; probe and discovery errors that must not be masked are returned.
+func chooseXetBackend(ctx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, probe xetHelperProbe) (transferBackend, *xetFileDescriptor, error) {
+	if probe == nil {
+		return transferBackendHTTP, nil, nil
+	}
+	capability, err := probe(ctx)
+	if err != nil {
+		return transferBackendHTTP, nil, err
+	}
+	if capability != xetHelperCompatible {
+		return transferBackendHTTP, nil, nil
+	}
+	desc, err := discoverXetFileDescriptor(ctx, httpc, token, resolveURL, pinnedCommit)
+	if err != nil {
+		return transferBackendHTTP, nil, err
+	}
+	if selectTransferBackend(desc, pinnedCommit, capability) != transferBackendXet {
+		return transferBackendHTTP, nil, nil
+	}
+	return transferBackendXet, desc, nil
+}
