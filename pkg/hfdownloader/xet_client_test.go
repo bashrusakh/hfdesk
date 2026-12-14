@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -190,6 +191,11 @@ func runXetFakeHelper() int {
 	if json.Unmarshal(line, &handshake) != nil || handshake.Type != "handshake" {
 		h.send(map[string]any{"type": "error", "class": "handshake_required", "fatal": true})
 		return 2
+	}
+	if h.mode == "slow_handshake_ok" {
+		// Keep the client's start in flight while the test closes the client.
+		h.record("got-handshake")
+		time.Sleep(200 * time.Millisecond)
 	}
 	if h.mode == "handshake_ok_wrong_protocol" {
 		h.send(map[string]any{"type": "handshake_ok", "protocol": xetControlProtocolVersion + 1})
@@ -694,6 +700,230 @@ func TestXetClientHelperDeathFailsAllActiveTransfers(t *testing.T) {
 		case <-time.After(15 * time.Second):
 			t.Fatal("a transfer did not observe the helper's death")
 		}
+	}
+}
+
+// ── Failure priority, lifecycle bounds and fencing ───────────────────
+
+// newBareXetClient builds a client without a helper process.
+func newBareXetClient(t *testing.T) *xetHelperClient {
+	t.Helper()
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		Auth: xetAuthDescriptor{casURL: fakeXetCASURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()},
+	})
+	if err != nil {
+		t.Fatalf("new xet helper client: %v", err)
+	}
+	return client
+}
+
+// The session failure and a queued unit can be ready at the same time; the
+// unit must still reach the checkpoint in both readiness orders.
+func TestXetTransferDrainsQueuedEventsBeforeSessionFailure(t *testing.T) {
+	unit := xetUnit{Start: 0, End: 7}
+
+	t.Run("queued unit is applied", func(t *testing.T) {
+		client := newBareXetClient(t)
+		client.failSession(&xetHelperExitError{status: "exit code 7"})
+		transfer := &xetTransferState{events: make(chan xetTransferEvent, 2)}
+		transfer.events <- xetTransferEvent{kind: xetEventUnit, unit: unit}
+		var got []xetUnit
+		err := client.failAfterSession(transfer, func(u xetUnit) error {
+			got = append(got, u)
+			return nil
+		})
+		if !errors.Is(err, errXetHelperExited) {
+			t.Fatalf("error = %v, want the session failure", err)
+		}
+		if len(got) != 1 || got[0] != unit {
+			t.Fatalf("applied units = %v, want %v", got, unit)
+		}
+	})
+
+	t.Run("queued failure keeps its specific error", func(t *testing.T) {
+		client := newBareXetClient(t)
+		client.failSession(&xetHelperExitError{status: "exit code 7"})
+		transfer := &xetTransferState{events: make(chan xetTransferEvent, 2)}
+		transfer.events <- xetTransferEvent{kind: xetEventFailure, err: errSimulatedXetCrash}
+		err := client.failAfterSession(transfer, func(xetUnit) error { return nil })
+		if !errors.Is(err, errSimulatedXetCrash) {
+			t.Fatalf("error = %v, want the queued transfer error", err)
+		}
+	})
+
+	t.Run("queued success is a success", func(t *testing.T) {
+		client := newBareXetClient(t)
+		client.failSession(&xetHelperExitError{status: "exit code 7"})
+		transfer := &xetTransferState{events: make(chan xetTransferEvent, 2)}
+		transfer.events <- xetTransferEvent{kind: xetEventSuccess}
+		if err := client.failAfterSession(transfer, func(xetUnit) error { return nil }); err != nil {
+			t.Fatalf("error = %v, want nil for a queued success", err)
+		}
+	})
+
+	t.Run("callback refusal is the returned error", func(t *testing.T) {
+		client := newBareXetClient(t)
+		client.failSession(&xetHelperExitError{status: "exit code 7"})
+		transfer := &xetTransferState{events: make(chan xetTransferEvent, 2)}
+		transfer.events <- xetTransferEvent{kind: xetEventUnit, unit: unit}
+		err := client.failAfterSession(transfer, func(xetUnit) error { return errSimulatedXetCrash })
+		if !errors.Is(err, errSimulatedXetCrash) {
+			t.Fatalf("error = %v, want the callback error", err)
+		}
+	})
+}
+
+// A failed control write is secondary: an already-recorded session error is
+// returned unchanged instead of being masked by the write error.
+func TestXetClientWriteFailureKeepsTheRecordedSessionError(t *testing.T) {
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	if err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil }); !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("transfer error = %v, want errXetHelperExited", err)
+	}
+	recorded := client.sessionFailure()
+	err := client.sendMessage(xetWireCancel{Type: "cancel", TransferID: "t-1"})
+	if err != recorded {
+		t.Fatalf("write failure = %v, want the recorded session error %v", err, recorded)
+	}
+	if strings.Contains(err.Error(), "control write failed") {
+		t.Fatalf("the write error masked the session error: %v", err)
+	}
+}
+
+// start acquisition is context-aware: a cancelled caller does not wait behind
+// another start, and the cancelled attempt leaves no sticky failure.
+func TestXetClientStartAcquisitionHonorsContext(t *testing.T) {
+	client, _ := newFakeXetClient(t, "success", nil)
+	client.startGate <- struct{}{}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := client.start(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("start error = %v, want context.Canceled", err)
+	}
+	<-client.startGate
+	if err := client.start(context.Background()); err != nil {
+		t.Fatalf("start after the cancelled acquisition: %v", err)
+	}
+}
+
+// Close fences with an in-flight start: it cannot return while a start still
+// holds the gate.
+func TestXetClientCloseFencesWithInFlightStart(t *testing.T) {
+	client, _ := newFakeXetClient(t, "success", nil)
+	client.startGate <- struct{}{} // simulate an in-flight start
+	closed := make(chan error, 1)
+	go func() { closed <- client.Close(context.Background()) }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a start held the gate", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	<-client.startGate
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not proceed after the start released the gate")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
+// A Close that lands while a start is mid-handshake still reaps the helper
+// before it returns.
+func TestXetClientCloseDuringStartReapsTheHelper(t *testing.T) {
+	client, marker := newFakeXetClient(t, "slow_handshake_ok", nil)
+	startErr := make(chan error, 1)
+	go func() { startErr <- client.start(context.Background()) }()
+	waitXetMarker(t, marker, "got-handshake")
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	if process == nil {
+		t.Fatal("the start never spawned the helper")
+	}
+	select {
+	case <-process.waitDone:
+	default:
+		t.Fatal("Close returned before the helper was reaped")
+	}
+	select {
+	case <-startErr:
+	case <-time.After(10 * time.Second):
+		t.Fatal("start did not return after Close")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
+func TestXetClientCloseIsIdempotent(t *testing.T) {
+	client, marker := newFakeXetClient(t, "success", nil)
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- client.Close(context.Background()) }()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Errorf("concurrent close: %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a concurrent Close did not return")
+		}
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("third close: %v", err)
+	}
+	waitXetMarker(t, marker, "shutdown")
+	assertXetClientStopped(t, client)
+}
+
+// finish bounds even the post-kill wait: an unreapable process must not make
+// Close block forever.
+func TestXetHelperProcessFinishBoundsAnUnreapableProcess(t *testing.T) {
+	readerDone := make(chan struct{})
+	close(readerDone)
+	stderrDone := make(chan struct{})
+	close(stderrDone)
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdoutW.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderrW.Close()
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		stdout:     stdoutR,
+		stderr:     stderrR,
+		waitDone:   make(chan struct{}), // never closes: an unreapable helper
+		readerDone: readerDone,
+		stderrDone: stderrDone,
+		stderrSink: newXetRedactedSink(16, nil),
+	}
+	result := make(chan bool, 1)
+	go func() { result <- process.finish(50 * time.Millisecond) }()
+	select {
+	case reaped := <-result:
+		if reaped {
+			t.Fatal("finish reported a reap that never happened")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("finish blocked past its documented bound")
 	}
 }
 

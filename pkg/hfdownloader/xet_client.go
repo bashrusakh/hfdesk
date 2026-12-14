@@ -492,9 +492,14 @@ func (p *xetHelperProcess) kill() {
 }
 
 // finish joins the reaper and the two pipe goroutines, killing the helper and
-// closing the read ends if a peer or a grandchild keeps them open. It always
-// returns.
-func (p *xetHelperProcess) finish(timeout time.Duration) {
+// closing the read ends if a peer or a grandchild keeps them open. Every wait
+// is bounded and it reports whether the process was actually reaped.
+//
+// LIMIT: a process stuck in uninterruptible I/O cannot be reaped by any
+// timeout. The single wait goroutine may then stay blocked inside the OS until
+// the kernel releases it; no second goroutine is started for it, and the
+// caller returns with this documented bound instead of blocking forever.
+func (p *xetHelperProcess) finish(timeout time.Duration) (reaped bool) {
 	wait := func(ch chan struct{}) bool {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
@@ -505,9 +510,10 @@ func (p *xetHelperProcess) finish(timeout time.Duration) {
 			return false
 		}
 	}
-	if !wait(p.waitDone) {
+	reaped = wait(p.waitDone)
+	if !reaped {
 		p.kill()
-		wait(p.waitDone)
+		reaped = wait(p.waitDone)
 	}
 	if !wait(p.readerDone) {
 		_ = p.stdout.Close()
@@ -520,6 +526,7 @@ func (p *xetHelperProcess) finish(timeout time.Duration) {
 	_ = p.stdout.Close()
 	_ = p.stderr.Close()
 	p.stderrSink.finish()
+	return reaped
 }
 
 // xetHelperClient is the Go sidecar client for one helper process. It
@@ -528,10 +535,11 @@ func (p *xetHelperProcess) finish(timeout time.Duration) {
 type xetHelperClient struct {
 	opts xetHelperClientOptions
 
-	// startMu serializes the one spawn-and-handshake attempt.
-	startMu  sync.Mutex
-	started  bool
-	startErr error
+	// startGate serializes the one spawn-and-handshake attempt and fences
+	// Close: a holder is either starting or closing, never both.
+	startGate chan struct{}
+	started   bool
+	startErr  error
 
 	// mu guards the process handle, the transfer table, the handshake stage
 	// and the session state.
@@ -588,6 +596,7 @@ func newXetHelperClient(opts xetHelperClientOptions) (*xetHelperClient, error) {
 		transfers:   make(map[string]*xetTransferState),
 		sessionDone: make(chan struct{}),
 		handshakeCh: make(chan xetHelperMessage, 2),
+		startGate:   make(chan struct{}, 1),
 	}, nil
 }
 
@@ -610,10 +619,15 @@ func (c *xetHelperClient) probe(ctx context.Context) (xetHelperCapability, error
 
 // start spawns the helper and completes the version handshake exactly once.
 // A failed attempt is sticky: the process is gone and a later transfer must
-// not silently continue.
+// not silently continue. Acquiring the gate is context-aware so a cancelled
+// caller does not wait behind another start.
 func (c *xetHelperClient) start(ctx context.Context) error {
-	c.startMu.Lock()
-	defer c.startMu.Unlock()
+	select {
+	case c.startGate <- struct{}{}:
+		defer func() { <-c.startGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if c.started {
 		return c.startErr
 	}
@@ -1026,7 +1040,9 @@ func (c *xetHelperClient) sendMessage(message any) error {
 		}
 		xerr := &xetHelperExitError{status: "control write failed"}
 		c.failSession(xerr)
-		return xerr
+		// A concurrent failure (a protocol violation, the helper's death) is
+		// the real cause; never mask it with the secondary write error.
+		return c.sessionFailure()
 	}
 	return nil
 }
@@ -1061,7 +1077,8 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 	for {
 		// Already-buffered protocol events win over a concurrently signalled
 		// session failure: a unit the helper reported before it died is still
-		// checkpointed, so a retry can reuse it.
+		// checkpointed, so a retry can reuse it. If the failure select wins
+		// instead, failAfterSession drains the same queue before failing.
 		select {
 		case ev := <-t.events:
 			if err := c.applyTransferEvent(t, ev, completed); err != nil || ev.kind != xetEventUnit {
@@ -1074,10 +1091,60 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		case <-ctx.Done():
 			return c.cancelTransfer(t, ctx)
 		case <-c.sessionDone:
-			return c.sessionFailure()
+			return c.failAfterSession(t, completed)
 		case ev := <-t.events:
 			if err := c.applyTransferEvent(t, ev, completed); err != nil || ev.kind != xetEventUnit {
 				return err
+			}
+		}
+	}
+}
+
+// failAfterSession applies every queued protocol event before the session
+// failure is returned. Once the reader finished, no further event can be
+// enqueued, and the queue is bounded by the assignment (one report per unit
+// plus a terminal message), so the drain terminates. Terminal events are
+// honored: a queued failure keeps its more specific error, a queued success is
+// a success (the checkpoint still revalidates coverage).
+func (c *xetHelperClient) failAfterSession(t *xetTransferState, completed func(xetUnit) error) error {
+	c.mu.Lock()
+	p := c.proc
+	c.mu.Unlock()
+	if p != nil {
+		// The helper is dead (or the reader failed), so its stdout reaches EOF
+		// after the bytes it already wrote. Bounded in case a grandchild keeps
+		// the write end open.
+		select {
+		case <-p.readerDone:
+		case <-time.After(c.opts.KillTimeout):
+		}
+	}
+	var terminal error
+	succeeded := false
+	for {
+		select {
+		case ev := <-t.events:
+			switch ev.kind {
+			case xetEventUnit:
+				if err := completed(ev.unit); err != nil {
+					c.cancelTransferQuiet(t)
+					return err
+				}
+			case xetEventSuccess:
+				succeeded = true
+			case xetEventFailure:
+				if terminal == nil {
+					terminal = ev.err
+				}
+			}
+		default:
+			switch {
+			case succeeded:
+				return nil
+			case terminal != nil:
+				return terminal
+			default:
+				return c.sessionFailure()
 			}
 		}
 	}
@@ -1239,9 +1306,9 @@ func (c *xetHelperClient) stopProcess(p *xetHelperProcess) {
 	p.finish(c.opts.KillTimeout)
 }
 
-// Close performs an orderly shutdown: wake every transfer, send shutdown,
-// close stdin (EOF is an equivalent stop request), wait bounded, kill if
-// needed and always reap. It is idempotent.
+// Close performs an orderly shutdown: wake every transfer, fence with an
+// in-flight start, send shutdown, close stdin (EOF is an equivalent stop
+// request), wait bounded, kill if needed and always reap. It is idempotent.
 func (c *xetHelperClient) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1249,9 +1316,19 @@ func (c *xetHelperClient) Close(ctx context.Context) error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closing = true
-		p := c.proc
 		c.mu.Unlock()
 		c.signalSession(errXetHelperClosed)
+
+		// Fence with an in-flight start. A start that acquires the gate after
+		// this point sees the closed session and returns without spawning; one
+		// already inside finishes (and is stopped by the closed session) before
+		// Close decides whether there is a process to reap.
+		c.startGate <- struct{}{}
+		<-c.startGate
+
+		c.mu.Lock()
+		p := c.proc
+		c.mu.Unlock()
 		if p == nil {
 			return
 		}
@@ -1268,11 +1345,9 @@ func (c *xetHelperClient) Close(ctx context.Context) error {
 		case <-timer.C:
 			p.kill()
 		}
-		select {
-		case <-p.waitDone:
-		case <-time.After(c.opts.KillTimeout):
+		if !p.finish(c.opts.KillTimeout) {
+			c.closeErr = fmt.Errorf("%w: the helper process was not reaped within %s after kill", errXetHelperExited, c.opts.KillTimeout)
 		}
-		p.finish(c.opts.KillTimeout)
 	})
 	return c.closeErr
 }
