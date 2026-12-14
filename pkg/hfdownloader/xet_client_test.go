@@ -91,6 +91,11 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 	units, _ := json.Marshal(msg.Units)
 	h.record("start:%s", units)
 	switch h.mode {
+	case "record_auth":
+		// Record the framed CAS session so a test can assert it arrived over
+		// the control pipe, then complete the transfer like success.
+		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
+		fallthrough
 	case "success":
 		for _, u := range msg.Units {
 			fakeWriteUnit(msg.StagingPath, u)

@@ -45,13 +45,6 @@ var xetHelperSearchDir = func() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
-// xetInstalledAuth is the CAS session descriptor handed to the installed
-// helper. Turning a file's xet-auth route into a CAS session is not part of
-// this boundary yet, so the zero value is not a usable session and the
-// transport is not produced; the download keeps HTTP. Tests set a synthetic
-// descriptor to exercise the helper without a live Hub.
-var xetInstalledAuth xetAuthDescriptor
-
 // findXetHelperExecutable returns the helper's absolute path inside dir after
 // proving it is an existing regular executable file. PATH is never consulted.
 // Errors name the file, never the directory: an installation path may embed a
@@ -153,15 +146,8 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 			"reason", xetHelperErrorSummary(err))
 		return nil
 	}
-	auth := xetInstalledAuth
-	if !auth.valid() {
-		downloadLog.Warn("xet helper has no CAS session; keeping the HTTP transport",
-			"helper", xetHelperExecutableName())
-		return nil
-	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
 		Executable: exe,
-		Auth:       auth,
 	})
 	if err != nil {
 		downloadLog.Warn("xet helper is not usable; keeping the HTTP transport",

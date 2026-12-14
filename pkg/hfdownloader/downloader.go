@@ -755,7 +755,11 @@ LOOP:
 						case backend == transferBackendXet:
 							if xet.driver == nil {
 								dlErr = errXetTransferUnavailable
-							} else {
+							} else if seed, ok, serr := fetchXetAuthSeed(fileCtx, httpc, cfg.Token, desc); serr != nil {
+								// Auth and setup failures are never masked
+								// by an HTTP fallback.
+								dlErr = serr
+							} else if ok {
 								xetRan = true
 								// The Xet checkpoint owns the assigned pair; HTTP
 								// ranged bookkeeping does not apply to it.
@@ -772,6 +776,7 @@ LOOP:
 									CommitPinned: plan.CommitPinned,
 									Domain:       domain,
 									Descriptor:   *desc,
+									Auth:         seed,
 								}, emit)
 								switch {
 								case errors.Is(dlErr, errStagingHTTPResume):
@@ -788,6 +793,8 @@ LOOP:
 									multipartRan = true
 								}
 							}
+							// !ok is a capability miss (the endpoint has no auth
+							// route): the HTTP transfer below runs unchanged.
 						}
 					}
 				}

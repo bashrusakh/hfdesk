@@ -1,0 +1,222 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+// The CAS session seed of one Xet file. A pinned resolve response names the
+// Hub's own token endpoint (the descriptor's auth route); a bounded request to
+// it, carrying the same Hub Authorization as the metadata request, grants a
+// short-lived CAS endpoint and access token. The seed is a secret: it travels
+// only into the helper's framed start_transfer message (xet_client.go) and is
+// never logged, formatted, persisted or put into a public shape.
+//
+// Expiry refresh is deliberately out of scope here. The seed is used for the
+// run that fetched it; a token that expires mid-transfer is reported by the
+// helper as its classified auth error.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// The documented header form of the auth route's CAS seed.
+	headerXetCASURL      = "X-Xet-Cas-Url"
+	headerXetAccessToken = "X-Xet-Access-Token"
+	headerXetTokenExpiry = "X-Xet-Token-Expiration"
+
+	// xetAuthSeedMaxBody bounds the JSON fallback body of the auth route.
+	xetAuthSeedMaxBody = 64 * 1024
+)
+
+// xetAuthTimeout bounds the one optional CAS seed request. It is a package
+// variable (not a public API) so tests can lower it deterministically,
+// mirroring xetMetadataTimeout.
+var xetAuthTimeout = 10 * time.Second
+
+// xetCASLocalAllowed permits a local:// CAS endpoint in a seed. It is a test
+// seam for offline helper experiments; a Hub-served seed must name an https
+// CAS endpoint.
+var xetCASLocalAllowed = false
+
+// errXetAuthSeed means the auth route answered successfully but its seed was
+// missing, malformed or unusable. It is a hard error: it is never converted
+// into a silent HTTP fallback.
+var errXetAuthSeed = errors.New("the xet auth route returned no usable CAS session")
+
+// xetAuthSeedJSON is the documented JSON fallback shape of the auth route.
+// It is local to the parser: only the redacted xetAuthDescriptor escapes.
+type xetAuthSeedJSON struct {
+	CasURL      string `json:"casUrl"`
+	AccessToken string `json:"accessToken"`
+	Exp         int64  `json:"exp"`
+}
+
+// xetSeedHeaderPresent reports whether the response carries any of the header
+// form's fields. When any is present the header form is authoritative and the
+// body is not consulted, so a partial header set is invalid, never silently
+// completed from JSON.
+func xetSeedHeaderPresent(h http.Header) bool {
+	return strings.TrimSpace(h.Get(headerXetCASURL)) != "" ||
+		strings.TrimSpace(h.Get(headerXetAccessToken)) != "" ||
+		strings.TrimSpace(h.Get(headerXetTokenExpiry)) != ""
+}
+
+// parseXetAuthSeed parses and validates one seed from the auth route's
+// response. Headers win when present; the JSON fallback applies only when all
+// three are absent. The CAS URL must be https (local:// only under the test
+// seam), the token non-empty and printable, and the expiry a positive future
+// Unix time.
+func parseXetAuthSeed(h http.Header, body []byte, now time.Time) (xetAuthDescriptor, bool) {
+	if xetSeedHeaderPresent(h) {
+		expiry, err := strconv.ParseInt(strings.TrimSpace(h.Get(headerXetTokenExpiry)), 10, 64)
+		if err != nil {
+			return xetAuthDescriptor{}, false
+		}
+		return newXetAuthSeed(h.Get(headerXetCASURL), h.Get(headerXetAccessToken), expiry, now)
+	}
+	if len(body) == 0 {
+		return xetAuthDescriptor{}, false
+	}
+	var payload xetAuthSeedJSON
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return xetAuthDescriptor{}, false
+	}
+	return newXetAuthSeed(payload.CasURL, payload.AccessToken, payload.Exp, now)
+}
+
+// newXetAuthSeed validates one candidate seed. The descriptor's shape check
+// covers non-empty bounded values and a printable token; this adds the
+// endpoint scheme and the future expiry that only the seed policy requires.
+func newXetAuthSeed(casURL, token string, expiresAt int64, now time.Time) (xetAuthDescriptor, bool) {
+	seed := xetAuthDescriptor{
+		casURL:    strings.TrimSpace(casURL),
+		token:     strings.TrimSpace(token),
+		expiresAt: expiresAt,
+	}
+	if !seed.valid() {
+		return xetAuthDescriptor{}, false
+	}
+	if !xetSeedCASURLValid(seed.casURL) {
+		return xetAuthDescriptor{}, false
+	}
+	if seed.expiresAt <= now.Unix() {
+		return xetAuthDescriptor{}, false
+	}
+	return seed, true
+}
+
+// xetSeedCASURLValid accepts an https CAS endpoint with a host, or local://
+// only under the test seam. Plain http is never a seed endpoint.
+func xetSeedCASURLValid(value string) bool {
+	if !validXetCASURL(value) {
+		return false
+	}
+	if strings.HasPrefix(value, "https://") {
+		u, err := url.Parse(value)
+		return err == nil && u.Scheme == "https" && u.Host != ""
+	}
+	return xetCASLocalAllowed && strings.HasPrefix(value, "local://")
+}
+
+// xetAuthRouteReachable reports whether the Hub Authorization may be sent to
+// route: https anywhere, plain http only to a loopback test endpoint. Any
+// other route is a capability miss, never a request carrying the Hub token.
+func xetAuthRouteReachable(route *url.URL) bool {
+	switch route.Scheme {
+	case "https":
+		return true
+	case "http":
+		return isLoopbackHost(route.Hostname())
+	default:
+		return false
+	}
+}
+
+// isLoopbackHost reports whether host names this machine.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// fetchXetAuthSeed performs at most ONE bounded request to the descriptor's
+// auth route and returns the CAS session it grants.
+//
+// Classification: 401/403 and every other non-2xx status keep their HTTP
+// error; 404/405 mean the endpoint has no such route, so Xet is a capability
+// miss and the caller keeps HTTP. A successful response with a missing,
+// malformed or unusable seed is a hard error, never a silent HTTP fallback.
+// A transport error or the internal timeout is a capability miss under the
+// same policy as the metadata discovery; genuine caller cancellation
+// propagates. Redirects are never followed: the Hub Authorization must not
+// reach another origin than the route itself.
+func fetchXetAuthSeed(parentCtx context.Context, httpc *http.Client, token string, desc *xetFileDescriptor) (xetAuthDescriptor, bool, error) {
+	if desc == nil || desc.authRoute == "" || httpc == nil {
+		return xetAuthDescriptor{}, false, nil
+	}
+	route, err := url.Parse(desc.authRoute)
+	if err != nil || route.Host == "" || !xetAuthRouteReachable(route) {
+		return xetAuthDescriptor{}, false, nil
+	}
+
+	reqCtx, cancel := context.WithTimeout(parentCtx, xetAuthTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, desc.authRoute, nil)
+	if err != nil {
+		return xetAuthDescriptor{}, false, nil
+	}
+	addAuth(req, token)
+
+	noRedirect := *httpc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		// Check the CALLER's context: the internal timeout is a capability
+		// miss, only genuine cancellation is an error.
+		if cerr := parentCtx.Err(); cerr != nil {
+			return xetAuthDescriptor{}, false, cerr
+		}
+		return xetAuthDescriptor{}, false, nil
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return xetAuthDescriptor{}, false, nil
+	default:
+		return xetAuthDescriptor{}, false, classifyFileResponse(resp, desc.authRoute)
+	}
+
+	// The header form needs no body read: a slow or endless body must not
+	// turn a granted session into a timeout.
+	var body []byte
+	if !xetSeedHeaderPresent(resp.Header) {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, xetAuthSeedMaxBody+1))
+		if err != nil {
+			if cerr := parentCtx.Err(); cerr != nil {
+				return xetAuthDescriptor{}, false, cerr
+			}
+			return xetAuthDescriptor{}, false, nil
+		}
+		if len(body) > xetAuthSeedMaxBody {
+			return xetAuthDescriptor{}, false, errXetAuthSeed
+		}
+	}
+	seed, ok := parseXetAuthSeed(resp.Header, body, time.Now())
+	if !ok {
+		return xetAuthDescriptor{}, false, errXetAuthSeed
+	}
+	return seed, true, nil
+}
