@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_build:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,12 +40,13 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FULL_CI: ${{ inputs.release_build == true || github.event_name == 'workflow_dispatch' }}
         run: |
           set -eu
           # Unknown history or an empty diff: validate config and run full CI.
           skip_app=true
           validate_config=false
-          if [ -z "$BASE_SHA" ] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null ||
+          if [ "$FULL_CI" = true ] || [ -z "$BASE_SHA" ] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null ||
              ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths" ||
              [ ! -s "$RUNNER_TEMP/changed-paths" ]; then
             skip_app=false
@@ -125,13 +131,13 @@ jobs:
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go mod tidy -diff
 
-      - name: Build
-        if: ${{ needs.changes.outputs.skip_app != 'true' }}
-        run: go build ./cmd/hfdesk
-
       - name: Vet
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go vet ./...
+
+      - name: Build
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        run: go build ./cmd/hfdesk
 
       - name: Test
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
@@ -186,19 +192,28 @@ jobs:
   # image so PUID/PGID, the non-root drop, the --user path, symlink refusal, and
   # argument validation cannot regress silently.
   docker:
-    needs: [changes, go]
-    if: ${{ !cancelled() }}
+    needs: [changes, go, go-windows, go-macos]
+    if: ${{ !cancelled() && inputs.release_build != true }}
     name: Docker entrypoint
     runs-on: ubuntu-latest
 
     steps:
-      - name: Require successful Linux checks
+      - name: Require successful source checks
         env:
           CHANGES: ${{ needs.changes.result }}
           GO: ${{ needs.go.result }}
+          WINDOWS: ${{ needs.go-windows.result }}
+          MACOS: ${{ needs.go-macos.result }}
+          SKIP_APP: ${{ needs.changes.outputs.skip_app }}
         run: |
+          set -eu
           test "$CHANGES" = success
           test "$GO" = success
+          case "$SKIP_APP" in
+            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
       - name: Checkout
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: actions/checkout@v7
@@ -258,7 +273,7 @@ jobs:
   # has separate pre-existing Windows-compatibility gaps.
   go-windows:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.skip_app == 'false' }}
     name: Go checks (Windows)
     runs-on: windows-latest
 
@@ -272,11 +287,11 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
-      - name: Build
-        run: go build ./...
-
       - name: Vet
         run: go vet ./...
+
+      - name: Build
+        run: go build ./...
 
       - name: Test native state replacement
         run: go test ./internal/server -run 'Test(WindowsReplaceJobsStateFileUsesNativeReplacement|ReplaceJobsStateFile)' -v
@@ -379,7 +394,7 @@ jobs:
   # it to the full suite is a separate, deliberate step.
   go-macos:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.skip_app == 'false' }}
     name: Go checks (macOS)
     runs-on: macos-latest
     # A macOS runner is slow and a stalled lifecycle test would occupy it
@@ -397,11 +412,11 @@ jobs:
           go-version: "1.27.5"
           cache: true
 
-      - name: Build
-        run: go build ./...
-
       - name: Vet
         run: go vet ./...
+
+      - name: Build
+        run: go build ./...
 
 
       # The service package covers the launchd manager, the plutil -lint
@@ -416,3 +431,34 @@ jobs:
       # platform would otherwise stay unnoticed until a macOS installation.
       - name: Test command layer
         run: go test ./cmd/hfdesk -v
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, go, go-windows, go-macos, docker]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all applicable checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          GO: ${{ needs.go.result }}
+          WINDOWS: ${{ needs.go-windows.result }}
+          MACOS: ${{ needs.go-macos.result }}
+          DOCKER: ${{ needs.docker.result }}
+          SKIP_APP: ${{ needs.changes.outputs.skip_app }}
+          RELEASE: ${{ inputs.release_build == true }}
+        run: |
+          set -eu
+          test "$CHANGES" = success
+          test "$GO" = success
+          case "$SKIP_APP" in
+            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
+          if [ "$RELEASE" = true ]; then
+            test "$SKIP_APP" = false
+            test "$DOCKER" = skipped
+          else
+            test "$DOCKER" = success
+          fi

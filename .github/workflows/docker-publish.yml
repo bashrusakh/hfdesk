@@ -1,9 +1,15 @@
 name: Docker Build & Publish
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      checked:
+        description: Source CI already passed in the calling release workflow
+        type: boolean
+        default: false
+      tag:
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       tag:
@@ -16,7 +22,17 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  source-checks:
+    if: ${{ inputs.checked != true }}
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      release_build: true
+
   build-platform:
+    needs: source-checks
+    if: ${{ !cancelled() && (needs.source-checks.result == 'success' || (inputs.checked == true && needs.source-checks.result == 'skipped')) }}
     name: Build and test Docker image (${{ matrix.platform }})
     strategy:
       fail-fast: true
@@ -59,7 +75,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }},priority=1000
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }},priority=1000
 
       - name: Prepare Go Docker caches
         id: go-cache
@@ -153,7 +169,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }},priority=1000
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }},priority=1000
 
       - uses: actions/download-artifact@v8
         with:
