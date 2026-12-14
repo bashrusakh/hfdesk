@@ -162,10 +162,66 @@ jobs:
           files: hfdesk-desktop_${{ matrix.os }}_${{ matrix.arch }}_${{ steps.version.outputs.tag }}${{ matrix.ext }}
           make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
 
+  # Only Linux amd64 has a verified native Xet chain (Hub -> CAS ->
+  # publication) and a safe staging open. Do not cross-compile the helper for
+  # arm64, macOS or Windows here: Windows reports the safe open as unsupported,
+  # and macOS/arm64 are untested, so those artifacts stay HTTP-only.
+  build-xet-helper:
+    name: Build Xet helper linux-amd64
+    needs: create-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get version
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      # Exact compiler pin in the repository's toolchain style; it is the
+      # verified build toolchain, not a declared MSRV. The runner image ships
+      # rustup, so no extra action is needed to select the version.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      - name: Build helper
+        working-directory: cmd/hfdesk-xet
+        run: cargo build --release --locked
+
+      # The helper prints its hello line first and exits cleanly on EOF: this
+      # proves the artifact actually runs on the runner, not just that it links.
+      - name: Smoke-test helper
+        working-directory: cmd/hfdesk-xet
+        run: printf '' | timeout 30 ./target/release/hfdesk-xet
+
+      - name: Stage release asset
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          cp cmd/hfdesk-xet/target/release/hfdesk-xet "dist/hfdesk-xet_linux_amd64_${TAG}"
+          file "dist/hfdesk-xet_linux_amd64_${TAG}"
+          ls -l dist/
+
+      - name: Upload helper binary
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          files: dist/hfdesk-xet_linux_amd64_${{ steps.version.outputs.tag }}
+          make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
+
   linux-desktop:
     name: Build Linux RPM
     runs-on: ubuntu-latest
-    needs: [create-release, build]
+    needs: [create-release, build, build-xet-helper]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -194,13 +250,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/rpm-sources
-          # Download linux amd64 binary from release assets
+          # Download the linux amd64 Go binary and the matched Xet helper from
+          # the release assets
           gh release download "$TAG" \
             -p "hfdesk_linux_amd64_*" \
+            -p "hfdesk-xet_linux_amd64_*" \
             -D /tmp/rpm-sources \
             -R "$REPO"
-          # Rename to the exact Source0 name expected by the spec
+          # Rename to the exact Source names expected by the spec
           mv /tmp/rpm-sources/hfdesk_linux_amd64_* /tmp/rpm-sources/hfdesk_linux_amd64
+          mv /tmp/rpm-sources/hfdesk-xet_linux_amd64_* /tmp/rpm-sources/hfdesk-xet_linux_amd64
           # Copy packaging files
           cp packaging/rpm/hfdesk.desktop /tmp/rpm-sources/
           cp packaging/rpm/hfdesk.svg /tmp/rpm-sources/
@@ -218,7 +277,8 @@ jobs:
             --define "_rpmdir /tmp/rpm-output" \
             --define "_srcrpmdir /tmp/rpm-output" \
             --define "appversion ${VERSION}" \
-            --define "hfdesk_rpm_version ${RPM_VERSION}"
+            --define "hfdesk_rpm_version ${RPM_VERSION}" \
+            --define "with_xet_helper 1"
 
       - name: Upload RPM
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
@@ -230,7 +290,7 @@ jobs:
   checksums:
     name: Generate checksums
     runs-on: ubuntu-latest
-    needs: [create-release, build, linux-desktop]
+    needs: [create-release, build, build-xet-helper, linux-desktop]
     steps:
       - name: Download release assets
         env:
