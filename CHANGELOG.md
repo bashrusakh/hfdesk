@@ -5,6 +5,10 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+### Added
+
+- Optional native Xet downloads through an `hfdesk-xet` helper installed beside the executable and built on the official hf-xet stack; without a usable helper or Xet metadata, downloads keep the HTTP path (#143).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).

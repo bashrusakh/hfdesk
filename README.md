@@ -87,6 +87,10 @@ Parallel connections, resumable partial files, retries, verification, speed limi
 
 ![Active Jobs with a running download, speed limit, progress, and pause and cancel actions](docs/screenshots/hfdesk-jobs.png)
 
+### Native Xet downloads
+
+For Xet-backed files, HFDesk can reconstruct the download through the optional `hfdesk-xet` helper, a local sidecar built on the official hf-xet Rust stack. The helper must be a platform-matched executable installed next to the running HFDesk executable; HFDesk does not search `PATH`. When the helper is absent or incompatible, or the endpoint serves no Xet metadata, the download continues over HTTP, so Xet support is never required, and no Python, pip, Git or git-xet installation is involved. File payloads are written directly to the download's staging file and never cross the helper's IPC channel, and the Xet stack keeps its own chunk cache, separate from the Hugging Face model cache HFDesk manages.
+
 ### Manage local storage
 
 Browse the Hugging Face cache, friendly `models/` and `datasets/` views, and additional model folders. Inspect sizes, rebuild friendly links, and remove a repository or selected quantization while shared cache blobs remain protected.

@@ -92,6 +92,16 @@ The Hugging Face token and proxy credentials are stored in the service's config 
 
 On Unix, the config file is created with mode `0600`.
 
+## Native Xet helper
+
+Native Xet downloads use the optional `hfdesk-xet` helper described in the
+[README](../README.md#native-xet-downloads). The service runs the same binary,
+so the helper must sit next to the executable the service registration points
+to; one installed beside a different copy is not found. No Xet credentials are
+stored in the service registration or config: the short-lived CAS session is
+requested from the Hub's auth route at transfer time with the configured
+Hugging Face token.
+
 ## Logs
 
 Logs are written to `hfdesk.log` in the instance log directory. Files rotate at 5 MiB and three previous generations are kept. On Linux, records are also available in the systemd journal.
