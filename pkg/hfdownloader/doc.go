@@ -543,7 +543,12 @@ known-digest SHA-256 proof still runs in Go over the staging payload before
 publication. The driver receives only the staging payload and its assigned
 units, never the record or a final path: Go validates every reported unit,
 orders each checkpoint behind its payload sync, and places the result under the
-still-held claim.
+still-held claim. When the helper classifies an auth error, the checkpoint may
+renew the CAS session at most once through the same bounded auth route and
+retry only the units still missing; the durable record keeps every committed
+unit. A second auth error, a failed renewal, cancellation during it, or an
+unavailable auth route surfaces its own classified error, never a silent HTTP
+fallback, and the staging pair is preserved.
 
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported

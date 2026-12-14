@@ -79,6 +79,10 @@ var (
 
 	// errXetClaimRetry asks the checkpoint opener to evaluate the pair again.
 	errXetClaimRetry = errors.New("xet staging claim needs a retry")
+
+	// errXetCheckpointClosed means the assigned staging pair was already
+	// closed; no further transfer attempt may write through it.
+	errXetCheckpointClosed = errors.New("xet checkpoint is closed")
 )
 
 // newStagingXetResumeError is the actionable refusal of the HTTP route when
@@ -248,6 +252,12 @@ type xetCheckpointOpts struct {
 	// Auth is this file's CAS session from the descriptor's auth route. It is
 	// copied into the transfer request and never into the record.
 	Auth xetAuthDescriptor
+	// RenewAuth re-fetches this file's CAS session from its auth route after
+	// the helper classified an auth error. It is consulted at most once per
+	// transfer, only while the domain and the record claim are still held.
+	// ok=false means no usable seed was granted; the classified auth error is
+	// then returned unchanged. A nil callback disables renewal.
+	RenewAuth func(ctx context.Context) (seed xetAuthDescriptor, ok bool, err error)
 }
 
 // xetCheckpoint owns one assigned Xet staging pair. It is the Go-side
@@ -487,14 +497,54 @@ func (c *xetCheckpoint) writeRecordLocked(ctx context.Context) error {
 }
 
 // run asks the driver for exactly the missing units and commits each reported
-// unit with the #140 ordering. It succeeds only when every assigned unit was
-// reported exactly once and durably checkpointed.
+// unit with the #140 ordering. When the helper classifies an AUTH error and a
+// renewal source is configured, the CAS session is renewed at most once and
+// the transfer retried for the units still missing; durably committed units
+// are never reset. A second auth error, a failed renewal or an unavailable
+// auth route surfaces its own classified error instead of an HTTP fallback.
+// It succeeds only when every assigned unit was reported exactly once and
+// durably checkpointed.
 func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc xetFileDescriptor) error {
 	if driver == nil {
 		return errXetDriverUnavailable
 	}
+	err := c.runAttempt(ctx, driver, desc)
+	if !isXetAuthError(err) || c.opts.RenewAuth == nil || desc.authRoute == "" {
+		return err
+	}
+	// Cancellation is the caller's outcome, never a reason to fetch a seed.
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	// A renewed session may only be used for a pair this run still owns.
+	if lerr := c.verifyClaimHeld(); lerr != nil {
+		return lerr
+	}
+	seed, ok, rerr := c.opts.RenewAuth(ctx)
+	if rerr != nil {
+		return rerr
+	}
+	if !ok {
+		return err
+	}
+	c.opts.Auth = seed
+	return c.runAttempt(ctx, driver, desc)
+}
+
+// runAttempt is one driver assignment over the current complement. Renewal is
+// decided by run, so one attempt never loops.
+func (c *xetCheckpoint) runAttempt(ctx context.Context, driver xetTransferDriver, desc xetFileDescriptor) error {
 	c.mu.Lock()
+	if c.out == nil {
+		c.mu.Unlock()
+		return errXetCheckpointClosed
+	}
 	missing := c.layout.missing()
+	if len(missing) > 0 {
+		// The previous attempt returned its driver; this attempt accepts
+		// reports until its own driver returns.
+		c.closed = false
+	}
 	assigned := make(map[xetUnit]bool, len(missing))
 	for _, u := range missing {
 		assigned[u] = true
@@ -587,6 +637,13 @@ func (c *xetCheckpoint) verifyCompleteLocked() error {
 	if err := checkStagingPayloadSize(c.opts.Staging, c.it.Size); err != nil {
 		return err
 	}
+	return c.verifyClaimHeld()
+}
+
+// verifyClaimHeld requires the preconditions a retry shares with the success
+// gate: the destination domain is still held over the pair and the record
+// still names this run, with no other local writer mid-transition.
+func (c *xetCheckpoint) verifyClaimHeld() error {
 	if !c.opts.Domain.lockHeld() || !c.opts.Domain.coversStaging(c.opts.Staging) {
 		return errStagingClaimLost
 	}

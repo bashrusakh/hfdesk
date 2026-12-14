@@ -10,9 +10,10 @@ package hfdownloader
 // only into the helper's framed start_transfer message (xet_client.go) and is
 // never logged, formatted, persisted or put into a public shape.
 //
-// Expiry refresh is deliberately out of scope here. The seed is used for the
-// run that fetched it; a token that expires mid-transfer is reported by the
-// helper as its classified auth error.
+// The seed itself is never refreshed proactively. A token that expires
+// mid-transfer is reported by the helper as its classified auth error; the
+// checkpoint then re-fetches the seed through this same path at most once and
+// retries only the units still missing (see xet_resume.go).
 
 import (
 	"context"
