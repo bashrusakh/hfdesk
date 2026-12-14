@@ -663,6 +663,13 @@ LOOP:
 				rangelessResumePaths = append(rangelessResumePaths, finalRel)
 				rangelessResumeMu.Unlock()
 			}
+			// A Xet-typed record owns this staging pair. The HTTP ranged route
+			// must not inherit its units or discard it as an unknown format, so
+			// route the item to the single-request path, whose .part/sidecar
+			// cannot mutate the Xet payload.
+			if multipartRan && xetStagingRecordPresent(versionedStaging+".meta") {
+				multipartRan = false
+			}
 
 			if cfg.OnPartialFile != nil {
 				cfg.OnPartialFile(dst, false)
@@ -685,7 +692,10 @@ LOOP:
 				// never during planning. The probe runs first, so without an
 				// injected compatible helper there is no metadata request and
 				// the HTTP path is unchanged.
-				if cfg.xet != nil && plan.CommitPinned && it.LFS {
+				if cfg.xet != nil && plan.CommitPinned && it.LFS && resumeStaging == "" {
+					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
+					// for that file; never switch transports and destroy
+					// committed progress.
 					backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, cfg.xet.probe)
 					switch {
 					case xerr != nil:

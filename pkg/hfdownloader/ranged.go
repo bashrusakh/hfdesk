@@ -68,6 +68,12 @@ func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobD
 	meta, err := readStagingMeta(metaPath)
 	switch {
 	case err == nil:
+		if isXetStagingMeta(meta) {
+			// Another transport's resume state in the same logical pair is
+			// preserved; this cleanup surface only owns HTTP artifacts.
+			log.Printf("warning: skip cleanup of staging file %s: it holds Xet resume state", staging)
+			return
+		}
 		var fence string
 		if len(domains) > 0 {
 			fence = domains[0].ownershipFenceProof()
@@ -227,6 +233,13 @@ func claimStagingLocked(staging, metaPath string, it PlanItem, job Job, commit s
 
 	if !stagingMetaOwnershipProven(&meta, currentFence) {
 		return nil, false, newStagingUnprovenOwnerError(it, staging, metaPath)
+	}
+
+	// A Xet-typed record is another transport's resume state in the same
+	// logical pair. It is neither HTTP v4 framing proof nor ours to discard:
+	// preserve it and refuse instead of inheriting its units.
+	if isXetStagingMeta(&meta) {
+		return nil, false, newStagingXetResumeError(it, staging, metaPath)
 	}
 
 	// After ownership is established, resume only current-version pinned matching
@@ -474,7 +487,7 @@ func checkStagingPayloadSize(staging string, size int64) error {
 // stagingMetaResumable checks version, shared pinned identity, digest
 // consistency, and normalized ranges before authorizing resume.
 func stagingMetaResumable(meta IncompleteMeta, it PlanItem, job Job, commit string, commitPinned bool) ([]RangeProgress, bool) {
-	if meta.Version != stagingMetaVersion || meta.Size <= 0 {
+	if meta.Version != stagingMetaVersion || meta.Transport != "" || meta.Size <= 0 {
 		return nil, false
 	}
 	if !meta.identity().matches(resumeIdentity{

@@ -392,10 +392,14 @@ type IncompleteMeta struct {
 	LockFenced     bool   `json:"lock_fenced,omitempty"`
 	OwnershipFence string `json:"ownership_fence,omitempty"`
 	// Version identifies the record format; only the current version is resumable.
-	Version int    `json:"version,omitempty"`
-	Repo    string `json:"repo,omitempty"`
-	Commit  string `json:"commit,omitempty"`
-	Path    string `json:"path,omitempty"`
+	Version int `json:"version,omitempty"`
+	// Transport discriminates resume semantics. Empty is the HTTP ranged
+	// record; "xet" marks the typed Xet record (version 5), whose units are
+	// whole synced and checkpointed output ranges, never HTTP framing proof.
+	Transport string `json:"transport,omitempty"`
+	Repo      string `json:"repo,omitempty"`
+	Commit    string `json:"commit,omitempty"`
+	Path      string `json:"path,omitempty"`
 	// CommitPinned says Commit is immutable and resolved; resume requires it on
 	// both the record and current plan.
 	CommitPinned bool `json:"commit_pinned"`
@@ -403,6 +407,10 @@ type IncompleteMeta struct {
 	// progress; see RangeProgress. Empty only for the brief ownership-only
 	// window before the fresh layout is flushed.
 	Ranges []RangeProgress `json:"ranges,omitempty"`
+	// XetUnits is the Xet transport's unit layout in the same record. Units are
+	// absolute output ranges; a unit is Done only after its bytes were synced
+	// and this record durably replaced. The HTTP route never reads it.
+	XetUnits []RangeProgress `json:"xet_units,omitempty"`
 	// ProofPending requires known-digest proof on resume except in Verify="none".
 	// When proof is required, the single path leaves its partial unpublished until it succeeds.
 	ProofPending bool `json:"proof_pending,omitempty"`
@@ -563,6 +571,13 @@ func (r *RepoDir) FinalizeBlob(sha256 string) error {
 	defer domain.release()
 
 	meta, metaErr := r.readIncompleteMeta(r.IncompleteMetaPath(sha256))
+	if metaErr == nil && isXetStagingMeta(meta) {
+		// This surface proves ownership, not coverage. A Xet pair must pass the
+		// Xet checkpoint's unit validation before publication, so refuse it here
+		// instead of silently bypassing that check.
+		return fmt.Errorf("refuse to finalize blob %s: %s holds Xet resume state that only the Xet checkpoint may validate",
+			sha256, r.IncompleteMetaPath(sha256))
+	}
 	if metaErr == nil && !stagingMetaOwnershipProven(meta, domain.ownershipFenceProof()) {
 		return newStagingUnprovenOwnerError(PlanItem{SHA256: sha256}, incompletePath, r.IncompleteMetaPath(sha256))
 	}
