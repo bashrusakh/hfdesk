@@ -476,3 +476,116 @@ func TestDownloadXetFlatPublication(t *testing.T) {
 	assertExactFile(t, final, payload)
 	assertXetPairGone(t, final+".incomplete")
 }
+
+// The durable ProofPending gate is written at claim time, before the driver:
+// an interrupted Xet transfer in sha256 mode leaves it set, and a later
+// size-mode run must still demand and perform the proof before publishing.
+func TestDownloadXetInterruptedTransferKeepsProofPending(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+
+	cfg.Verify = "sha256"
+	first := &fakeXetDriver{payload: payload, order: []int{0}, stopAfter: 1}
+	out := runXetCacheDownload(cfg, xetTestTransport(first))
+	if out.err == nil || !errors.Is(out.err, errSimulatedXetStop) {
+		t.Fatalf("first Download error = %v, want the simulated stop", out.err)
+	}
+	if record := readXetRecord(t, repo.IncompletePath(sha)); !record.ProofPending {
+		t.Fatal("an interrupted Xet transfer left no durable ProofPending flag")
+	}
+
+	cfg.Verify = "size"
+	hashPassCount.Store(0)
+	out = runXetCacheDownload(cfg, xetTestTransport(&fakeXetDriver{payload: payload}))
+	if out.err != nil {
+		t.Fatalf("size-mode resume: %v", out.err)
+	}
+	if got := hashPassCount.Load(); got != 1 {
+		t.Fatalf("size-mode resume of a pending Xet record performed %d full-file proofs, want exactly 1", got)
+	}
+	assertExactFile(t, repo.BlobPath(sha), payload)
+	assertXetCacheLinks(t, cacheDir)
+	assertXetPairGone(t, repo.IncompletePath(sha))
+}
+
+// A resumed pending record whose payload no longer matches the known digest is
+// proven again in size mode, and a mismatch never publishes.
+func TestDownloadXetPendingRecordMismatchNeverPublishes(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	corrupt := append([]byte(nil), payload...)
+	corrupt[0] ^= 0xFF
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+
+	cfg.Verify = "sha256"
+	out := runXetCacheDownload(cfg, xetTestTransport(&fakeXetDriver{payload: corrupt, order: []int{0}, stopAfter: 1}))
+	if out.err == nil || !errors.Is(out.err, errSimulatedXetStop) {
+		t.Fatalf("first Download error = %v, want the simulated stop", out.err)
+	}
+	if record := readXetRecord(t, repo.IncompletePath(sha)); !record.ProofPending {
+		t.Fatal("an interrupted Xet transfer left no durable ProofPending flag")
+	}
+
+	cfg.Verify = "size"
+	out = runXetCacheDownload(cfg, xetTestTransport(&fakeXetDriver{payload: corrupt}))
+	if out.err == nil || !strings.Contains(out.err.Error(), "sha256 verify failed") {
+		t.Fatalf("size-mode resume error = %v, want the forced known-digest mismatch", out.err)
+	}
+	assertNoXetPublication(t, cacheDir, repo, sha)
+}
+
+// The finalizing phase is emitted exactly once for a Xet transfer, before the
+// potentially long hash proof, and never again after publication.
+func TestDownloadXetFinalizingPrecedesProofExactlyOnce(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+	cfg.Verify = "sha256"
+	cfg.xet = xetTestTransport(&fakeXetDriver{payload: payload})
+	hashPassCount.Store(0)
+
+	var events []string
+	finalizing := 0
+	hashAtFinalizing := int64(-1)
+	err := Download(context.Background(), Job{Repo: "owner/model", Revision: "main"}, cfg, func(ev ProgressEvent) {
+		events = append(events, ev.Event)
+		if ev.Event == "file_finalizing" {
+			finalizing++
+			hashAtFinalizing = hashPassCount.Load()
+		}
+	})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if finalizing != 1 {
+		t.Fatalf("file_finalizing events = %d, want exactly 1 (%v)", finalizing, events)
+	}
+	if hashAtFinalizing != 0 {
+		t.Fatalf("hash passes already at %d when file_finalizing was emitted; it must precede the proof", hashAtFinalizing)
+	}
+	if got := hashPassCount.Load(); got != 1 {
+		t.Fatalf("full-file hash passes = %d, want exactly one pre-publication proof", got)
+	}
+	finalizingAt, doneAt := slices.Index(events, "file_finalizing"), slices.Index(events, "file_done")
+	if finalizingAt < 0 || doneAt < 0 || finalizingAt > doneAt {
+		t.Fatalf("event order = %v, want file_finalizing before file_done", events)
+	}
+}

@@ -232,6 +232,11 @@ type xetCheckpointOpts struct {
 	Meta         string
 	Commit       string
 	CommitPinned bool
+	// ProofRequired is the current selection's known-digest proof requirement.
+	// The claim persists it into a fresh record, or ORs it into a resumed one,
+	// before the driver runs: a crash mid-transfer must not leave all-Done
+	// units that a later size-mode run could publish without the proof.
+	ProofRequired bool
 	// Concurrency sizes a fresh unit layout only. A resumed layout is the
 	// persisted work contract and is never re-partitioned.
 	Concurrency int
@@ -341,6 +346,10 @@ func (c *xetCheckpoint) claim(currentFence string) (resumed bool, err error) {
 	raw, rerr := os.ReadFile(c.opts.Meta)
 	if errors.Is(rerr, os.ErrNotExist) {
 		meta := c.newMeta()
+		// Persist the proof gate with the fresh claim, before any transfer
+		// byte: mirroring the HTTP claim, a crash mid-transfer then cannot
+		// leave all-Done units that a later size-mode run publishes unproven.
+		meta.ProofPending = c.opts.ProofRequired
 		meta.XetUnits = buildRangeLayout(c.it.Size, c.opts.Concurrency)
 		if _, retry, err := createStagingClaim(c.opts.Meta, meta); err != nil {
 			return false, err
@@ -354,6 +363,7 @@ func (c *xetCheckpoint) claim(currentFence string) (resumed bool, err error) {
 		c.mu.Lock()
 		c.layout = layout
 		c.startedAt = meta.StartedAt
+		c.proofPending = meta.ProofPending
 		c.mu.Unlock()
 		return false, nil
 	}
@@ -388,7 +398,9 @@ func (c *xetCheckpoint) claim(currentFence string) (resumed bool, err error) {
 	take := c.newMeta()
 	take.StartedAt = meta.StartedAt
 	take.XetUnits = append([]RangeProgress(nil), layout.units...)
-	take.ProofPending = meta.ProofPending
+	// A resumed pending flag is never dropped, and the current selection's
+	// requirement is added before the driver runs (see xetCheckpointOpts).
+	take.ProofPending = meta.ProofPending || c.opts.ProofRequired
 	if err := writeStagingMetaFile(c.opts.Meta, &take); err != nil {
 		return false, err
 	}
@@ -599,19 +611,13 @@ func (c *xetCheckpoint) close() error {
 }
 
 // requiresPrePublicationProof applies the shared known-digest rule to the Xet
-// pair: sha256/etag, an unpinned identity, or a resumed ProofPending record
-// require one full-file proof before publication. Verify="none" explicitly
-// opts out. The Xet file identity is never a substitute for the SHA-256.
+// pair: sha256/etag, an unpinned identity, or a ProofPending record require one
+// full-file proof before publication. Verify="none" explicitly opts out. The
+// Xet file identity is never a substitute for the SHA-256.
 func (c *xetCheckpoint) requiresPrePublicationProof(cfg Settings) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.it.SHA256 == "" || cfg.Verify == "none" {
-		return false
-	}
-	if !c.opts.CommitPinned {
-		return true
-	}
-	return cfg.Verify == "sha256" || cfg.Verify == "etag" || c.proofPending
+	return requiresKnownDigestProof(c.it, cfg, c.opts.CommitPinned, c.proofPending)
 }
 
 // setProofPending durably marks the record before a known-digest proof starts,

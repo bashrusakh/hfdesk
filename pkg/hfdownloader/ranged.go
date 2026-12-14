@@ -55,6 +55,25 @@ var (
 // takes the metadata gate and preserves live or unproven records; cleanup is
 // best-effort and skipped removals are logged.
 func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobDomain) {
+	removeStagingArtifactsIf(staging, metaPath, nil, domains...)
+}
+
+// removeXetStagingIfOwned is the Xet-only form of the same claim-checked
+// cleanup: a preserved Xet pair is removed only when its record is proven
+// owned (the exact current fence or independent self/death evidence) and keeps
+// its diagnostic otherwise. The caller holds the destination domain.
+func removeXetStagingIfOwned(staging, metaPath string, domain *blobDomain) {
+	var domains []*blobDomain
+	if domain != nil {
+		domains = []*blobDomain{domain}
+	}
+	removeStagingArtifactsIf(staging, metaPath, isXetStagingMeta, domains...)
+}
+
+// removeStagingArtifactsIf is the shared claim-checked cleanup core. only
+// optionally restricts removal to one record family; the ownership decision is
+// always re-read under the metadata gate.
+func removeStagingArtifactsIf(staging, metaPath string, only func(*IncompleteMeta) bool, domains ...*blobDomain) {
 	if stagingArtifactsAbsent(staging, metaPath) {
 		return
 	}
@@ -68,21 +87,29 @@ func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobD
 	meta, err := readStagingMeta(metaPath)
 	switch {
 	case err == nil:
-		if isXetStagingMeta(meta) {
-			// Another transport's resume state in the same logical pair is
-			// preserved; this cleanup surface only owns HTTP artifacts.
-			log.Printf("warning: skip cleanup of staging file %s: it holds Xet resume state", staging)
+		if only != nil && !only(meta) {
 			return
 		}
 		var fence string
-		if len(domains) > 0 {
+		if len(domains) > 0 && domains[0] != nil {
 			fence = domains[0].ownershipFenceProof()
 		}
 		if !stagingMetaOwnershipProven(meta, fence) {
-			log.Printf("warning: skip cleanup of staging file %s: a live claim remains", staging)
+			if isXetStagingMeta(meta) {
+				// Another transport's resume state in the same logical pair is
+				// preserved while its owner is neither proven ours nor dead.
+				log.Printf("warning: skip cleanup of staging file %s: it holds Xet resume state", staging)
+			} else {
+				log.Printf("warning: skip cleanup of staging file %s: a live claim remains", staging)
+			}
 			return
 		}
 	case errors.Is(err, os.ErrNotExist):
+		if only != nil {
+			// A family-restricted cleanup has no record to prove the family;
+			// the general cleanup owns a recordless pair.
+			return
+		}
 	default:
 		// An unreadable record cannot establish that its writer is dead.
 		log.Printf("warning: skip cleanup of staging file %s: ownership record is unreadable", staging)
@@ -941,18 +968,26 @@ func (d *stagingDownload) closeOut() error {
 	return nil
 }
 
-// requiresPrePublicationProof checks a known digest for sha256/etag, pending
-// proof, or unpinned identity; Verify="none" explicitly opts out.
-func (d *stagingDownload) requiresPrePublicationProof() bool {
-	if d.it.SHA256 == "" || d.cfg.Verify == "none" {
+// requiresKnownDigestProof is the ONE known-digest proof rule both transports
+// apply, at claim time and before publication: a known digest is proven for
+// sha256/etag, for an unpinned identity, or when a durable record still carries
+// the pending flag; Verify="none" explicitly opts out.
+func requiresKnownDigestProof(it PlanItem, cfg Settings, commitPinned, proofPending bool) bool {
+	if it.SHA256 == "" || cfg.Verify == "none" {
 		return false
 	}
-	if !d.commitPinned {
+	if !commitPinned {
 		// An unresolved revision is not immutable; prove its known digest even in size
 		// mode. Pinned size-mode transfers retain the no-reread normal path.
 		return true
 	}
-	return d.cfg.Verify == "sha256" || d.cfg.Verify == "etag" || d.proofPending
+	return cfg.Verify == "sha256" || cfg.Verify == "etag" || proofPending
+}
+
+// requiresPrePublicationProof checks a known digest for sha256/etag, pending
+// proof, or unpinned identity; Verify="none" explicitly opts out.
+func (d *stagingDownload) requiresPrePublicationProof() bool {
+	return requiresKnownDigestProof(d.it, d.cfg, d.commitPinned, d.proofPending)
 }
 
 // poisonStagingLocked requires the domain, metadata gate, and an owned-record
