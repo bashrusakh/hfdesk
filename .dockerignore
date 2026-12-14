@@ -8,3 +8,6 @@ packaging
 *.rpm
 *.deb
 *.tar.gz
+
+.ci-cache/
+.ci-go-cache/
