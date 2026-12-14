@@ -20,9 +20,9 @@ import (
 // compatible helper. Nothing here leaks into PlanItem, Job, the API or the UI,
 // and no Hub token, Xet header or CAS credential is exported.
 //
-// The native helper, its protocol, the reconstruction/CAS session, the resume
-// record and the Go sidecar client are deliberately NOT implemented here; this
-// package only defines the boundary they will plug into.
+// The native helper and its reconstruction/CAS session live in a separate
+// binary and process; this package owns the boundary, the typed resume record
+// and the Go sidecar client (xet_resume.go and xet_client.go).
 
 const (
 	// xetFileInfoAccept asks the resolve endpoint for the direct 200

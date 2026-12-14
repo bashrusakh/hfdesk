@@ -1,0 +1,1431 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+// The native Xet helper's control plane: one JSON object per line over the
+// helper's private stdin/stdout, never payload bytes. This file is the Go side
+// of the versioned protocol: it owns the process, the bounded framing, the
+// transfer assignment and the lifecycle. The Rust helper is the other side;
+// the CAS session and the reconstruction stay there.
+//
+// The helper speaks first (hello), the client answers with exactly one
+// handshake, and only then may transfers start. A missing or incompatible
+// protocol version is a typed CAPABILITY miss so the existing selection can
+// fall back to HTTP; every other violation of the stream is a classified
+// error, never a silent continue. Auth values travel only inside the framed
+// start_transfer message: no error, log record or captured stderr text ever
+// carries them.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// xetControlProtocolVersion is the only control-protocol version this
+	// client speaks. The helper announces its own in hello before anything
+	// else; the client handshake repeats it.
+	xetControlProtocolVersion = 1
+
+	// Wire bounds, mirroring the helper's protocol module. The line bound is
+	// the framing limit of one JSON message without its terminator.
+	xetControlMaxLineBytes   = 64 * 1024
+	xetControlMaxTransferID  = 128
+	xetControlMaxFileID      = 256
+	xetControlMaxStagingPath = 4096
+	xetControlMaxCASURL      = 2048
+	xetControlMaxAuthToken   = 16 * 1024
+
+	// Lifecycle bounds. Every wait in this file is bounded by one of them (or
+	// by the caller's context); none of them is a promise that the peer is
+	// healthy, only that HFDesk keeps running.
+	xetDefaultHandshakeTimeout = 10 * time.Second
+	xetDefaultCancelTimeout    = 5 * time.Second
+	xetDefaultShutdownTimeout  = 5 * time.Second
+	xetDefaultKillTimeout      = 5 * time.Second
+	xetDefaultWriteTimeout     = 10 * time.Second
+	xetDefaultStderrLimit      = 4 * 1024
+
+	// xetRedactedText replaces every auth value that would otherwise reach a
+	// diagnostic surface.
+	xetRedactedText = "[redacted]"
+)
+
+// xetAuthDescriptor is the CAS session descriptor for one helper transfer.
+// Its fields are unexported and its formatting methods are redacted: only the
+// JSON sent over the private control pipe carries the values.
+type xetAuthDescriptor struct {
+	casURL    string
+	token     string
+	expiresAt int64 // Unix seconds
+}
+
+// valid bounds the descriptor's shape without deciding Go's auth policy: the
+// helper owns whether the CAS session is actually usable.
+func (a xetAuthDescriptor) valid() bool {
+	if a.casURL == "" || a.token == "" || a.expiresAt <= 0 {
+		return false
+	}
+	if len(a.casURL) > xetControlMaxCASURL || len(a.token) > xetControlMaxAuthToken {
+		return false
+	}
+	for _, r := range a.token {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return validXetCASURL(a.casURL)
+}
+
+// validXetCASURL mirrors the helper's CAS URL shape: bounded http(s) - or the
+// filesystem local:// endpoint - without whitespace or control bytes.
+func validXetCASURL(value string) bool {
+	if value == "" || len(value) > xetControlMaxCASURL {
+		return false
+	}
+	for _, r := range value {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") {
+		return true
+	}
+	return strings.HasPrefix(value, "local://") && len(value) > len("local://")
+}
+
+func (a xetAuthDescriptor) String() string   { return "xet CAS auth " + xetRedactedText }
+func (a xetAuthDescriptor) GoString() string { return a.String() }
+
+// xetWireAuth is the auth object of start_transfer. It must be serializable,
+// so the values live in exported fields; every formatting method is redacted
+// instead.
+type xetWireAuth struct {
+	CASURL      string `json:"cas_url"`
+	AccessToken string `json:"access_token"`
+	ExpiresAt   int64  `json:"expires_at"`
+}
+
+func (a xetWireAuth) String() string   { return "xet CAS auth " + xetRedactedText }
+func (a xetWireAuth) GoString() string { return a.String() }
+
+// Client-to-helper wire messages. They carry control data only.
+type xetWireHandshake struct {
+	Type          string `json:"type"`
+	Protocol      int    `json:"protocol"`
+	ClientVersion string `json:"client_version,omitempty"`
+}
+
+type xetWireUnit struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+}
+
+type xetWireStartTransfer struct {
+	Type        string        `json:"type"`
+	TransferID  string        `json:"transfer_id"`
+	XetFileID   string        `json:"xet_file_id"`
+	Size        int64         `json:"size"`
+	Units       []xetWireUnit `json:"units"`
+	StagingPath string        `json:"staging_path"`
+	Auth        xetWireAuth   `json:"auth"`
+}
+
+type xetWireCancel struct {
+	Type       string `json:"type"`
+	TransferID string `json:"transfer_id"`
+}
+
+type xetWireShutdown struct {
+	Type string `json:"type"`
+}
+
+// xetHelperMessage is the union of helper-to-client messages. Pointer fields
+// distinguish an absent required value from a zero one; unknown fields are
+// ignored so a same-version helper may add diagnostics.
+type xetHelperMessage struct {
+	Type          string `json:"type"`
+	Protocol      *int   `json:"protocol"`
+	HelperVersion string `json:"helper_version"`
+	HFXetVersion  string `json:"hf_xet_version"`
+	TransferID    string `json:"transfer_id"`
+	Start         *int64 `json:"start"`
+	End           *int64 `json:"end"`
+	Class         string `json:"class"`
+	Fatal         bool   `json:"fatal"`
+}
+
+// parseXetHelperMessage decodes one framed line. The line itself is never
+// echoed: a malformed message is reported by a fixed classification.
+func parseXetHelperMessage(line []byte) (xetHelperMessage, error) {
+	var msg xetHelperMessage
+	if len(line) == 0 {
+		return msg, newXetProtocolError("empty helper message")
+	}
+	if err := json.Unmarshal(line, &msg); err != nil {
+		return msg, newXetProtocolError("helper message is not valid JSON")
+	}
+	return msg, nil
+}
+
+var (
+	// errXetHelperUnavailable means the helper cannot be started (no
+	// executable at the explicit path, or the platform refused it). It is a
+	// capability miss, not a hard failure.
+	errXetHelperUnavailable = errors.New("xet helper is unavailable")
+
+	// errXetHelperIncompatible is the typed CAPABILITY miss of a missing or
+	// incompatible control-protocol version. Selection falls back to HTTP;
+	// the client never continues silently.
+	errXetHelperIncompatible = errors.New("xet helper control protocol is incompatible")
+
+	// errXetHelperProtocol is the base of every classified control-stream
+	// violation: malformed or oversized messages, truncated input, unexpected
+	// message order, invalid unit reports.
+	errXetHelperProtocol = errors.New("xet helper protocol violation")
+
+	// errXetHelperExited is the base of a helper process that ended while the
+	// client still needed it.
+	errXetHelperExited = errors.New("xet helper process ended")
+
+	// errXetHelperReported is the base of an error the helper itself
+	// classified for a transfer.
+	errXetHelperReported = errors.New("xet helper reported an error")
+
+	// errXetHelperClosed means the client was closed.
+	errXetHelperClosed = errors.New("xet helper client is closed")
+)
+
+// xetProtocolError is one classified violation. Its detail is a fixed
+// description written by this file, never the offending line.
+type xetProtocolError struct{ detail string }
+
+func newXetProtocolError(detail string) error { return &xetProtocolError{detail: detail} }
+
+func (e *xetProtocolError) Error() string {
+	return errXetHelperProtocol.Error() + ": " + e.detail
+}
+
+func (e *xetProtocolError) Unwrap() error { return errXetHelperProtocol }
+
+// xetHelperExitError reports an ended helper. Status is a short fixed phrase or
+// an exit code; the peer's raw output is never part of it.
+type xetHelperExitError struct{ status string }
+
+func (e *xetHelperExitError) Error() string {
+	return errXetHelperExited.Error() + ": " + e.status
+}
+
+func (e *xetHelperExitError) Unwrap() error { return errXetHelperExited }
+
+// xetExitStatus summarizes a wait error without quoting helper output.
+func xetExitStatus(err error) string {
+	if err == nil {
+		return "clean exit"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if code := exitErr.ExitCode(); code >= 0 {
+			return fmt.Sprintf("exit code %d", code)
+		}
+		return "terminated by a signal"
+	}
+	return "wait failed"
+}
+
+// xetHelperError is a classified error reported by the helper for one
+// transfer. The class is sanitized to the fixed vocabulary shape.
+type xetHelperError struct {
+	class string
+	fatal bool
+}
+
+func (e *xetHelperError) Error() string {
+	level := "transfer"
+	if e.fatal {
+		level = "fatal"
+	}
+	return fmt.Sprintf("%s: %s %s error", errXetHelperReported.Error(), level, e.class)
+}
+
+func (e *xetHelperError) Unwrap() error { return errXetHelperReported }
+
+// xetSafeErrorClass keeps only a bounded lowercase identifier from the peer.
+// Anything else becomes "unknown", so arbitrary helper text cannot smuggle a
+// secret or terminal escape into an error.
+func xetSafeErrorClass(class string) string {
+	if class == "" || len(class) > 32 {
+		return "unknown"
+	}
+	for _, b := range []byte(class) {
+		if (b < 'a' || b > 'z') && b != '_' {
+			return "unknown"
+		}
+	}
+	return class
+}
+
+// xetHelperClientOptions configures one helper process.
+type xetHelperClientOptions struct {
+	// Executable is the explicit helper path. It must be absolute: this layer
+	// never searches PATH.
+	Executable string
+	// ClientVersion is optional diagnostic text sent in the handshake.
+	ClientVersion string
+	// Auth is the CAS session descriptor sent with every transfer.
+	Auth xetAuthDescriptor
+	// Env is appended to the inherited environment of the helper process.
+	// Tests use it to select a fake helper; nothing secret belongs here.
+	Env []string
+
+	HandshakeTimeout time.Duration
+	CancelTimeout    time.Duration
+	ShutdownTimeout  time.Duration
+	KillTimeout      time.Duration
+	WriteTimeout     time.Duration
+	// MaxLineBytes bounds one control line in both directions.
+	MaxLineBytes int
+	// StderrLimit bounds the redacted stderr capture.
+	StderrLimit int
+}
+
+// secrets lists the values the stderr capture must never expose.
+func (o xetHelperClientOptions) secrets() []string {
+	var out []string
+	if o.Auth.token != "" {
+		out = append(out, o.Auth.token, "Bearer "+o.Auth.token)
+	}
+	if o.Auth.casURL != "" {
+		out = append(out, o.Auth.casURL)
+	}
+	return out
+}
+
+// xetTransferEventKind is one unit report or the transfer's terminal outcome.
+type xetTransferEventKind int
+
+const (
+	xetEventUnit xetTransferEventKind = iota
+	xetEventSuccess
+	xetEventFailure
+)
+
+type xetTransferEvent struct {
+	kind xetTransferEventKind
+	unit xetUnit
+	err  error
+}
+
+// xetTransferState is one active assignment. assigned/completed are guarded by
+// the client mutex; events is a bounded queue read by the Transfer caller.
+type xetTransferState struct {
+	id        string
+	fileID    string
+	staging   string
+	size      int64
+	units     []xetUnit
+	assigned  map[xetUnit]bool
+	completed map[xetUnit]bool
+	finished  bool
+	events    chan xetTransferEvent
+}
+
+// xetHelperProcess owns one helper process and its three pipes. The wait
+// goroutine is the only reaper; readerDone/stderrDone are closed by the two
+// pipe goroutines started around it.
+type xetHelperProcess struct {
+	cmd    *exec.Cmd
+	stdin  *os.File
+	stdout *os.File
+	stderr *os.File
+
+	writeMu     sync.Mutex
+	closedStdin bool
+
+	waitDone   chan struct{}
+	waitErr    error // written before waitDone is closed
+	readerDone chan struct{}
+	stderrDone chan struct{}
+	stderrSink *xetRedactedSink
+}
+
+// spawnXetHelper starts the explicit executable with private pipes. It never
+// searches PATH and never lets a child inherit the terminal: stdin/stdout are
+// the control stream and stderr is captured (bounded, redacted).
+func spawnXetHelper(executable string, env []string, stderrLimit int, secrets []string, onExit func(error)) (*xetHelperProcess, error) {
+	if err := validateXetHelperExecutable(executable); err != nil {
+		return nil, err
+	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("xet helper: create the stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return nil, fmt.Errorf("xet helper: create the stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, fmt.Errorf("xet helper: create the stderr pipe: %w", err)
+	}
+
+	cmd := exec.Command(executable)
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	p := &xetHelperProcess{
+		cmd:        cmd,
+		stdin:      stdinW,
+		stdout:     stdoutR,
+		stderr:     stderrR,
+		waitDone:   make(chan struct{}),
+		readerDone: make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		stderrSink: newXetRedactedSink(stderrLimit, secrets),
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		return nil, fmt.Errorf("xet helper: start %s: %w", executable, err)
+	}
+	// The child owns these ends now; the parent keeps only the other side.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	go func() {
+		waitErr := cmd.Wait()
+		p.waitErr = waitErr
+		if onExit != nil {
+			onExit(waitErr)
+		}
+		close(p.waitDone)
+	}()
+	go func() {
+		defer close(p.stderrDone)
+		_, _ = io.CopyBuffer(p.stderrSink, p.stderr, make([]byte, 4096))
+	}()
+	return p, nil
+}
+
+// validateXetHelperExecutable enforces the explicit-path rule: an absolute,
+// NUL-free path to an existing regular file. A missing file is classified as
+// unavailable so the probe can fall back to HTTP.
+func validateXetHelperExecutable(path string) error {
+	if path == "" {
+		return errors.New("xet helper executable path is empty")
+	}
+	if strings.ContainsRune(path, 0) {
+		return errors.New("xet helper executable path contains a NUL byte")
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("xet helper executable %q is not an absolute path: this layer never searches PATH", path)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errXetHelperUnavailable, path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("xet helper executable %s is not a regular file", path)
+	}
+	return nil
+}
+
+// writeLine writes one framed line under the write lock, with a bounded write
+// deadline where the platform supports one.
+func (p *xetHelperProcess) writeLine(line []byte, timeout time.Duration) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.closedStdin {
+		return errXetHelperClosed
+	}
+	if timeout > 0 {
+		_ = p.stdin.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	_, err := p.stdin.Write(line)
+	_ = p.stdin.SetWriteDeadline(time.Time{})
+	return err
+}
+
+// closeStdin closes the helper's input exactly once. Closing it is also a
+// shutdown request: the helper treats EOF like an explicit shutdown.
+func (p *xetHelperProcess) closeStdin() {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.closedStdin {
+		return
+	}
+	p.closedStdin = true
+	_ = p.stdin.Close()
+}
+
+func (p *xetHelperProcess) kill() {
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+}
+
+// finish joins the reaper and the two pipe goroutines, killing the helper and
+// closing the read ends if a peer or a grandchild keeps them open. It always
+// returns.
+func (p *xetHelperProcess) finish(timeout time.Duration) {
+	wait := func(ch chan struct{}) bool {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			return true
+		case <-timer.C:
+			return false
+		}
+	}
+	if !wait(p.waitDone) {
+		p.kill()
+		wait(p.waitDone)
+	}
+	if !wait(p.readerDone) {
+		_ = p.stdout.Close()
+		wait(p.readerDone)
+	}
+	if !wait(p.stderrDone) {
+		_ = p.stderr.Close()
+		wait(p.stderrDone)
+	}
+	_ = p.stdout.Close()
+	_ = p.stderr.Close()
+	p.stderrSink.finish()
+}
+
+// xetHelperClient is the Go sidecar client for one helper process. It
+// implements xetTransferDriver, so the existing checkpoint engine and the
+// existing Settings.xet injection can drive it.
+type xetHelperClient struct {
+	opts xetHelperClientOptions
+
+	// startMu serializes the one spawn-and-handshake attempt.
+	startMu  sync.Mutex
+	started  bool
+	startErr error
+
+	// mu guards the process handle, the transfer table, the handshake stage
+	// and the session state.
+	mu             sync.Mutex
+	proc           *xetHelperProcess
+	transfers      map[string]*xetTransferState
+	handshakeStage int // 0: await hello, 1: await handshake_ok, 2: ready
+	sessionErr     error
+	closing        bool
+
+	sessionOnce sync.Once
+	sessionDone chan struct{}
+	handshakeCh chan xetHelperMessage
+
+	nextTransferID atomic.Uint64
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// newXetHelperClient validates the static configuration. The executable path
+// is validated when the process is started, so an absent helper stays a
+// capability miss.
+func newXetHelperClient(opts xetHelperClientOptions) (*xetHelperClient, error) {
+	if !opts.Auth.valid() {
+		return nil, errors.New("xet helper client: the CAS auth descriptor is incomplete or invalid")
+	}
+	if opts.MaxLineBytes == 0 {
+		opts.MaxLineBytes = xetControlMaxLineBytes
+	}
+	if opts.MaxLineBytes < 64 {
+		return nil, errors.New("xet helper client: the line bound is too small to frame a control message")
+	}
+	if opts.StderrLimit <= 0 {
+		opts.StderrLimit = xetDefaultStderrLimit
+	}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = xetDefaultHandshakeTimeout
+	}
+	if opts.CancelTimeout <= 0 {
+		opts.CancelTimeout = xetDefaultCancelTimeout
+	}
+	if opts.ShutdownTimeout <= 0 {
+		opts.ShutdownTimeout = xetDefaultShutdownTimeout
+	}
+	if opts.KillTimeout <= 0 {
+		opts.KillTimeout = xetDefaultKillTimeout
+	}
+	if opts.WriteTimeout <= 0 {
+		opts.WriteTimeout = xetDefaultWriteTimeout
+	}
+	return &xetHelperClient{
+		opts:        opts,
+		transfers:   make(map[string]*xetTransferState),
+		sessionDone: make(chan struct{}),
+		handshakeCh: make(chan xetHelperMessage, 2),
+	}, nil
+}
+
+// probe reports the helper capability for the existing selection rule. An
+// incompatible or missing protocol is a capability miss with no error; every
+// other failure stays an error and is never masked by an HTTP fallback.
+func (c *xetHelperClient) probe(ctx context.Context) (xetHelperCapability, error) {
+	err := c.start(ctx)
+	switch {
+	case err == nil:
+		return xetHelperCompatible, nil
+	case errors.Is(err, errXetHelperIncompatible):
+		return xetHelperIncompatible, nil
+	case errors.Is(err, errXetHelperUnavailable), errors.Is(err, os.ErrNotExist):
+		return xetHelperUnavailable, nil
+	default:
+		return xetHelperUnavailable, err
+	}
+}
+
+// start spawns the helper and completes the version handshake exactly once.
+// A failed attempt is sticky: the process is gone and a later transfer must
+// not silently continue.
+func (c *xetHelperClient) start(ctx context.Context) error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	if c.started {
+		return c.startErr
+	}
+	c.started = true
+	c.startErr = c.spawnAndHandshake(ctx)
+	return c.startErr
+}
+
+func (c *xetHelperClient) spawnAndHandshake(ctx context.Context) error {
+	select {
+	case <-c.sessionDone:
+		return c.sessionFailure()
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := spawnXetHelper(c.opts.Executable, c.opts.Env, c.opts.StderrLimit, c.opts.secrets(), c.processExited)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.proc = p
+	c.mu.Unlock()
+	go c.readLoop(p)
+
+	if err := c.handshake(ctx); err != nil {
+		c.stopProcess(p)
+		return err
+	}
+	return nil
+}
+
+// handshake waits for hello, answers with the client handshake and requires
+// handshake_ok, all under the explicit handshake timeout.
+func (c *xetHelperClient) handshake(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, c.opts.HandshakeTimeout)
+	defer cancel()
+
+	hello, err := c.nextHandshakeMessage(ctx)
+	if err != nil {
+		return c.handshakeError(parent, err)
+	}
+	if hello.Protocol == nil || *hello.Protocol != xetControlProtocolVersion {
+		c.failSession(errXetHelperIncompatible)
+		return errXetHelperIncompatible
+	}
+	if err := c.sendMessage(xetWireHandshake{
+		Type:          "handshake",
+		Protocol:      xetControlProtocolVersion,
+		ClientVersion: c.opts.ClientVersion,
+	}); err != nil {
+		return err
+	}
+	reply, err := c.nextHandshakeMessage(ctx)
+	if err != nil {
+		return c.handshakeError(parent, err)
+	}
+	if reply.Protocol == nil || *reply.Protocol != xetControlProtocolVersion {
+		err := newXetProtocolError("handshake_ok carries a different protocol version")
+		c.failSession(err)
+		return err
+	}
+	return nil
+}
+
+// handshakeError preserves caller cancellation but turns the internal
+// handshake deadline into a classified error.
+func (c *xetHelperClient) handshakeError(parent context.Context, err error) error {
+	if perr := parent.Err(); perr != nil {
+		return perr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return newXetProtocolError("handshake timed out")
+	}
+	return err
+}
+
+func (c *xetHelperClient) nextHandshakeMessage(ctx context.Context) (xetHelperMessage, error) {
+	select {
+	case msg := <-c.handshakeCh:
+		return msg, nil
+	case <-c.sessionDone:
+		return xetHelperMessage{}, c.sessionFailure()
+	case <-ctx.Done():
+		return xetHelperMessage{}, ctx.Err()
+	}
+}
+
+// readLoop owns the helper's stdout for the process lifetime: bounded framing,
+// strict message routing and a classified failure instead of a silent stop.
+func (c *xetHelperClient) readLoop(p *xetHelperProcess) {
+	defer close(p.readerDone)
+	r := bufio.NewReaderSize(p.stdout, c.opts.MaxLineBytes+2)
+	for {
+		line, err := readXetHelperLine(r, c.opts.MaxLineBytes)
+		switch {
+		case err == nil:
+		case errors.Is(err, io.EOF):
+			c.controlStreamEnded()
+			return
+		case errors.Is(err, errXetLineTruncated):
+			c.failProtocol(newXetProtocolError("truncated helper message at end of stream"))
+			return
+		case errors.Is(err, errXetLineOversize):
+			c.failProtocol(newXetProtocolError("helper message exceeds the line limit"))
+			return
+		default:
+			c.failProtocol(newXetProtocolError("reading the helper control stream failed"))
+			return
+		}
+		msg, perr := parseXetHelperMessage(line)
+		if perr != nil {
+			c.failProtocol(perr)
+			return
+		}
+		if !c.routeHelperMessage(msg) {
+			return
+		}
+	}
+}
+
+var (
+	// errXetLineOversize is one line beyond the framing bound. The stream
+	// cannot be resynchronized safely, so reading stops.
+	errXetLineOversize = errors.New("xet control line is oversized")
+
+	// errXetLineTruncated is a final line without its terminator: the helper
+	// died mid-write and the message cannot be trusted.
+	errXetLineTruncated = errors.New("xet control line is truncated")
+)
+
+// readXetHelperLine reads one bounded line, accepting \n and stripping one
+// trailing \r. A line longer than max is rejected without resynchronizing.
+func readXetHelperLine(r *bufio.Reader, max int) ([]byte, error) {
+	line, err := r.ReadSlice('\n')
+	if err == nil {
+		line = line[:len(line)-1]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) > max {
+			return nil, errXetLineOversize
+		}
+		return line, nil
+	}
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return nil, errXetLineOversize
+	}
+	if errors.Is(err, io.EOF) {
+		if len(line) != 0 {
+			return nil, errXetLineTruncated
+		}
+		return nil, io.EOF
+	}
+	return nil, err
+}
+
+// controlStreamEnded classifies an unexpected EOF. During an orderly close the
+// stream is expected to end and no session failure is manufactured.
+func (c *xetHelperClient) controlStreamEnded() {
+	c.mu.Lock()
+	closing := c.closing
+	c.mu.Unlock()
+	if closing {
+		return
+	}
+	c.failSession(&xetHelperExitError{status: "control stream ended"})
+}
+
+// routeHelperMessage validates message order and dispatches one message. It
+// returns false when reading must stop.
+func (c *xetHelperClient) routeHelperMessage(msg xetHelperMessage) bool {
+	c.mu.Lock()
+	stage := c.handshakeStage
+	closing := c.closing
+	c.mu.Unlock()
+	if closing {
+		// Shutdown is in progress: drain quietly; teardown closes the pipes.
+		return true
+	}
+	if stage < 2 {
+		switch stage {
+		case 0:
+			if msg.Type == "error" && xetSafeErrorClass(msg.Class) == "version_mismatch" {
+				// The helper rejected our version before hello: a typed
+				// capability miss, never a silent continue.
+				c.failSession(errXetHelperIncompatible)
+				return false
+			}
+			if msg.Type != "hello" {
+				return c.failProtocol(newXetProtocolError("first helper message is not hello"))
+			}
+			if msg.Protocol == nil || *msg.Protocol != xetControlProtocolVersion {
+				// A typed capability miss: selection may fall back to HTTP.
+				c.failSession(errXetHelperIncompatible)
+				return false
+			}
+			c.mu.Lock()
+			c.handshakeStage = 1
+			c.mu.Unlock()
+			c.handshakeCh <- msg
+			return true
+		case 1:
+			if msg.Type == "error" && xetSafeErrorClass(msg.Class) == "version_mismatch" {
+				c.failSession(errXetHelperIncompatible)
+				return false
+			}
+			if msg.Type != "handshake_ok" {
+				return c.failProtocol(newXetProtocolError("helper did not accept the handshake"))
+			}
+			if msg.Protocol == nil || *msg.Protocol != xetControlProtocolVersion {
+				return c.failProtocol(newXetProtocolError("handshake_ok carries a different protocol version"))
+			}
+			c.mu.Lock()
+			c.handshakeStage = 2
+			c.mu.Unlock()
+			c.handshakeCh <- msg
+			return true
+		}
+	}
+	switch msg.Type {
+	case "completed_unit":
+		return c.routeCompletedUnit(msg)
+	case "success":
+		return c.routeSuccess(msg)
+	case "error":
+		return c.routeError(msg)
+	default:
+		return c.failProtocol(newXetProtocolError("unexpected helper message type"))
+	}
+}
+
+// routeCompletedUnit validates a unit report against the assignment before it
+// can reach the checkpoint callback: unknown transfer, unassigned range,
+// out-of-bounds range and duplicates are protocol violations.
+func (c *xetHelperClient) routeCompletedUnit(msg xetHelperMessage) bool {
+	if msg.TransferID == "" || msg.Start == nil || msg.End == nil {
+		return c.failProtocol(newXetProtocolError("completed_unit is missing its transfer or range"))
+	}
+	u := xetUnit{Start: *msg.Start, End: *msg.End}
+	c.mu.Lock()
+	t := c.transfers[msg.TransferID]
+	valid := false
+	if t != nil && !t.finished && t.assigned[u] && !t.completed[u] && u.validWithin(t.size) {
+		t.completed[u] = true
+		valid = true
+	}
+	c.mu.Unlock()
+	if t == nil {
+		return c.failProtocol(newXetProtocolError("completed_unit names an unknown transfer"))
+	}
+	if !valid {
+		return c.failProtocol(newXetProtocolError("completed_unit is unassigned, out of bounds or duplicated"))
+	}
+	select {
+	case t.events <- xetTransferEvent{kind: xetEventUnit, unit: u}:
+		return true
+	default:
+		return c.failProtocol(newXetProtocolError("completed_unit overflowed the transfer queue"))
+	}
+}
+
+// routeSuccess accepts a transfer success only for an active transfer whose
+// every assigned unit was already reported; the checkpoint still applies its
+// own exact-coverage gate to the durable record.
+func (c *xetHelperClient) routeSuccess(msg xetHelperMessage) bool {
+	if msg.TransferID == "" {
+		return c.failProtocol(newXetProtocolError("success is missing its transfer"))
+	}
+	c.mu.Lock()
+	t := c.transfers[msg.TransferID]
+	complete := t != nil && !t.finished && len(t.completed) == len(t.assigned)
+	if complete {
+		t.finished = true
+	}
+	c.mu.Unlock()
+	if t == nil {
+		return c.failProtocol(newXetProtocolError("success names an unknown transfer"))
+	}
+	if !complete {
+		return c.failProtocol(newXetProtocolError("success without exact unit coverage"))
+	}
+	select {
+	case t.events <- xetTransferEvent{kind: xetEventSuccess}:
+		return true
+	default:
+		return c.failProtocol(newXetProtocolError("success overflowed the transfer queue"))
+	}
+}
+
+// routeError delivers a classified failure to its transfer, or ends the
+// session for a fatal or untargeted report. A non-fatal report for a transfer
+// that already returned is a stale reply and is ignored.
+func (c *xetHelperClient) routeError(msg xetHelperMessage) bool {
+	class := xetSafeErrorClass(msg.Class)
+	if msg.TransferID == "" {
+		c.failSession(&xetHelperError{class: class, fatal: true})
+		return false
+	}
+	c.mu.Lock()
+	t := c.transfers[msg.TransferID]
+	if t != nil && !t.finished {
+		t.finished = true
+	} else {
+		t = nil
+	}
+	c.mu.Unlock()
+	if msg.Fatal {
+		err := &xetHelperError{class: class, fatal: true}
+		c.failSession(err)
+		return false
+	}
+	if t == nil {
+		return true
+	}
+	select {
+	case t.events <- xetTransferEvent{kind: xetEventFailure, err: &xetHelperError{class: class}}:
+		return true
+	default:
+		return c.failProtocol(newXetProtocolError("error overflowed the transfer queue"))
+	}
+}
+
+// failProtocol records a classified violation unless shutdown is already in
+// progress.
+func (c *xetHelperClient) failProtocol(err error) bool {
+	c.mu.Lock()
+	closing := c.closing
+	c.mu.Unlock()
+	if !closing {
+		c.failSession(err)
+	}
+	return false
+}
+
+// failSession records the first session failure, wakes every active transfer
+// and stops the helper. Later calls are no-ops.
+func (c *xetHelperClient) failSession(err error) {
+	if err == nil {
+		err = errXetHelperExited
+	}
+	c.sessionOnce.Do(func() {
+		c.mu.Lock()
+		if c.sessionErr == nil {
+			c.sessionErr = err
+		}
+		p := c.proc
+		c.mu.Unlock()
+		close(c.sessionDone)
+		if p != nil {
+			p.kill()
+		}
+	})
+}
+
+// signalSession wakes waiters without killing the helper; orderly shutdown
+// uses it before asking the helper to stop.
+func (c *xetHelperClient) signalSession(err error) {
+	c.sessionOnce.Do(func() {
+		c.mu.Lock()
+		if c.sessionErr == nil {
+			c.sessionErr = err
+		}
+		c.mu.Unlock()
+		close(c.sessionDone)
+	})
+}
+
+func (c *xetHelperClient) sessionFailure() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionErr != nil {
+		return c.sessionErr
+	}
+	return errXetHelperExited
+}
+
+// processExited is the wait goroutine's callback: an exit that was not part of
+// an orderly shutdown deterministically fails every active transfer.
+func (c *xetHelperClient) processExited(waitErr error) {
+	c.mu.Lock()
+	closing := c.closing
+	c.mu.Unlock()
+	if closing {
+		return
+	}
+	c.failSession(&xetHelperExitError{status: xetExitStatus(waitErr)})
+}
+
+// sendMessage frames and writes one client message. Encoding failures and
+// line-bound violations are classified; the caller's values are never quoted.
+func (c *xetHelperClient) sendMessage(message any) error {
+	line, err := json.Marshal(message)
+	if err != nil {
+		return errors.New("xet helper client: could not encode a control message")
+	}
+	if len(line) > c.opts.MaxLineBytes {
+		return newXetProtocolError("client control message exceeds the line limit")
+	}
+	c.mu.Lock()
+	p := c.proc
+	c.mu.Unlock()
+	if p == nil {
+		return errXetHelperUnavailable
+	}
+	if err := p.writeLine(append(line, '\n'), c.opts.WriteTimeout); err != nil {
+		if errors.Is(err, errXetHelperClosed) {
+			return errXetHelperClosed
+		}
+		xerr := &xetHelperExitError{status: "control write failed"}
+		c.failSession(xerr)
+		return xerr
+	}
+	return nil
+}
+
+// Transfer implements xetTransferDriver over the control protocol. Completed
+// units are handed to the caller's callback in order; the callback runs the
+// checkpoint's report path (payload sync, durable record, claim recheck). The
+// transfer succeeds only on the helper's success message, which the checkpoint
+// then revalidates against its durable layout.
+func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	if completed == nil {
+		return errors.New("xet helper client: no completed callback")
+	}
+	if err := c.start(ctx); err != nil {
+		return err
+	}
+	select {
+	case <-c.sessionDone:
+		return c.sessionFailure()
+	default:
+	}
+	t, err := c.newTransfer(req)
+	if err != nil {
+		return err
+	}
+	if err := c.sendStart(t); err != nil {
+		c.removeTransfer(t.id)
+		return err
+	}
+	defer c.removeTransfer(t.id)
+
+	for {
+		// Already-buffered protocol events win over a concurrently signalled
+		// session failure: a unit the helper reported before it died is still
+		// checkpointed, so a retry can reuse it.
+		select {
+		case ev := <-t.events:
+			if err := c.applyTransferEvent(t, ev, completed); err != nil || ev.kind != xetEventUnit {
+				return err
+			}
+			continue
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return c.cancelTransfer(t, ctx)
+		case <-c.sessionDone:
+			return c.sessionFailure()
+		case ev := <-t.events:
+			if err := c.applyTransferEvent(t, ev, completed); err != nil || ev.kind != xetEventUnit {
+				return err
+			}
+		}
+	}
+}
+
+// applyTransferEvent runs one queued event. A unit is handed to the caller's
+// checkpoint callback; a callback error means the transfer cannot succeed and
+// the helper transfer is stopped. A nil result for a terminal event ends the
+// transfer.
+func (c *xetHelperClient) applyTransferEvent(t *xetTransferState, ev xetTransferEvent, completed func(xetUnit) error) error {
+	switch ev.kind {
+	case xetEventUnit:
+		if err := completed(ev.unit); err != nil {
+			c.cancelTransferQuiet(t)
+			return err
+		}
+		return nil
+	case xetEventSuccess:
+		return nil
+	case xetEventFailure:
+		return ev.err
+	default:
+		return newXetProtocolError("unknown transfer event")
+	}
+}
+
+// newTransfer validates one assignment against the same shape the helper
+// enforces and registers it. It never includes the assignment in an error.
+func (c *xetHelperClient) newTransfer(req xetTransferRequest) (*xetTransferState, error) {
+	if req.Size <= 0 || req.Descriptor.size != req.Size {
+		return nil, errors.New("xet helper client: the transfer size is invalid")
+	}
+	if !validXetFileID(req.Descriptor.fileID) {
+		return nil, errors.New("xet helper client: the Xet file identity is invalid")
+	}
+	if !validXetStagingPath(req.Staging) {
+		return nil, errors.New("xet helper client: the staging path is not an absolute bounded path")
+	}
+	if len(req.Units) == 0 {
+		return nil, errors.New("xet helper client: the transfer has no assigned units")
+	}
+	var next int64
+	for _, u := range req.Units {
+		if !u.validWithin(req.Size) || u.Start < next {
+			return nil, errors.New("xet helper client: the assigned units are not ascending non-overlapping subranges")
+		}
+		next = u.End + 1
+	}
+	id := fmt.Sprintf("t-%d-%d", os.Getpid(), c.nextTransferID.Add(1))
+	t := &xetTransferState{
+		id:        id,
+		fileID:    req.Descriptor.fileID,
+		staging:   req.Staging,
+		size:      req.Size,
+		units:     append([]xetUnit(nil), req.Units...),
+		assigned:  make(map[xetUnit]bool, len(req.Units)),
+		completed: make(map[xetUnit]bool, len(req.Units)),
+		// One unit report per assigned unit plus one terminal message always
+		// fits; the reader rejects anything beyond the assignment first.
+		events: make(chan xetTransferEvent, len(req.Units)+2),
+	}
+	for _, u := range req.Units {
+		t.assigned[u] = true
+	}
+	c.mu.Lock()
+	c.transfers[id] = t
+	c.mu.Unlock()
+	return t, nil
+}
+
+func (c *xetHelperClient) removeTransfer(id string) {
+	c.mu.Lock()
+	delete(c.transfers, id)
+	c.mu.Unlock()
+}
+
+// sendStart assigns the transfer. Auth values are serialized only here.
+func (c *xetHelperClient) sendStart(t *xetTransferState) error {
+	wire := xetWireStartTransfer{
+		Type:        "start_transfer",
+		TransferID:  t.id,
+		XetFileID:   t.fileID,
+		Size:        t.size,
+		StagingPath: t.staging,
+		Auth: xetWireAuth{
+			CASURL:      c.opts.Auth.casURL,
+			AccessToken: c.opts.Auth.token,
+			ExpiresAt:   c.opts.Auth.expiresAt,
+		},
+	}
+	wire.Units = make([]xetWireUnit, len(t.units))
+	for i, u := range t.units {
+		wire.Units[i] = xetWireUnit{Start: u.Start, End: u.End}
+	}
+	return c.sendMessage(wire)
+}
+
+// cancelTransfer asks the helper to cancel, waits a bounded time for its
+// terminal acknowledgement and escalates to kill+reap on timeout. It returns
+// the caller's cancellation error either way.
+func (c *xetHelperClient) cancelTransfer(t *xetTransferState, ctx context.Context) error {
+	if err := c.sendMessage(xetWireCancel{Type: "cancel", TransferID: t.id}); err != nil {
+		c.escalate()
+		return ctx.Err()
+	}
+	timer := time.NewTimer(c.opts.CancelTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-t.events:
+			// A unit written before the cancel may still arrive; it is left
+			// uncheckpointed on purpose (the next run re-requests it). Only a
+			// terminal message acknowledges the cancellation.
+			if ev.kind == xetEventSuccess || ev.kind == xetEventFailure {
+				return ctx.Err()
+			}
+		case <-timer.C:
+			c.escalate()
+			return ctx.Err()
+		case <-c.sessionDone:
+			return ctx.Err()
+		}
+	}
+}
+
+// cancelTransferQuiet performs the same bounded cancellation without
+// overriding the caller's real error.
+func (c *xetHelperClient) cancelTransferQuiet(t *xetTransferState) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.opts.CancelTimeout)
+	defer cancel()
+	_ = c.cancelTransfer(t, ctx)
+}
+
+// escalate closes the helper's input, kills it and waits a bounded time for
+// the reaper. The wait goroutine remains the only reaper.
+func (c *xetHelperClient) escalate() {
+	c.mu.Lock()
+	p := c.proc
+	c.mu.Unlock()
+	if p == nil {
+		return
+	}
+	p.closeStdin()
+	p.kill()
+	select {
+	case <-p.waitDone:
+	case <-time.After(c.opts.KillTimeout):
+	}
+}
+
+// stopProcess tears down a process whose start failed.
+func (c *xetHelperClient) stopProcess(p *xetHelperProcess) {
+	p.closeStdin()
+	p.kill()
+	select {
+	case <-p.waitDone:
+	case <-time.After(c.opts.KillTimeout):
+	}
+	p.finish(c.opts.KillTimeout)
+}
+
+// Close performs an orderly shutdown: wake every transfer, send shutdown,
+// close stdin (EOF is an equivalent stop request), wait bounded, kill if
+// needed and always reap. It is idempotent.
+func (c *xetHelperClient) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closing = true
+		p := c.proc
+		c.mu.Unlock()
+		c.signalSession(errXetHelperClosed)
+		if p == nil {
+			return
+		}
+		_ = c.sendMessage(xetWireShutdown{Type: "shutdown"})
+		p.closeStdin()
+
+		timer := time.NewTimer(c.opts.ShutdownTimeout)
+		select {
+		case <-p.waitDone:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			p.kill()
+		case <-timer.C:
+			p.kill()
+		}
+		select {
+		case <-p.waitDone:
+		case <-time.After(c.opts.KillTimeout):
+		}
+		p.finish(c.opts.KillTimeout)
+	})
+	return c.closeErr
+}
+
+// stderrText returns the bounded, redacted helper stderr for diagnostics. It
+// never carries an auth value.
+func (c *xetHelperClient) stderrText() string {
+	c.mu.Lock()
+	p := c.proc
+	c.mu.Unlock()
+	if p == nil {
+		return ""
+	}
+	return p.stderrSink.String()
+}
+
+// validXetFileID mirrors the helper's identity bound: non-empty, bounded
+// printable ASCII.
+func validXetFileID(value string) bool {
+	if value == "" || len(value) > xetControlMaxFileID {
+		return false
+	}
+	for _, b := range []byte(value) {
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// validXetStagingPath mirrors the helper's path bound: absolute, bounded and
+// NUL-free. Admission and containment remain the caller's responsibility.
+func validXetStagingPath(value string) bool {
+	return value != "" &&
+		len(value) <= xetControlMaxStagingPath &&
+		!strings.ContainsRune(value, 0) &&
+		filepath.IsAbs(value)
+}
+
+// xetRedactedSink is a bounded stderr capture that never stores a complete
+// auth value. It keeps only the longest pending suffix that could still be a
+// prefix of a secret, so a secret split across writes is redacted too.
+type xetRedactedSink struct {
+	mu      sync.Mutex
+	secrets [][]byte
+	pending []byte
+	out     bytes.Buffer
+	limit   int
+	closed  bool
+}
+
+func newXetRedactedSink(limit int, secrets []string) *xetRedactedSink {
+	s := &xetRedactedSink{limit: limit}
+	for _, secret := range secrets {
+		if secret != "" {
+			s.secrets = append(s.secrets, []byte(secret))
+		}
+	}
+	return s
+}
+
+// Write always accepts the whole chunk: the capture is bounded by keeping at
+// most limit bytes, and the helper must never block on its stderr pipe.
+func (s *xetRedactedSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return len(p), nil
+	}
+	s.pending = append(s.pending, p...)
+	s.drain(false)
+	return len(p), nil
+}
+
+// String returns the captured text, redacting a still-pending partial secret.
+func (s *xetRedactedSink) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drain(false)
+	return s.out.String()
+}
+
+// finish flushes the capture at end of stream: an unmatched pending suffix can
+// only be a partial secret and is redacted rather than exposed.
+func (s *xetRedactedSink) finish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.drain(true)
+	s.closed = true
+	s.pending = nil
+}
+
+// drain emits only bytes that cannot be part of a secret. In final mode the
+// pending suffix is redacted as a whole.
+func (s *xetRedactedSink) drain(final bool) {
+	for {
+		matchAt, matchLen := -1, 0
+		for _, secret := range s.secrets {
+			if i := bytes.Index(s.pending, secret); i >= 0 && (matchAt < 0 || i < matchAt || (i == matchAt && len(secret) > matchLen)) {
+				matchAt, matchLen = i, len(secret)
+			}
+		}
+		if matchAt >= 0 {
+			s.emit(s.pending[:matchAt])
+			s.emit([]byte(xetRedactedText))
+			s.pending = s.pending[matchAt+matchLen:]
+			continue
+		}
+		if final {
+			if len(s.pending) > 0 {
+				s.emit([]byte(xetRedactedText))
+			}
+			s.pending = nil
+			return
+		}
+		// Keep the longest suffix that is a prefix of some secret.
+		keep := 0
+		for _, secret := range s.secrets {
+			max := len(secret) - 1
+			if max > len(s.pending) {
+				max = len(s.pending)
+			}
+			for l := max; l > keep; l-- {
+				if bytes.Equal(s.pending[len(s.pending)-l:], secret[:l]) {
+					keep = l
+					break
+				}
+			}
+		}
+		s.emit(s.pending[:len(s.pending)-keep])
+		if keep == 0 {
+			s.pending = s.pending[:0]
+		} else {
+			copy(s.pending, s.pending[len(s.pending)-keep:])
+			s.pending = s.pending[:keep]
+		}
+		return
+	}
+}
+
+func (s *xetRedactedSink) emit(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	room := s.limit - s.out.Len()
+	if room <= 0 {
+		return
+	}
+	if len(p) > room {
+		p = p[:room]
+	}
+	_, _ = s.out.Write(p)
+}
