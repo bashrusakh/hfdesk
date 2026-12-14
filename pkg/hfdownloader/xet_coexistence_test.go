@@ -164,10 +164,10 @@ func TestDownloadKeepsHTTPResumeWhenXetCapable(t *testing.T) {
 	transfers := 0
 	xet := &xetTransport{
 		probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
-		transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+		driver: xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
 			transfers++
-			return false, errors.New("Xet must not run over a valid HTTP resume pair")
-		},
+			return errors.New("Xet must not run over a valid HTTP resume pair")
+		}),
 	}
 	err = Download(context.Background(), job, Settings{
 		OutputDir:          out,

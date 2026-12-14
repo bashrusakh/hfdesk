@@ -598,6 +598,88 @@ func (c *xetCheckpoint) close() error {
 	return err
 }
 
+// requiresPrePublicationProof applies the shared known-digest rule to the Xet
+// pair: sha256/etag, an unpinned identity, or a resumed ProofPending record
+// require one full-file proof before publication. Verify="none" explicitly
+// opts out. The Xet file identity is never a substitute for the SHA-256.
+func (c *xetCheckpoint) requiresPrePublicationProof(cfg Settings) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.it.SHA256 == "" || cfg.Verify == "none" {
+		return false
+	}
+	if !c.opts.CommitPinned {
+		return true
+	}
+	return cfg.Verify == "sha256" || cfg.Verify == "etag" || c.proofPending
+}
+
+// setProofPending durably marks the record before a known-digest proof starts,
+// so a crash mid-proof cannot publish unproven all-Done units on a later run.
+func (c *xetCheckpoint) setProofPending(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.proofPending {
+		return nil
+	}
+	c.proofPending = true
+	if err := c.flushLocked(ctx); err != nil {
+		c.proofPending = false
+		return err
+	}
+	return nil
+}
+
+// clearProofPending durably records a successful known-digest proof before the
+// publication placement. A failed flush restores the in-memory flag and fails
+// finalization instead of publishing.
+func (c *xetCheckpoint) clearProofPending(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.proofPending {
+		return nil
+	}
+	c.proofPending = false
+	if err := c.flushLocked(ctx); err != nil {
+		c.proofPending = true
+		return fmt.Errorf("record successful known-digest proof for %s: %w", c.it.RelativePath, err)
+	}
+	return nil
+}
+
+// xetPublishedRecordRemove is replaceable in tests to exercise the crash
+// window between payload publication and typed-record removal.
+var xetPublishedRecordRemove = os.Remove
+
+// removeRecordAfterPublication removes the typed record of a pair whose
+// payload was already placed at its final path. It runs under the same claim
+// that published: the metadata gate is held and the record must still be this
+// run's. A removal failure leaves the published payload in place for a later
+// run to reuse.
+func (c *xetCheckpoint) removeRecordAfterPublication() error {
+	lock := &stagingStateLock{path: stagingLockPath(c.opts.Meta)}
+	if err := lock.acquire(context.Background(), stagingLockWait); err != nil {
+		return err
+	}
+	defer lock.release()
+	if !claimRecordOwnedLocked(c.opts.Meta) {
+		return errStagingClaimLost
+	}
+	tmp := c.opts.Meta + stagingRecordTempSuffix
+	if err := xetPublishedRecordRemove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove staged Xet record temp %s: %w", tmp, err)
+	}
+	if err := xetPublishedRecordRemove(c.opts.Meta); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove Xet record %s: %w", c.opts.Meta, err)
+	}
+	// The published payload is a hard link (or was renamed); remove any
+	// remnant without failing the already-published item.
+	if err := os.Remove(c.opts.Staging); err != nil && !errors.Is(err, os.ErrNotExist) {
+		downloadLog.Warn("could not remove the published Xet staging payload", "path", c.opts.Staging, "error", err)
+	}
+	return nil
+}
+
 // xetMetaResumable checks the Xet record version, discriminator, shared pinned
 // identity, digest consistency and unit layout before authorizing resume.
 func xetMetaResumable(meta IncompleteMeta, it PlanItem, job Job, commit string, commitPinned bool) (xetLayout, bool) {

@@ -40,11 +40,13 @@ type fakeXetDriver struct {
 	writes          map[xetUnit]func(*xetUnitWriter) error
 
 	requests [][]xetUnit
+	descs    []xetFileDescriptor
 	reports  []xetUnit
 }
 
 func (d *fakeXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
 	d.requests = append(d.requests, append([]xetUnit(nil), req.Units...))
+	d.descs = append(d.descs, req.Descriptor)
 	f, err := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
 	if err != nil {
 		return err
