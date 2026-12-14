@@ -54,8 +54,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
-COPY . .
+# Copy only build inputs, not CI files, documentation, or packaging scripts.
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY pkg/ ./pkg/
+COPY VERSION ./VERSION
 
 # Build the binary.
 # Version precedence: (1) the VERSION build-arg, passed by CI from the release

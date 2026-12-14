@@ -1,0 +1,10 @@
+# Exclude repository metadata and local build artifacts from the Docker context.
+.git
+.github
+docs
+plans
+packaging
+*.exe
+*.rpm
+*.deb
+*.tar.gz

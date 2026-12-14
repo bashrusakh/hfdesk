@@ -129,34 +129,49 @@ jobs:
   # image so PUID/PGID, the non-root drop, the --user path, symlink refusal, and
   # argument validation cannot regress silently.
   docker:
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    needs: [changes, go]
+    if: ${{ !cancelled() }}
     name: Docker entrypoint
     runs-on: ubuntu-latest
 
     steps:
+      - name: Require successful Linux checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          GO: ${{ needs.go.result }}
+        run: |
+          test "$CHANGES" = success
+          test "$GO" = success
       - name: Checkout
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: actions/checkout@v7
 
       - name: Lint entrypoint syntax
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
         run: |
           sh -n docker/entrypoint.sh
           sh -n docker/smoke-test.sh
 
       - name: Validate docker-compose.yml
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
         run: docker compose -f docker-compose.yml config --quiet
 
       - uses: docker/setup-buildx-action@v4
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
       - name: Build image
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: docker/build-push-action@v7
         with:
           context: .
           load: true
           tags: hfdesk:ci
-          cache-from: type=gha,scope=hfdesk-ci
+          cache-from: |
+            type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-amd64
+            type=gha,scope=hfdesk-ci
           cache-to: type=gha,scope=hfdesk-ci,mode=max,ignore-error=true
 
       - name: Smoke-test entrypoint
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
         run: sh docker/smoke-test.sh hfdesk:ci
 
   # Exercise native state-file replacement and selected-cache path locality. The full suite
