@@ -281,14 +281,15 @@ const (
 	transferBackendXet
 )
 
-// xetTransport is the injected native-Xet boundary. P1a ships no production
-// implementation: the helper, its protocol and the CAS session arrive in a
-// later package, so Settings.xet stays nil and every transfer keeps the HTTP
-// path. Tests inject a fake to exercise selection and handoff without spawning
-// a process.
+// xetTransport is the injected native-Xet boundary: the helper capability
+// probe plus the reconstruction driver the Go checkpoint engine assigns units
+// to. The helper, its protocol and the CAS session are not implemented here;
+// Settings.xet stays nil in production and every transfer keeps the HTTP path.
+// Tests inject a fake to exercise selection and the transfer boundary without
+// spawning a process.
 type xetTransport struct {
-	probe    xetHelperProbe
-	transfer func(ctx context.Context, desc xetFileDescriptor, dst string) (contentVerified bool, err error)
+	probe  xetHelperProbe
+	driver xetTransferDriver
 }
 
 // errXetTransferUnavailable reports an injected compatible helper without a

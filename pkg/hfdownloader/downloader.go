@@ -691,8 +691,10 @@ LOOP:
 				// actually chosen: never for a skip/cache-hit decision and
 				// never during planning. The probe runs first, so without an
 				// injected compatible helper there is no metadata request and
-				// the HTTP path is unchanged.
-				if cfg.xet != nil && plan.CommitPinned && it.LFS && resumeStaging == "" {
+				// the HTTP path is unchanged. A cache item without a canonical
+				// blob digest has no assigned Xet pair, so it keeps HTTP.
+				if cfg.xet != nil && plan.CommitPinned && it.LFS && resumeStaging == "" &&
+					(!useHFCache || blobDirect) {
 					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
 					// for that file; never switch transports and destroy
 					// committed progress.
@@ -704,15 +706,31 @@ LOOP:
 						// being converted into a fallback.
 						dlErr = xerr
 					case backend == transferBackendXet:
-						if cfg.xet.transfer == nil {
+						if cfg.xet.driver == nil {
 							dlErr = errXetTransferUnavailable
 						} else {
 							xetRan = true
-							// The Xet driver writes one staging payload like
-							// the single-request route; ranged resume state and
-							// its publication bookkeeping do not apply.
+							// The Xet checkpoint owns the assigned pair; HTTP
+							// ranged bookkeeping does not apply to it.
 							multipartRan = false
-							contentVerified, dlErr = cfg.xet.transfer(fileCtx, *desc, dst)
+							xetPublish := dst
+							if blobDirect {
+								xetPublish = mpOpts.Publish
+							}
+							contentVerified, dlErr = downloadXet(fileCtx, cfg, job, itForIO, xetDownloadOpts{
+								Staging:      versionedStaging,
+								Publish:      xetPublish,
+								CacheBlob:    blobDirect,
+								Commit:       plan.Commit,
+								CommitPinned: plan.CommitPinned,
+								Domain:       domain,
+								Descriptor:   *desc,
+							}, emit)
+							if dlErr == nil && blobDirect {
+								// The payload is now the published blob: the
+								// existing post-transfer link branch runs once.
+								multipartRan = true
+							}
 						}
 					}
 				}

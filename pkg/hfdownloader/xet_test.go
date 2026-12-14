@@ -488,6 +488,13 @@ func runXetDownload(t *testing.T, endpoint, out string, xet *xetTransport) error
 	}, nil)
 }
 
+// xetDriverFunc adapts a function to xetTransferDriver in tests.
+type xetDriverFunc func(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error
+
+func (f xetDriverFunc) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	return f(ctx, req, completed)
+}
+
 func TestDownloadXetTransportBoundary(t *testing.T) {
 	payload := []byte("xet transport boundary payload")
 	metadata := func() http.Header {
@@ -517,17 +524,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 	t.Run("compatible helper transfers through the injected driver", func(t *testing.T) {
 		srv, counters := newXetDownloadHub(t, payload, metadata())
 		out := t.TempDir()
-		var (
-			transferCalls int
-			gotDesc       xetFileDescriptor
-		)
+		driver := &fakeXetDriver{payload: payload}
 		xet := &xetTransport{
-			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
-			transfer: func(_ context.Context, desc xetFileDescriptor, dst string) (bool, error) {
-				transferCalls++
-				gotDesc = desc
-				return false, os.WriteFile(dst, payload, 0o644)
-			},
+			probe:  func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
+			driver: driver,
 		}
 		if err := runXetDownload(t, srv.URL, out, xet); err != nil {
 			t.Fatalf("Download: %v", err)
@@ -538,9 +538,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		if counters.resolveGet.Load() != 0 {
 			t.Fatalf("HTTP payload requests = %d, want 0 when the Xet driver ran", counters.resolveGet.Load())
 		}
-		if transferCalls != 1 {
-			t.Fatalf("transfer calls = %d, want 1", transferCalls)
+		if len(driver.requests) != 1 {
+			t.Fatalf("driver calls = %d, want 1", len(driver.requests))
 		}
+		gotDesc := driver.descs[0]
 		if gotDesc.fileID != xetTestFileID || gotDesc.commit != xetTestCommit || gotDesc.authRoute != xetTestAuthRoute || gotDesc.size != int64(len(payload)) {
 			t.Fatalf("descriptor handed to the driver = %+v", gotDesc)
 		}
@@ -558,10 +559,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		var transferCalls int
 		xet := &xetTransport{
 			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
-			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+			driver: xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
 				transferCalls++
-				return false, errors.New("xet transfer must not run for inconsistent metadata")
-			},
+				return errors.New("xet transfer must not run for inconsistent metadata")
+			}),
 		}
 		if err := runXetDownload(t, srv.URL, out, xet); err != nil {
 			t.Fatalf("Download: %v", err)
@@ -600,10 +601,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 				probeCalls++
 				return xetHelperCompatible, nil
 			},
-			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+			driver: xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
 				transferCalls++
-				return false, nil
-			},
+				return nil
+			}),
 		}
 		var events []ProgressEvent
 		err = Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
@@ -665,10 +666,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		var transfers int
 		xet := &xetTransport{
 			probe: func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
-			transfer: func(context.Context, xetFileDescriptor, string) (bool, error) {
+			driver: xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
 				transfers++
-				return false, nil
-			},
+				return nil
+			}),
 		}
 		err := runXetDownload(t, srv.URL, t.TempDir(), xet)
 		if err == nil || !errors.Is(err, ErrUnauthorized) {
