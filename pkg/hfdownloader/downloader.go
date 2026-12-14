@@ -182,6 +182,28 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		}
 	}
 
+	// The installed Xet helper is resolved lazily, at the first file that
+	// actually reaches Xet selection: planning, a dry run, a cache hit and an
+	// all-HTTP plan never start it. The resolved per-run transport is stored in
+	// cfg so the exactly-once close owner above releases it, and the resolution
+	// itself runs once per run no matter how many items ask for it.
+	var resolveXetOnce sync.Once
+	resolveXet := func(selectionCtx context.Context) *xetTransport {
+		resolveXetOnce.Do(func() {
+			if cfg.xet != nil {
+				return
+			}
+			dir, err := xetHelperSearchDir()
+			if err != nil {
+				downloadLog.Warn("xet helper discovery failed; keeping the HTTP transport",
+					"reason", "the directory of the running executable is unknown")
+				return
+			}
+			cfg.xet = newInstalledXetTransport(selectionCtx, dir)
+		})
+		return cfg.xet
+	}
+
 	useHFCache := cfg.CacheDir != "" || cfg.OutputDir == ""
 	var hfCache *HFCache
 	var repoDir *RepoDir
@@ -717,52 +739,54 @@ LOOP:
 				// the HTTP path is unchanged. A cache item without a canonical
 				// blob digest has no assigned Xet pair, so it keeps HTTP.
 				httpMultipart := multipartRan
-				if cfg.xet != nil && plan.CommitPinned && it.LFS && resumeStaging == "" &&
+				if plan.CommitPinned && it.LFS && resumeStaging == "" &&
 					(!useHFCache || blobDirect) {
 					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
 					// for that file; never switch transports and destroy
 					// committed progress.
-					backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, cfg.xet.probe)
-					switch {
-					case xerr != nil:
-						// Capability misses already returned HTTP; auth and
-						// other hard failures keep their error instead of
-						// being converted into a fallback.
-						dlErr = xerr
-					case backend == transferBackendXet:
-						if cfg.xet.driver == nil {
-							dlErr = errXetTransferUnavailable
-						} else {
-							xetRan = true
-							// The Xet checkpoint owns the assigned pair; HTTP
-							// ranged bookkeeping does not apply to it.
-							multipartRan = false
-							xetPublish := dst
-							if blobDirect {
-								xetPublish = mpOpts.Publish
-							}
-							contentVerified, dlErr = downloadXet(fileCtx, cfg, job, itForIO, xetDownloadOpts{
-								Staging:      versionedStaging,
-								Publish:      xetPublish,
-								CacheBlob:    blobDirect,
-								Commit:       plan.Commit,
-								CommitPinned: plan.CommitPinned,
-								Domain:       domain,
-								Descriptor:   *desc,
-							}, emit)
-							switch {
-							case errors.Is(dlErr, errStagingHTTPResume):
-								// The Xet checkpoint preserved an HTTP-owned pair
-								// and ran no transfer. Hand the item back to the
-								// HTTP route, which resumes or discards that pair
-								// under its own rules, instead of failing it.
-								contentVerified, dlErr = false, nil
-								xetRan = false
-								multipartRan = httpMultipart
-							case dlErr == nil && blobDirect:
-								// The payload is now the published blob: the
-								// existing post-transfer link branch runs once.
-								multipartRan = true
+					if xet := resolveXet(fileCtx); xet != nil {
+						backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, xet.probe)
+						switch {
+						case xerr != nil:
+							// Capability misses already returned HTTP; auth and
+							// other hard failures keep their error instead of
+							// being converted into a fallback.
+							dlErr = xerr
+						case backend == transferBackendXet:
+							if xet.driver == nil {
+								dlErr = errXetTransferUnavailable
+							} else {
+								xetRan = true
+								// The Xet checkpoint owns the assigned pair; HTTP
+								// ranged bookkeeping does not apply to it.
+								multipartRan = false
+								xetPublish := dst
+								if blobDirect {
+									xetPublish = mpOpts.Publish
+								}
+								contentVerified, dlErr = downloadXet(fileCtx, cfg, job, itForIO, xetDownloadOpts{
+									Staging:      versionedStaging,
+									Publish:      xetPublish,
+									CacheBlob:    blobDirect,
+									Commit:       plan.Commit,
+									CommitPinned: plan.CommitPinned,
+									Domain:       domain,
+									Descriptor:   *desc,
+								}, emit)
+								switch {
+								case errors.Is(dlErr, errStagingHTTPResume):
+									// The Xet checkpoint preserved an HTTP-owned pair
+									// and ran no transfer. Hand the item back to the
+									// HTTP route, which resumes or discards that pair
+									// under its own rules, instead of failing it.
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = httpMultipart
+								case dlErr == nil && blobDirect:
+									// The payload is now the published blob: the
+									// existing post-transfer link branch runs once.
+									multipartRan = true
+								}
 							}
 						}
 					}

@@ -382,10 +382,11 @@ type Settings struct {
 	// concrete destinations for the full plan lifecycle.
 	OnPlanComplete func(plan Plan)
 
-	// xet is the injected native-Xet transport boundary: the helper capability
-	// probe and the reconstruction driver. It is unexported on purpose: Xet
-	// headers, CAS credentials and the helper are internal transport details,
-	// never public configuration. Nil keeps every transfer on the HTTP path;
+	// xet is the native-Xet transport boundary: the helper capability probe
+	// and the reconstruction driver. It is unexported on purpose: Xet headers,
+	// CAS credentials and the helper are internal transport details, never
+	// public configuration. Nil lets Download resolve the installed helper
+	// (xet_install.go) and otherwise keeps every transfer on the HTTP path;
 	// tests inject a fake to exercise selection without spawning a process, or
 	// the sidecar client against a fake helper process.
 	xet *xetTransport
