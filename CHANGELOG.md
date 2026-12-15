@@ -5,6 +5,23 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.4.0-beta.3] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.3.md](docs/releases/1.4.0-beta.3.md).
+
+### Added
+
+- The `hfdesk` binary can carry its platform's Xet helper inside a single executable: when no installed helper is found, HFDesk extracts the embedded copy to a private content-addressed directory under the per-user cache (`HFDesk/xet-helper`), verifies it by SHA-256, reuses a matching file, prunes stale versions, and falls back to HTTP on any extraction failure (#143).
+- The embedded helper ships gzip-compressed: the payload adds about 6 MiB to the executable instead of the Linux helper's 16.7 MB, is decompressed under a fixed size bound, and is verified over the decompressed bytes before anything is written (#143).
+- Release archives beside the raw binaries: `hfdesk-<os>-<arch>-<tag>.tar.gz` on Linux and macOS and `.zip` on Windows, each with the platform's binaries, a README and the Xet helper where one exists; raw binaries and helper assets remain published, and `checksums.txt` covers the archives too (#143).
+
+### Changed
+
+- Release builds cache the Rust helper's cargo registry, git checkouts and `target/` directory, keyed by runner OS, rustc version and `Cargo.lock`, so a cache miss only rebuilds (#143).
+- The native Xet documentation now matches the implementation: omitting `xetEnabled` in a settings update preserves the current value, and a manually installed Unix helper needs the executable bit (`chmod +x hfdesk-xet`) (#143).
+
 ## [1.4.0-beta.2] - 2026-12-15
 
 Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
