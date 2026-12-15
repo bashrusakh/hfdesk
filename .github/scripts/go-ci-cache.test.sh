@@ -39,7 +39,7 @@ printf 'zip' > "$mod/cache/download/example/b.zip"
 test "$(finalize false "$before")" = true
 test "$(plan "$prefix-2-1" | get needs-save)" = false
 # A partial cache must be repaired even if the primary dependency identity matches.
-rm "$build/a-d"
+rm "$build/a-d" "$build/b-d"
 test "$(plan "$prefix-2-1" | get needs-save)" = true
 assert_incomplete "$before"
 printf 'data' > "$build/a-d"
