@@ -326,16 +326,35 @@ mod tests {
         format!("{{\"type\":\"handshake\",\"protocol\":{protocol}}}").into_bytes()
     }
 
+    /// Absolute staging path on every platform. A Unix `/tmp/...` path is not
+    /// absolute on Windows, where only a drive-letter or UNC path is, so the
+    /// state machine would reject it as `InvalidStagingPath` there.
+    fn staging_path(transfer_id: &str) -> String {
+        std::env::temp_dir()
+            .join(format!("hfdesk-xet-{transfer_id}.incomplete"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn start_line(transfer_id: &str, size: i64, units: &[(i64, i64)]) -> Vec<u8> {
         let units = units
             .iter()
-            .map(|(start, end)| format!("{{\"start\":{start},\"end\":{end}}}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "{{\"type\":\"start_transfer\",\"transfer_id\":\"{transfer_id}\",\"xet_file_id\":\"{id}\",\"size\":{size},\"units\":[{units}],\"staging_path\":\"/tmp/{transfer_id}.incomplete\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"token-{transfer_id}\",\"expires_at\":1700000000}}}}",
-            id = "b".repeat(64),
-        )
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "type": "start_transfer",
+            "transfer_id": transfer_id,
+            "xet_file_id": "b".repeat(64),
+            "size": size,
+            "units": units,
+            "staging_path": staging_path(transfer_id),
+            "auth": {
+                "cas_url": "https://cas.example.test/xet",
+                "access_token": format!("token-{transfer_id}"),
+                "expires_at": 1700000000u64,
+            },
+        })
+        .to_string()
         .into_bytes()
     }
 
@@ -435,6 +454,21 @@ mod tests {
     #[test]
     fn invalid_assignments_are_rejected_without_state() {
         let mut helper = ready();
+        let invalid_auth = serde_json::json!({
+            "type": "start_transfer",
+            "transfer_id": "t-1",
+            "xet_file_id": "abc",
+            "size": 8,
+            "units": [{"start": 0, "end": 7}],
+            "staging_path": staging_path("t-auth"),
+            "auth": {
+                "cas_url": "https://cas.example.test",
+                "access_token": "",
+                "expires_at": 1,
+            },
+        })
+        .to_string()
+        .into_bytes();
         let cases: &[(&[u8], ErrorClass)] = &[
             (&start_line("t-1", 16, &[(0, 7), (7, 15)]), ErrorClass::InvalidUnit),
             (&start_line("t-1", 16, &[(0, 16)]), ErrorClass::InvalidUnit),
@@ -444,10 +478,7 @@ mod tests {
                 br#"{"type":"start_transfer","transfer_id":"t-1","xet_file_id":"abc","size":8,"units":[{"start":0,"end":7}],"staging_path":"relative","auth":{"cas_url":"https://cas.example.test","access_token":"x","expires_at":1}}"#,
                 ErrorClass::InvalidStagingPath,
             ),
-            (
-                br#"{"type":"start_transfer","transfer_id":"t-1","xet_file_id":"abc","size":8,"units":[{"start":0,"end":7}],"staging_path":"/tmp/x","auth":{"cas_url":"https://cas.example.test","access_token":"","expires_at":1}}"#,
-                ErrorClass::InvalidAuth,
-            ),
+            (&invalid_auth, ErrorClass::InvalidAuth),
         ];
         for (line, want) in cases {
             let outcome = send(&mut helper, line);

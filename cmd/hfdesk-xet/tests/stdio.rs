@@ -73,10 +73,23 @@ impl Drop for Scratch {
 }
 
 fn start_transfer(staging: &Path, size: i64) -> String {
+    // Built with serde_json rather than format! so a Windows staging path
+    // (with backslashes) stays one valid JSON string.
     format!(
-        "{{\"type\":\"start_transfer\",\"transfer_id\":\"t-1\",\"xet_file_id\":\"{id}\",\"size\":{size},\"units\":[{{\"start\":0,\"end\":7}}],\"staging_path\":\"{staging}\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"{SYNTHETIC_TOKEN}\",\"expires_at\":1700000000}}}}\n",
-        id = "c".repeat(64),
-        staging = staging.display(),
+        "{}\n",
+        serde_json::json!({
+            "type": "start_transfer",
+            "transfer_id": "t-1",
+            "xet_file_id": "c".repeat(64),
+            "size": size,
+            "units": [{"start": 0, "end": 7}],
+            "staging_path": staging.to_string_lossy(),
+            "auth": {
+                "cas_url": "https://cas.example.test/xet",
+                "access_token": SYNTHETIC_TOKEN,
+                "expires_at": 1700000000u64,
+            },
+        })
     )
 }
 

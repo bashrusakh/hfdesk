@@ -459,11 +459,31 @@ mod tests {
 
     const SYNTHETIC_TOKEN: &str = "hf_synthetic_TOKEN_do_not_leak_0123456789";
 
+    /// Absolute staging path on every platform. A Unix `/tmp/...` path is not
+    /// absolute on Windows, where only a drive-letter or UNC path is, so
+    /// `valid_staging_path` would reject it there.
+    fn absolute_staging_path(name: &str) -> String {
+        std::env::temp_dir()
+            .join(format!("hfdesk-xet-{name}"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn start_transfer_line(token: &str) -> String {
-        format!(
-            "{{\"type\":\"start_transfer\",\"transfer_id\":\"t-1\",\"xet_file_id\":\"{id}\",\"size\":16,\"units\":[{{\"start\":0,\"end\":7}},{{\"start\":12,\"end\":15}}],\"staging_path\":\"/tmp/staging.incomplete\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"{token}\",\"expires_at\":1700000000}}}}",
-            id = "a".repeat(64),
-        )
+        serde_json::json!({
+            "type": "start_transfer",
+            "transfer_id": "t-1",
+            "xet_file_id": "a".repeat(64),
+            "size": 16,
+            "units": [{"start": 0, "end": 7}, {"start": 12, "end": 15}],
+            "staging_path": absolute_staging_path("staging.incomplete"),
+            "auth": {
+                "cas_url": "https://cas.example.test/xet",
+                "access_token": token,
+                "expires_at": 1700000000u64,
+            },
+        })
+        .to_string()
     }
 
     #[test]
@@ -615,10 +635,13 @@ mod tests {
         assert!(!valid_transfer_id("has space"));
         assert!(!valid_transfer_id(&"x".repeat(MAX_TRANSFER_ID_LEN + 1)));
 
-        assert!(valid_staging_path("/tmp/x.incomplete"));
+        assert!(valid_staging_path(&absolute_staging_path("x.incomplete")));
         assert!(!valid_staging_path("relative/x.incomplete"));
         assert!(!valid_staging_path(""));
-        assert!(!valid_staging_path("/tmp/x\0y"));
+        assert!(!valid_staging_path(&format!(
+            "{}\0y",
+            absolute_staging_path("x")
+        )));
 
         assert!(valid_xet_file_id(&"a".repeat(64)));
         assert!(!valid_xet_file_id(""));
