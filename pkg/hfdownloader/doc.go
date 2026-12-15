@@ -82,7 +82,8 @@ An LFS file pinned to a commit may transfer through the native Xet data plane
 instead of HTTP when the hfdesk-xet helper of the same release is installed
 next to the running executable. The installed helper is the capability gate:
 without it every transfer keeps the HTTP path, and a helper failure never
-fails or masks the download (see "Resume identity" for the staging rules).
+fails a download that has not started; an in-flight transfer keeps its own
+deterministic error (see "Resume identity" for the staging rules).
 
 `Settings.DisableXet` is the explicit opt-out. When set, the run performs no
 Xet work at all: no helper discovery or capability probe, no Xet metadata
