@@ -90,6 +90,14 @@ request and no helper process. Every file then runs the unchanged HTTP path.
 Its zero value keeps the capability-gated selection; the helper's presence,
 not this setting, decides whether Xet can run.
 
+A build can also carry the helper inside the HFDesk executable. The installed
+helper next to the executable stays the first choice; only when discovery finds
+nothing is the embedded copy extracted to a private, content-addressed file
+under the user cache directory and used instead. The extracted file is verified
+by SHA-256 before use, a matching file is reused, and any extraction failure is
+a capability miss: the HTTP path is unchanged, and `Settings.DisableXet` still
+disables the embedded helper too.
+
 # Progress Events
 
 The ProgressFunc callback receives events throughout the download:
