@@ -217,10 +217,7 @@ impl TransferSession {
 
         let file = match StagingFile::open_assigned(&staging, size) {
             Ok(file) => Arc::new(file),
-            Err(class) => {
-                self.helper.discard_transfer(transfer_id);
-                return vec![transfer_error(class, transfer_id)];
-            }
+            Err(class) => return self.reject_before_start(transfer_id, class),
         };
         let backend = {
             let auth = self
@@ -232,10 +229,7 @@ impl TransferSession {
         };
         let backend = match backend {
             Ok(backend) => backend,
-            Err(class) => {
-                self.helper.discard_transfer(transfer_id);
-                return vec![transfer_error(class, transfer_id)];
-            }
+            Err(class) => return self.reject_before_start(transfer_id, class),
         };
         let events = self.events.0.clone();
         let sink = move |event: WorkerEvent| {
@@ -253,11 +247,17 @@ impl TransferSession {
                 );
                 Vec::new()
             }
-            Err(class) => {
-                self.helper.discard_transfer(transfer_id);
-                vec![transfer_error(class, transfer_id)]
-            }
+            Err(class) => self.reject_before_start(transfer_id, class),
         }
+    }
+
+    /// Drops an assignment whose data plane never launched and reports it as a
+    /// PRE-START rejection. No worker started, so no Xet byte of this transfer
+    /// was written and the supervisor may retry the same file over HTTP; the
+    /// ordinary terminal error stays reserved for a started worker.
+    fn reject_before_start(&mut self, transfer_id: &str, class: ErrorClass) -> Vec<HelperMessage> {
+        self.helper.discard_transfer(transfer_id);
+        vec![pre_start_error(class, transfer_id)]
     }
 
     fn cancel(&mut self, cancel: Cancel) -> Step {
@@ -371,6 +371,19 @@ fn transfer_error(class: ErrorClass, transfer_id: &str) -> HelperMessage {
         class,
         fatal: false,
         transfer_id: Some(transfer_id.to_string()),
+        pre_start: false,
+    })
+}
+
+/// A rejection issued before any worker started. The class keeps the
+/// underlying cause, so diagnostics stay meaningful for a supervisor that
+/// knows the flag; an older one still sees the same classified error.
+fn pre_start_error(class: ErrorClass, transfer_id: &str) -> HelperMessage {
+    HelperMessage::Error(ErrorReport {
+        class,
+        fatal: false,
+        transfer_id: Some(transfer_id.to_string()),
+        pre_start: true,
     })
 }
 
@@ -379,6 +392,7 @@ fn fatal(class: ErrorClass) -> HelperMessage {
         class,
         fatal: true,
         transfer_id: None,
+        pre_start: false,
     })
 }
 
@@ -514,9 +528,12 @@ mod tests {
     }
 
     /// Creates a blocking backend for transfer IDs starting with `block`, a
-    /// completing one otherwise.
+    /// failing one for `fail`, a completing one otherwise.
     #[derive(Default)]
-    struct FakeFactory;
+    struct FakeFactory {
+        /// When set, every backend construction fails with this class.
+        create_error: Option<ErrorClass>,
+    }
 
     impl BackendFactory for FakeFactory {
         fn create(
@@ -526,14 +543,31 @@ mod tests {
             _xet_file_id: &str,
             _size: i64,
         ) -> Result<Arc<dyn TransferBackend>, ErrorClass> {
+            if let Some(class) = self.create_error {
+                return Err(class);
+            }
             if transfer_id.starts_with("block") {
                 Ok(Arc::new(BlockingBackend {
                     gate: Arc::new(Gate::default()),
                 }))
+            } else if transfer_id.starts_with("fail") {
+                Ok(Arc::new(FailingBackend))
             } else {
                 Ok(Arc::new(CompletingBackend))
             }
         }
+    }
+
+    /// Backend whose unit streams fail immediately: a worker that already
+    /// started reports its ordinary terminal error.
+    struct FailingBackend;
+
+    impl TransferBackend for FailingBackend {
+        fn start_unit(&self, _unit: Unit) -> Result<Box<dyn UnitStream>, ErrorClass> {
+            Err(ErrorClass::Network)
+        }
+
+        fn cancel(&self) {}
     }
 
     // ── Protocol lines ──────────────────────────────────────────────────
@@ -831,6 +865,7 @@ mod tests {
                 class: ErrorClass::InvalidStagingPath,
                 fatal: false,
                 transfer_id: Some(id),
+                pre_start: true,
             })] if id == "t-1"
         ));
         assert_eq!(session.active_workers(), 0);
@@ -860,5 +895,81 @@ mod tests {
         );
         let replies = pump_until_done(&mut session, 1);
         assert_eq!(replies["block-1"].len(), 1, "{:?}", replies["block-1"]);
+    }
+
+    #[test]
+    fn backend_construction_failure_is_a_pre_start_rejection() {
+        let scratch = Scratch::new("backend-fail");
+        let staging = scratch.staged("payload.incomplete", 16);
+        let mut session = TransferSession::new(Arc::new(FakeFactory {
+            create_error: Some(ErrorClass::Auth),
+            ..FakeFactory::default()
+        }));
+        session.step(Event::Line(handshake_line()));
+
+        let replies =
+            replies_of(session.step(Event::Line(start_line("t-1", 16, &staging, &[(0, 15)]))));
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [HelperMessage::Error(ErrorReport {
+                    class: ErrorClass::Auth,
+                    fatal: false,
+                    transfer_id: Some(id),
+                    pre_start: true,
+                })] if id == "t-1"
+            ),
+            "{replies:?}"
+        );
+        // The assignment is dropped, so a later cancel is unknown.
+        let replies = replies_of(session.step(Event::Line(cancel_line("t-1"))));
+        assert!(matches!(
+            replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::UnknownTransfer,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn started_worker_failure_keeps_its_terminal_error() {
+        let scratch = Scratch::new("worker-fail");
+        let staging = scratch.staged("payload.incomplete", 16);
+        let mut session = session();
+        session.step(Event::Line(handshake_line()));
+        assert_eq!(
+            session.step(Event::Line(start_line("fail-1", 16, &staging, &[(0, 15)]))),
+            Step::Continue(Vec::new())
+        );
+
+        let replies = pump_until_done(&mut session, 1);
+        assert!(
+            matches!(
+                replies["fail-1"].as_slice(),
+                [HelperMessage::Error(ErrorReport {
+                    class: ErrorClass::Network,
+                    fatal: false,
+                    transfer_id: Some(id),
+                    pre_start: false,
+                })] if id == "fail-1"
+            ),
+            "{:?}",
+            replies["fail-1"]
+        );
+    }
+
+    #[test]
+    fn pre_start_and_terminal_errors_differ_only_by_the_flag() {
+        let pre = pre_start_error(ErrorClass::Unsupported, "t-1");
+        let terminal = transfer_error(ErrorClass::Unsupported, "t-1");
+        let (pre, terminal) = match (pre, terminal) {
+            (HelperMessage::Error(pre), HelperMessage::Error(terminal)) => (pre, terminal),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(pre.class, terminal.class);
+        assert_eq!(pre.transfer_id, terminal.transfer_id);
+        assert!(pre.pre_start);
+        assert!(!terminal.pre_start);
     }
 }

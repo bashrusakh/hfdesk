@@ -186,7 +186,9 @@ type xetWireShutdown struct {
 
 // xetHelperMessage is the union of helper-to-client messages. Pointer fields
 // distinguish an absent required value from a zero one; unknown fields are
-// ignored so a same-version helper may add diagnostics.
+// ignored so a same-version helper may add diagnostics. PreStart is the
+// additive protocol-1 marker of a rejection issued before any worker started;
+// a helper that predates it omits the field and it reads as false.
 type xetHelperMessage struct {
 	Type          string `json:"type"`
 	Protocol      *int   `json:"protocol"`
@@ -197,6 +199,7 @@ type xetHelperMessage struct {
 	End           *int64 `json:"end"`
 	Class         string `json:"class"`
 	Fatal         bool   `json:"fatal"`
+	PreStart      bool   `json:"pre_start"`
 }
 
 // parseXetHelperMessage decodes one framed line. The line itself is never
@@ -235,6 +238,14 @@ var (
 	// errXetHelperReported is the base of an error the helper itself
 	// classified for a transfer.
 	errXetHelperReported = errors.New("xet helper reported an error")
+
+	// errXetPreStart is the explicit outcome of a helper rejection issued
+	// before any worker started (staging open, backend construction, worker
+	// creation) or of a helper session that ended before start_transfer was
+	// sent. No Xet byte of that assignment is trusted, so the same file may
+	// retry over HTTP without inheriting the staging pair. A failure of a
+	// transfer that may already have started is never this error.
+	errXetPreStart = errors.New("xet helper rejected the transfer before it started")
 
 	// errXetHelperClosed means the client was closed.
 	errXetHelperClosed = errors.New("xet helper client is closed")
@@ -293,6 +304,44 @@ func (e *xetHelperError) Error() string {
 }
 
 func (e *xetHelperError) Unwrap() error { return errXetHelperReported }
+
+// xetPreStartError is the pre-start outcome: the helper or its session
+// rejected the assignment before start_transfer could launch a worker. It
+// unwraps only to errXetPreStart (never to the started-transfer classification
+// or to the auth class), so a caller can tell it apart and no auth renewal is
+// attempted for it. The cause stays in the message for diagnostics.
+type xetPreStartError struct{ cause error }
+
+func (e *xetPreStartError) Error() string {
+	if e.cause == nil {
+		return errXetPreStart.Error()
+	}
+	return errXetPreStart.Error() + ": " + e.cause.Error()
+}
+
+func (e *xetPreStartError) Unwrap() error { return errXetPreStart }
+
+// xetPreStartOr wraps a pre-send session failure as the explicit pre-start
+// outcome only when the helper ended or could not start. A protocol violation,
+// a classified helper report or an orderly close stays deterministic: it must
+// never be converted into an HTTP retry.
+func xetPreStartOr(err error) error {
+	if errors.Is(err, errXetHelperExited) || errors.Is(err, errXetHelperUnavailable) || errors.Is(err, errXetHelperIncompatible) {
+		return &xetPreStartError{cause: err}
+	}
+	return err
+}
+
+// xetTransferFailure builds the terminal event error of one helper report. A
+// pre-start report is the distinct outcome; every other report keeps its
+// classified started-transfer error.
+func xetTransferFailure(class string, preStart bool) error {
+	herr := &xetHelperError{class: class}
+	if preStart {
+		return &xetPreStartError{cause: herr}
+	}
+	return herr
+}
 
 // xetAuthErrorClass is the helper's fixed class for a CAS authentication or
 // credential failure: the only class a renewed CAS session may address.
@@ -1033,7 +1082,7 @@ func (c *xetHelperClient) routeError(msg xetHelperMessage) bool {
 		return true
 	}
 	select {
-	case t.events <- xetTransferEvent{kind: xetEventFailure, err: &xetHelperError{class: class}}:
+	case t.events <- xetTransferEvent{kind: xetEventFailure, err: xetTransferFailure(class, msg.PreStart)}:
 		return true
 	default:
 		return c.failProtocol(newXetProtocolError("error overflowed the transfer queue"))
@@ -1167,12 +1216,20 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 	if completed == nil {
 		return errors.New("xet helper client: no completed callback")
 	}
+	// A session that ended (or could not start) before start_transfer is
+	// written is the PRE-START outcome: no worker can have started, so the
+	// caller may retry the same file over HTTP. The caller's own cancellation
+	// stays a cancellation, and a protocol violation or classified helper
+	// report keeps its deterministic error - neither is a fallback.
 	if err := c.start(ctx); err != nil {
-		return err
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return xetPreStartOr(err)
 	}
 	select {
 	case <-c.sessionDone:
-		return c.sessionFailure()
+		return xetPreStartOr(c.sessionFailure())
 	default:
 	}
 	// Bound concurrent transfers. Waiting honors the item context, and the
@@ -1183,19 +1240,21 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.sessionDone:
-		return c.sessionFailure()
+		return xetPreStartOr(c.sessionFailure())
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.sessionDone:
-		return c.sessionFailure()
+		return xetPreStartOr(c.sessionFailure())
 	default:
 	}
 	t, err := c.newTransfer(req)
 	if err != nil {
 		return err
 	}
+	// From here the helper may have received the assignment: a write failure
+	// is ambiguous and keeps its deterministic error instead of an HTTP retry.
 	if err := c.sendStart(t); err != nil {
 		c.removeTransfer(t.id)
 		return err

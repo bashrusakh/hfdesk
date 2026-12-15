@@ -270,6 +270,24 @@ pub struct ErrorReport {
     pub fatal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transfer_id: Option<String>,
+    /// True only when the helper rejected the assignment before any worker
+    /// started (staging open, backend construction or worker creation): no
+    /// Xet byte of that transfer was written, so the supervisor may retry the
+    /// same file over HTTP. A worker that already started keeps its ordinary
+    /// terminal error with this field absent.
+    ///
+    /// The field is additive to protocol version 1: an older supervisor
+    /// ignores the unknown field and keeps the classified terminal error
+    /// (never a success), while a supervisor that knows it treats the
+    /// transfer as never started. A helper that predates it omits the field,
+    /// which reads as `false` - the previous behavior exactly.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pre_start: bool,
+}
+
+/// Serde predicate: omit `pre_start` for every ordinary terminal error.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Fixed error vocabulary. A class is a stable, non-secret code; free-form
@@ -509,6 +527,7 @@ mod tests {
                 class: ErrorClass::Cancelled,
                 fatal: false,
                 transfer_id: Some("t-1".to_string()),
+                pre_start: false,
             }),
         ];
         for message in messages {
@@ -734,6 +753,29 @@ mod tests {
         for (class, want) in cases {
             assert_eq!(serde_json::to_value(class).expect("serialize"), want);
         }
+    }
+
+    #[test]
+    fn pre_start_is_additive_and_omitted_for_terminal_errors() {
+        let report = |pre_start| {
+            serde_json::to_value(HelperMessage::Error(ErrorReport {
+                class: ErrorClass::Unsupported,
+                fatal: false,
+                transfer_id: Some("t-1".to_string()),
+                pre_start,
+            }))
+            .expect("serialize")
+        };
+        // A terminal error keeps the exact version-1 shape: no new field.
+        let terminal = report(false);
+        assert!(terminal.get("pre_start").is_none(), "{terminal}");
+        // A pre-start rejection carries the flag beside the unchanged class
+        // and transfer id, so an older supervisor still sees a normal error.
+        let pre_start = report(true);
+        assert_eq!(pre_start["pre_start"], serde_json::json!(true));
+        assert_eq!(pre_start["class"], serde_json::json!("unsupported"));
+        assert_eq!(pre_start["transfer_id"], serde_json::json!("t-1"));
+        assert_eq!(pre_start["fatal"], serde_json::json!(false));
     }
 
     #[test]

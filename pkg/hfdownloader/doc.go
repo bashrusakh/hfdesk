@@ -82,8 +82,9 @@ An LFS file pinned to a commit may transfer through the native Xet data plane
 instead of HTTP when the hfdesk-xet helper of the same release is installed
 next to the running executable. The installed helper is the capability gate:
 without it every transfer keeps the HTTP path, and a helper failure never
-fails a download that has not started; an in-flight transfer keeps its own
-deterministic error (see "Resume identity" for the staging rules).
+fails a download that has not started: a rejection before the helper starts a
+worker retries that same file over HTTP, while an in-flight transfer keeps its
+own deterministic error (see "Resume identity" for the staging rules).
 
 The auth route named by the pinned resolve metadata is used only when it is
 same-origin with the resolve request that produced it: same scheme, host and
@@ -608,6 +609,19 @@ keeps its own deterministic error and its preserved checkpoint, so a helper
 failure is never masked for work in flight, and the helper is never restarted
 within the run. The terminal failure is reported once, with the bounded
 redacted helper stderr and the versions the handshake retained.
+
+A rejection the helper issues before any worker starts - staging open, backend
+construction or worker creation - is a distinct PRE-START outcome, as is a
+helper session that ends before `start_transfer` is written. It is carried by
+an additive `pre_start` flag on the protocol-1 error report: the protocol
+version is unchanged, an older client ignores the unknown field and keeps the
+same classified terminal error (never a success), and a newer client with an
+older helper never sees the flag and behaves exactly as before. On a pre-start
+outcome the same file retries over HTTP on the single-request path: the Xet
+pair is preserved (it may hold committed units) and is not discarded by the
+fallback, no Xet unit is inherited, and Xet bytes are never published as HTTP.
+A transfer whose `start_transfer` may already have reached the helper keeps
+its classified deterministic error with no HTTP fallback.
 
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported

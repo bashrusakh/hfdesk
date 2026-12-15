@@ -112,6 +112,7 @@ impl Outcome {
             class,
             fatal: false,
             transfer_id,
+            pre_start: false,
         }))
     }
 
@@ -121,6 +122,7 @@ impl Outcome {
                 class,
                 fatal: true,
                 transfer_id,
+                pre_start: false,
             })],
             stop: Stop::Protocol,
         }

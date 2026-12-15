@@ -196,6 +196,45 @@ func TestDownloadXetResumeRequestsOnlyComplement(t *testing.T) {
 	assertXetPairGone(t, repo.IncompletePath(sha))
 }
 
+// A driver pre-start rejection hands the same file to the single-request HTTP
+// path: the preserved Xet pair is never inherited or published, and the file
+// completes from the Hub with no Xet unit committed.
+func TestDownloadFallsBackToHTTPOnDriverPreStartRejection(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	srv, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+
+	calls := 0
+	driver := xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
+		calls++
+		return &xetPreStartError{cause: errors.New("helper could not open the staging payload")}
+	})
+	// The configured threshold would select the ranged route; the pre-start
+	// fallback must force the single-request path off the Xet pair.
+	out := runXetCacheDownload(xetCacheSettings(cacheDir, srv.URL), xetTestTransport(driver))
+	if out.err != nil {
+		t.Fatalf("Download: %v", out.err)
+	}
+	if calls != 1 {
+		t.Fatalf("Xet driver calls = %d, want exactly the rejected attempt", calls)
+	}
+	if counters.resolveGet.Load() == 0 {
+		t.Fatal("the file was not fetched over HTTP after the pre-start rejection")
+	}
+	assertExactFile(t, repo.BlobPath(sha), payload)
+	assertXetCacheLinks(t, cacheDir)
+	staging := repo.IncompletePath(sha)
+	assertXetPairPresent(t, staging)
+	if units := doneXetUnits(readXetRecord(t, staging).XetUnits); len(units) != 0 {
+		t.Fatalf("durable Xet units = %v, want none inherited by the HTTP fallback", units)
+	}
+}
+
 // A pair whose units are all durable (a crash before publication) publishes
 // without asking the driver for anything.
 func TestDownloadXetCompletePairPublishesWithoutDriverRequests(t *testing.T) {

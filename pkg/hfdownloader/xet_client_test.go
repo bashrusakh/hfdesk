@@ -155,6 +155,10 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 		})
 	case "error_event":
 		h.send(map[string]any{"type": "error", "class": "integrity", "fatal": false, "transfer_id": msg.TransferID})
+	case "pre_start_error":
+		// A rejection issued before any worker started: the additive flag
+		// marks it and the class keeps the underlying cause.
+		h.send(map[string]any{"type": "error", "class": "unsupported", "fatal": false, "transfer_id": msg.TransferID, "pre_start": true})
 	case "cancel_ack", "cancel_ignore":
 		h.record("started")
 	case "count_active":
@@ -467,6 +471,25 @@ func assertXetClientStopped(t *testing.T, client *xetHelperClient) {
 	}
 }
 
+// killXetHelper deterministically ends the helper as an external death would:
+// the process is killed and its reaper observed, so the client's session
+// failure is recorded before the caller continues.
+func killXetHelper(t *testing.T, client *xetHelperClient) {
+	t.Helper()
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	if process == nil {
+		t.Fatal("the helper was never spawned")
+	}
+	process.kill()
+	select {
+	case <-process.waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper did not die")
+	}
+}
+
 // assertFakeUnitBytes checks that the fake wrote its 0x5A pattern exactly
 // inside the given units.
 func assertFakeUnitBytes(t *testing.T, staging string, units []xetUnit) {
@@ -714,6 +737,53 @@ func TestXetClientHelperErrorIsReturned(t *testing.T) {
 	var helperErr *xetHelperError
 	if !errors.As(err, &helperErr) || helperErr.class != "integrity" {
 		t.Fatalf("transfer error = %v, want the helper's integrity error", err)
+	}
+}
+
+// A helper rejection issued before any worker started is its own outcome: the
+// class stays in the message, but the error unwraps only to the pre-start
+// classification so dispatch can retry the same file over HTTP.
+func TestXetClientPreStartRejectionIsDistinct(t *testing.T) {
+	client, _ := newFakeXetClient(t, "pre_start_error", nil)
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	if err == nil || !errors.Is(err, errXetPreStart) {
+		t.Fatalf("transfer error = %v, want the pre-start outcome", err)
+	}
+	if errors.Is(err, errXetHelperReported) {
+		t.Fatalf("pre-start error = %v, must not be the started-transfer classification", err)
+	}
+	if !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("pre-start error = %v, want the helper's class retained", err)
+	}
+}
+
+// The counterpart: a worker that already started keeps its ordinary
+// classified terminal error, so dispatch never falls back to HTTP for it.
+func TestXetClientStartedWorkerFailureIsTerminal(t *testing.T) {
+	client, _ := newFakeXetClient(t, "error_event", nil)
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	if err == nil || errors.Is(err, errXetPreStart) {
+		t.Fatalf("transfer error = %v, want a terminal error, not a pre-start outcome", err)
+	}
+	if !errors.Is(err, errXetHelperReported) {
+		t.Fatalf("transfer error = %v, want the helper classification", err)
+	}
+}
+
+// A helper can pass the probe and still die before the assignment is sent.
+// The transfer never reaches the helper and is a pre-start outcome.
+func TestXetClientSessionDeathBeforeAssignmentIsPreStart(t *testing.T) {
+	client, marker := newFakeXetClient(t, "success", nil)
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	killXetHelper(t, client)
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	if err == nil || !errors.Is(err, errXetPreStart) {
+		t.Fatalf("transfer error = %v, want the pre-start outcome", err)
+	}
+	if starts := fakeRecordedStarts(t, marker); len(starts) != 0 {
+		t.Fatalf("helper assignments = %v, want none", starts)
 	}
 }
 
@@ -1679,5 +1749,65 @@ func TestDownloadXetHelperCrashFallsBackToHTTPForLaterFiles(t *testing.T) {
 	}
 	if got := counters.resolveGet.Load(); got != getBefore {
 		t.Fatalf("second run HTTP payload requests = %d, want the first run's %d unchanged", got, getBefore)
+	}
+}
+
+// A helper that passes the probe and then stops before any assignment is a
+// pre-start outcome for that file: it completes over HTTP, the preserved Xet
+// pair is not discarded, and the helper never receives a start_transfer.
+func TestDownloadFallsBackToHTTPWhenHelperStopsBeforeAssignment(t *testing.T) {
+	payload := []byte("xet pre-start fallback payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+	server, counters := newXetDownloadHub(t, payload, metadata)
+	out := t.TempDir()
+
+	client, marker := newFakeXetClient(t, "success", nil)
+	stopped := false
+	driver := xetDriverFunc(func(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+		if !stopped {
+			stopped = true
+			killXetHelper(t, client)
+		}
+		return client.Transfer(ctx, req, completed)
+	})
+	transport := &xetTransport{probe: client.probe, driver: driver}
+	if err := runXetDownload(t, server.URL, out, transport); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if starts := fakeRecordedStarts(t, marker); len(starts) != 0 {
+		t.Fatalf("helper assignments = %v, want none before it stopped", starts)
+	}
+	if counters.resolveGet.Load() == 0 {
+		t.Fatal("the file was not fetched over HTTP after the pre-start rejection")
+	}
+	final := filepath.Join(out, "owner", "repo", "model.bin")
+	assertExactFile(t, final, payload)
+	assertXetPairPresent(t, final+".incomplete")
+}
+
+// A helper death after its worker started is ambiguous: the transfer may
+// already have written bytes, so it keeps its deterministic error and never
+// falls back to HTTP; the Xet pair is preserved for a Xet resume.
+func TestDownloadXetMidTransferDeathIsTerminal(t *testing.T) {
+	payload := []byte("xet mid-transfer death payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+	server, counters := newXetDownloadHub(t, payload, metadata)
+	out := t.TempDir()
+
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	transport := &xetTransport{probe: client.probe, driver: client}
+	err := runXetDownload(t, server.URL, out, transport)
+	if !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("Download error = %v, want the helper exit classification", err)
+	}
+	if got := counters.resolveGet.Load(); got != 0 {
+		t.Fatalf("HTTP payload requests = %d, want none after a started Xet transfer", got)
+	}
+	final := filepath.Join(out, "owner", "repo", "model.bin")
+	assertXetPairPresent(t, final+".incomplete")
+	if _, statErr := os.Stat(final); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the file was published after the helper died, stat err = %v", statErr)
 	}
 }

@@ -743,6 +743,9 @@ LOOP:
 			// remains the post-publication exception.
 			var contentVerified bool
 			xetRan := false
+			// preserveXetStaging keeps a Xet resume pair after an HTTP fallback
+			// from a pre-start rejection: the pair may hold committed units.
+			preserveXetStaging := false
 			if dlErr == nil {
 				// Xet capability is consulted only here, where a transport is
 				// actually chosen: never for a skip/cache-hit decision and
@@ -801,6 +804,20 @@ LOOP:
 									contentVerified, dlErr = false, nil
 									xetRan = false
 									multipartRan = httpMultipart
+								case errors.Is(dlErr, errXetPreStart):
+									// The helper rejected the transfer before any
+									// worker started (or its session ended before
+									// start_transfer): no Xet unit is trusted. Keep
+									// the pair for a later Xet resume and route this
+									// same file around it on the single-request
+									// path, which has its own .part/sidecar and
+									// never inherits the Xet payload.
+									downloadLog.Info("xet helper could not start the transfer; using HTTP",
+										"repo", job.Repo, "path", finalRel, "error", dlErr)
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = false
+									preserveXetStaging = true
 								case dlErr == nil && blobDirect:
 									// The payload is now the published blob: the
 									// existing post-transfer link branch runs once.
@@ -1031,7 +1048,11 @@ LOOP:
 			}
 			// The artifact is published: a Xet pair preserved around this HTTP
 			// transfer is obsolete resume state, removed only under its claim.
-			removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
+			// A pair kept across a pre-start fallback stays untouched for a
+			// later Xet run.
+			if !preserveXetStaging {
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
+			}
 
 			// File is now at its final location; the partial (dst in HF
 			// cache, dst+".part*" in legacy) is gone. Deregister so the
