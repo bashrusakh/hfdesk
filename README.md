@@ -215,3 +215,5 @@ The Windows desktop build has additional GUI resources and is separate from the 
 ## Credits
 
 HFDesk is a fork of [bodaay/HuggingFaceModelDownloader](https://github.com/bodaay/HuggingFaceModelDownloader). Original copyright and license notices are retained. Licensed under the [Apache License 2.0](LICENSE).
+
+<!-- Temporary CI gate policy test: documentation-only change; do not merge. -->
