@@ -412,9 +412,14 @@ jobs:
       - name: Test command layer
         run: go test ./cmd/hfdesk -v
 
+  beta-rpm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.validate_release == 'true' }}
+    uses: ./.github/workflows/beta-release-validation.yml
+
   ci-gate:
     name: CI gate
-    needs: [changes, go, go-windows, go-macos, docker]
+    needs: [changes, go, go-windows, go-macos, docker, beta-rpm]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -427,6 +432,8 @@ jobs:
           DOCKER: ${{ needs.docker.result }}
           SKIP_APP: ${{ needs.changes.outputs.skip_app }}
           RELEASE: ${{ inputs.release_build == true }}
+          BETA: ${{ needs.beta-rpm.result }}
+          VALIDATE_RELEASE: ${{ needs.changes.outputs.validate_release }}
         run: |
           set -eu
           test "$CHANGES" = success
@@ -434,6 +441,11 @@ jobs:
           case "$SKIP_APP" in
             false) test "$WINDOWS" = success; test "$MACOS" = success ;;
             true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
+          case "$VALIDATE_RELEASE" in
+            true) test "$BETA" = success ;;
+            false) test "$BETA" = skipped ;;
             *) exit 1 ;;
           esac
           if [ "$RELEASE" = true ]; then
