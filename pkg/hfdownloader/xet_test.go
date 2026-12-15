@@ -823,3 +823,89 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		}
 	})
 }
+
+// TestDownloadDisableXet guards the explicit opt-out: its zero value keeps the
+// capability-gated selection, while a disabled run performs no Xet work at all
+// - no helper discovery, no capability probe, no metadata request - and still
+// downloads the file over HTTP.
+func TestDownloadDisableXet(t *testing.T) {
+	payload := []byte("xet opt-out payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+
+	tests := []struct {
+		name         string
+		disable      bool
+		wantProbe    int
+		wantMetadata int32
+		wantTransfer int
+	}{
+		{
+			name:         "zero value keeps the capability-gated selection",
+			wantProbe:    1,
+			wantMetadata: 1,
+			wantTransfer: 1,
+		},
+		{
+			name:    "disabled performs no Xet work and stays on HTTP",
+			disable: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, counters := newXetDownloadHub(t, payload, metadata)
+			out := t.TempDir()
+			var probeCalls int
+			driver := &fakeXetDriver{payload: payload}
+			xet := &xetTransport{
+				probe: func(context.Context) (xetHelperCapability, error) {
+					probeCalls++
+					return xetHelperCompatible, nil
+				},
+				driver: driver,
+			}
+			if tt.disable {
+				// A disabled run must not even look for the installed helper.
+				original := xetHelperSearchDir
+				xetHelperSearchDir = func() (string, error) {
+					t.Error("xet helper discovery ran despite DisableXet")
+					return "", errors.New("helper discovery must not run")
+				}
+				t.Cleanup(func() { xetHelperSearchDir = original })
+			}
+			err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+				OutputDir:    out,
+				OwnershipDir: t.TempDir(),
+				Endpoint:     srv.URL,
+				Verify:       "size",
+				DisableXet:   tt.disable,
+				xet:          xet,
+			}, nil)
+			if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			if probeCalls != tt.wantProbe {
+				t.Errorf("probe calls = %d, want %d", probeCalls, tt.wantProbe)
+			}
+			if got := counters.resolveHead.Load(); got != tt.wantMetadata {
+				t.Errorf("metadata requests = %d, want %d", got, tt.wantMetadata)
+			}
+			if got := len(driver.requests); got != tt.wantTransfer {
+				t.Errorf("driver calls = %d, want %d", got, tt.wantTransfer)
+			}
+			if got := counters.authCalls.Load(); got != tt.wantMetadata {
+				t.Errorf("auth requests = %d, want %d", got, tt.wantMetadata)
+			}
+			if tt.disable && counters.resolveGet.Load() == 0 {
+				t.Error("HTTP payload was never requested for a disabled run")
+			}
+			if !tt.disable && counters.resolveGet.Load() != 0 {
+				t.Errorf("HTTP payload requests = %d, want 0 when the Xet driver ran", counters.resolveGet.Load())
+			}
+			got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("downloaded file = %q, %v", got, err)
+			}
+		})
+	}
+}

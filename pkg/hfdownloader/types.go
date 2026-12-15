@@ -312,6 +312,18 @@ type Settings struct {
 	// downloaded-status record, so it is always written.
 	NoManifest bool
 
+	// DisableXet turns the native Xet transport off for this run. The zero
+	// value keeps the capability-gated selection: when the hfdesk-xet helper
+	// is installed next to the executable, an eligible file may transfer
+	// through it; otherwise every file keeps the HTTP path.
+	//
+	// When set, the run performs no Xet work at all: no helper discovery or
+	// capability probe, no Xet metadata request and no helper process. Every
+	// file then runs the unchanged HTTP path. The setting is an explicit
+	// opt-out, never a capability verdict: it does not fail a download that
+	// would otherwise have used the helper.
+	DisableXet bool
+
 	// NoFriendlyView disables creating the friendly view symlinks (models/, datasets/).
 	// When set, only the HF cache structure (hub/) is created.
 	// This also skips writing the rebuild.sh script since there's nothing to rebuild.
@@ -388,7 +400,8 @@ type Settings struct {
 	// public configuration. Nil lets Download resolve the installed helper
 	// (xet_install.go) and otherwise keeps every transfer on the HTTP path;
 	// tests inject a fake to exercise selection without spawning a process, or
-	// the sidecar client against a fake helper process.
+	// the sidecar client against a fake helper process. DisableXet wins over
+	// this seam: a disabled run never consults or closes an injected transport.
 	xet *xetTransport
 }
 

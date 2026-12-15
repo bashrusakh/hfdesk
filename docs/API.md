@@ -457,7 +457,7 @@ GET  /api/settings
 POST /api/settings
 ```
 
-Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/local storage, extra scan folders, and download routes.
+Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/local storage, extra scan folders, download routes, and the native Xet transport switch.
 
 | Field | Meaning |
 |---|---|
@@ -471,6 +471,7 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | `proxyRevision` | Opaque proxy revision returned by GET, including when `proxy` is omitted. When supplied with a POST `proxy`, the update is conditional on this revision. |
 | `token` | Display mask on GET; omission/null/`********…` preserves, nonempty string sets, empty clears. |
 | `availableRamBytes` | Optional GGUF recommendation RAM budget; `0`/absent unset, negative `400`. |
+| `xetEnabled` | Native Xet transport switch. Enabled by default (the installed `hfdesk-xet` helper is the real capability gate); GET always reports the effective boolean, POST `false` opts out and POST omission/`true` enables. Disabling performs no Xet work: no helper probe, no Xet metadata request, no helper process; every transfer stays on HTTP. A no-op where no helper is installed. |
 | `cacheDir`, `configuredCacheDir`, `effectiveHubDir`, `hubDirSource` | Effective app/friendly root, raw preference, exact Hub root, and Hub derivation source. |
 | `localDir`, `localScanDirs` | Flat download root and independent scan roots. |
 | `downloadRoutes` | Closed route-key map to destination folders. |

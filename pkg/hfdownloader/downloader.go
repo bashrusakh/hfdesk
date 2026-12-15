@@ -149,7 +149,14 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 	// explicit call after wg.Wait is the guaranteed "no transfer active" point;
 	// the deferred call covers paths that never reach the loop. A close failure
 	// is a warning, never a transfer or job failure.
-	xetResolver := newXetTransportResolver(cfg.xet)
+	//
+	// An explicitly disabled run owns no transport at all: the injected seam is
+	// ignored too, so there is nothing to close.
+	injectedXet := cfg.xet
+	if cfg.DisableXet {
+		injectedXet = nil
+	}
+	xetResolver := newXetTransportResolver(injectedXet)
 	var closeXetOnce sync.Once
 	closeXet := func() {
 		closeXetOnce.Do(func() {
@@ -190,7 +197,14 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 	// matter how many items ask, and deliberately does not memoize a start that
 	// an item's own cancellation interrupted, so a later item retries or falls
 	// back to HTTP instead of inheriting that context error.
+	//
+	// DisableXet is the explicit opt-out and returns before any discovery: a
+	// disabled run never probes the helper and never asks for Xet metadata, so
+	// every item keeps the unchanged HTTP path.
 	resolveXet := func(selectionCtx context.Context) *xetTransport {
+		if cfg.DisableXet {
+			return nil
+		}
 		return xetResolver.resolve(selectionCtx, func(ctx context.Context) *xetTransport {
 			dir, err := xetHelperSearchDir()
 			if err != nil {

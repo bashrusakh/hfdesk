@@ -1458,6 +1458,63 @@ func TestAvailableRAMBytesPersistsAndReloads(t *testing.T) {
 	}
 }
 
+// TestXetEnabledPersistsAndReloads guards the native-Xet switch end to end:
+// GET reports the enabled default, POST false opts out (live config, job
+// manager config and the config file), an update that omits the field keeps
+// it, a restart observes the persisted opt-out, and POST true opts back in.
+func TestXetEnabledPersistsAndReloads(t *testing.T) {
+	path := isolateTokenConfig(t)
+	cfg := DefaultConfig()
+	cfg.CacheDir = t.TempDir()
+	s := newTestServerWithConfig(t, cfg)
+
+	if got := settingsFor(t, s).XetEnabled; !got {
+		t.Fatal("default GET xetEnabled = false, want true")
+	}
+
+	if resp := requireTokenSettingsOK(t, s, `{"xetEnabled":false}`); strings.Contains(resp, "warning") {
+		t.Fatalf("unexpected persistence warning: %s", resp)
+	}
+	if got := settingsFor(t, s).XetEnabled; got {
+		t.Fatal("GET after opt-out = true, want false")
+	}
+	if got := s.snapshotConfig().XetEnabled; got {
+		t.Fatal("live config XetEnabled = true after opt-out, want false")
+	}
+	if got := s.jobs.snapshotConfig().XetEnabled; got {
+		t.Fatal("job manager config XetEnabled = true after opt-out, want false")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !bytes.Contains(data, []byte(`"xet-enabled": false`)) {
+		t.Fatalf("xet-enabled false not persisted to config file: %s", data)
+	}
+
+	// A later update that omits the field preserves the opt-out.
+	requireTokenSettingsOK(t, s, `{"connections": 3}`)
+	if got := settingsFor(t, s).XetEnabled; got {
+		t.Fatal("omitted xetEnabled did not preserve false")
+	}
+
+	// Fresh server + ApplyConfigToServer must observe the persisted value.
+	restarted := DefaultConfig()
+	if err := ApplyConfigToServer(&restarted); err != nil {
+		t.Fatalf("ApplyConfigToServer: %v", err)
+	}
+	if restarted.XetEnabled {
+		t.Error("after reload XetEnabled = true, want false")
+	}
+
+	// An explicit true opts back in.
+	requireTokenSettingsOK(t, s, `{"xetEnabled":true}`)
+	if got := settingsFor(t, s).XetEnabled; !got {
+		t.Fatal("GET after opt-in = false, want true")
+	}
+}
+
 // --- Backoff / negative-stall-timeout regression coverage ---
 
 // TestApplyConfigToServer_StallTimeoutRejectsNegative verifies finding #4 at the
