@@ -5,6 +5,18 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.4.0-beta.2] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.2.md](docs/releases/1.4.0-beta.2.md).
+
+### Added
+
+- Native Xet helper release assets for macOS arm64 (`hfdesk-xet_darwin_arm64_<tag>`) and Windows amd64 (`hfdesk-xet_windows_amd64_<tag>.exe`) beside the existing Linux amd64 helper; macOS amd64 and Linux arm64 release assets remain HTTP-only (#143).
+- A **Native Xet downloads** setting (`xetEnabled` in the settings API, `xet-enabled` in the config file) to disable the native Xet transport; it is enabled by default, and disabling it performs no helper probe, Xet metadata request or helper process, so every transfer stays on HTTP (#143).
+- The Xet helper supports safe staging-file opens on Windows: it rejects reparse points and anything that is not a regular file of exactly the declared size, and keeps the handle for bounded writes (#143).
+
 ## [1.4.0-beta.1] - 2026-12-15
 
 Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
