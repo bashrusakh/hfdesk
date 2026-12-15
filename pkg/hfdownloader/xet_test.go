@@ -26,6 +26,10 @@ var (
 	xetTestCommit    = "deadbeefcafe"
 	xetTestAuthRoute = "https://hub.example/api/models/owner/repo/xet-read-token/deadbeefcafe"
 
+	// xetTestResolveURL is the pinned resolve request the test metadata is
+	// served from; xetTestAuthRoute is bound to its origin.
+	xetTestResolveURL = "https://hub.example/owner/repo/resolve/" + xetTestCommit + "/model.bin"
+
 	// xetTestAuthPath is where the fake Hub serves the CAS seed.
 	xetTestAuthPath = "/xet-read-token"
 
@@ -50,7 +54,13 @@ func TestParseXetFileDescriptor(t *testing.T) {
 		setXetMetadataHeaders(h, xetTestFileID, xetTestCommit, 4096, xetTestAuthRoute)
 		return h
 	}
-	full := &xetFileDescriptor{fileID: xetTestFileID, size: 4096, commit: xetTestCommit, authRoute: xetTestAuthRoute}
+	full := &xetFileDescriptor{
+		fileID:        xetTestFileID,
+		size:          4096,
+		commit:        xetTestCommit,
+		authRoute:     xetTestAuthRoute,
+		resolveOrigin: xetOrigin(xetTestResolveURL),
+	}
 
 	tests := []struct {
 		name   string
@@ -113,25 +123,86 @@ func TestParseXetFileDescriptor(t *testing.T) {
 		{"rel with multiple relation types", func(h http.Header) {
 			h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-reconstruction-info xet-auth"`, xetTestAuthRoute))
 		}, xetTestCommit, full},
+		{"cross-origin https auth route", func(h http.Header) {
+			h.Set(headerLink, `<https://evil.example/token>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"scheme downgrade auth route", func(h http.Header) {
+			h.Set(headerLink, `<http://hub.example/token>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"different port auth route", func(h http.Header) {
+			h.Set(headerLink, `<https://hub.example:8443/token>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"userinfo auth route", func(h http.Header) {
+			h.Set(headerLink, `<https://user:secret@hub.example/token>; rel="xet-auth"`)
+		}, xetTestCommit, nil},
+		{"cross-origin refresh route fallback", func(h http.Header) {
+			h.Del(headerLink)
+			h.Set(headerXetRefreshRoute, "https://evil.example/token")
+		}, xetTestCommit, nil},
 	}
-	// The comma case wants a descriptor with the comma-bearing route; it is
+	// Routes that are not literally xetTestAuthRoute but are still trusted are
 	// expressed separately to keep the table's want values literal.
 	t.Run("comma inside auth URL does not split the link", func(t *testing.T) {
 		route := "https://hub.example/token?a=1,2"
 		h := base()
 		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth", <https://other.example/x>; rel="next"`, route))
-		got := parseXetFileDescriptor(h, xetTestCommit, 4096)
+		got := parseXetFileDescriptor(h, xetTestResolveURL, xetTestCommit, 4096)
+		if got == nil || got.authRoute != route {
+			t.Fatalf("auth route = %+v, want %q", got, route)
+		}
+	})
+	t.Run("same-origin https with a default port and mixed-case host", func(t *testing.T) {
+		route := "https://HUB.example:443/token"
+		h := base()
+		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth"`, route))
+		got := parseXetFileDescriptor(h, xetTestResolveURL, xetTestCommit, 4096)
+		if got == nil || got.authRoute != route {
+			t.Fatalf("auth route = %+v, want %q", got, route)
+		}
+	})
+	t.Run("custom endpoint trusts its own origin", func(t *testing.T) {
+		resolveURL := "https://mirror.example/owner/repo/resolve/" + xetTestCommit + "/model.bin"
+		route := "https://mirror.example/token"
+		h := base()
+		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth"`, route))
+		got := parseXetFileDescriptor(h, resolveURL, xetTestCommit, 4096)
+		if got == nil || got.authRoute != route {
+			t.Fatalf("auth route = %+v, want %q", got, route)
+		}
+	})
+	t.Run("custom endpoint rejects the standard Hub route", func(t *testing.T) {
+		resolveURL := "https://mirror.example/owner/repo/resolve/" + xetTestCommit + "/model.bin"
+		h := base()
+		h.Set(headerLink, `<https://huggingface.co/token>; rel="xet-auth"`)
+		if got := parseXetFileDescriptor(h, resolveURL, xetTestCommit, 4096); got != nil {
+			t.Fatalf("descriptor = %+v, want nil for the standard Hub route on a custom endpoint", got)
+		}
+	})
+	t.Run("standard Hub rejects a custom endpoint route", func(t *testing.T) {
+		resolveURL := "https://huggingface.co/owner/repo/resolve/" + xetTestCommit + "/model.bin"
+		h := base()
+		h.Set(headerLink, `<https://mirror.example/token>; rel="xet-auth"`)
+		if got := parseXetFileDescriptor(h, resolveURL, xetTestCommit, 4096); got != nil {
+			t.Fatalf("descriptor = %+v, want nil for a custom route on the standard Hub", got)
+		}
+	})
+	t.Run("loopback http test endpoint", func(t *testing.T) {
+		resolveURL := "http://127.0.0.1:8080/owner/repo/resolve/" + xetTestCommit + "/model.bin"
+		route := "http://127.0.0.1:8080/token"
+		h := base()
+		h.Set(headerLink, fmt.Sprintf(`<%s>; rel="xet-auth"`, route))
+		got := parseXetFileDescriptor(h, resolveURL, xetTestCommit, 4096)
 		if got == nil || got.authRoute != route {
 			t.Fatalf("auth route = %+v, want %q", got, route)
 		}
 	})
 	t.Run("planned size mismatch is not Xet", func(t *testing.T) {
-		if got := parseXetFileDescriptor(base(), xetTestCommit, 8192); got != nil {
+		if got := parseXetFileDescriptor(base(), xetTestResolveURL, xetTestCommit, 8192); got != nil {
 			t.Fatalf("descriptor = %+v, want nil for a size mismatch", got)
 		}
 	})
 	t.Run("unknown planned size is not Xet", func(t *testing.T) {
-		if got := parseXetFileDescriptor(base(), xetTestCommit, 0); got != nil {
+		if got := parseXetFileDescriptor(base(), xetTestResolveURL, xetTestCommit, 0); got != nil {
 			t.Fatalf("descriptor = %+v, want nil when the planned size is unknown", got)
 		}
 	})
@@ -140,7 +211,7 @@ func TestParseXetFileDescriptor(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := base()
 			tt.mutate(h)
-			got := parseXetFileDescriptor(h, tt.pinned, 4096)
+			got := parseXetFileDescriptor(h, xetTestResolveURL, tt.pinned, 4096)
 			if tt.want == nil {
 				if got != nil {
 					t.Fatalf("descriptor = %+v, want nil", got)
@@ -174,7 +245,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 			if got := r.Header.Get("Authorization"); got != "Bearer tok" {
 				t.Errorf("Authorization = %q, want bearer token", got)
 			}
-			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 1234, xetTestAuthRoute)
+			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 1234, "http://"+r.Host+xetTestAuthPath)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
@@ -183,7 +254,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		if err != nil || desc == nil {
 			t.Fatalf("discover = %+v, %v; want a descriptor", desc, err)
 		}
-		if desc.fileID != xetTestFileID || desc.size != 1234 || desc.commit != xetTestCommit || desc.authRoute != xetTestAuthRoute {
+		if wantRoute := srv.URL + xetTestAuthPath; desc.fileID != xetTestFileID || desc.size != 1234 || desc.commit != xetTestCommit || desc.authRoute != wantRoute {
 			t.Fatalf("descriptor = %+v", *desc)
 		}
 		if got := requests.Load(); got != 1 {
@@ -201,7 +272,7 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		var requests atomic.Int32
 		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
-			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 4321, xetTestAuthRoute)
+			setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 4321, "http://"+r.Host+xetTestAuthPath)
 			w.Header().Set("Location", cdn.URL+"/blob")
 			w.WriteHeader(http.StatusFound)
 		}))
@@ -294,7 +365,13 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 }
 
 func TestSelectTransferBackend(t *testing.T) {
-	valid := &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit, authRoute: xetTestAuthRoute}
+	valid := &xetFileDescriptor{
+		fileID:        xetTestFileID,
+		size:          32,
+		commit:        xetTestCommit,
+		authRoute:     xetTestAuthRoute,
+		resolveOrigin: xetOrigin(xetTestResolveURL),
+	}
 	tests := []struct {
 		name       string
 		desc       *xetFileDescriptor
@@ -312,6 +389,13 @@ func TestSelectTransferBackend(t *testing.T) {
 		{"planned size mismatch", valid, xetTestCommit, 64, xetHelperCompatible, transferBackendHTTP},
 		{"unknown planned size", valid, xetTestCommit, 0, xetHelperCompatible, transferBackendHTTP},
 		{"invalid descriptor", &xetFileDescriptor{fileID: xetTestFileID, size: 32, commit: xetTestCommit}, xetTestCommit, 32, xetHelperCompatible, transferBackendHTTP},
+		{"cross-origin auth route", &xetFileDescriptor{
+			fileID:        xetTestFileID,
+			size:          32,
+			commit:        xetTestCommit,
+			authRoute:     "https://evil.example/token",
+			resolveOrigin: xetOrigin(xetTestResolveURL),
+		}, xetTestCommit, 32, xetHelperCompatible, transferBackendHTTP},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -331,7 +415,7 @@ func TestChooseXetBackend(t *testing.T) {
 				heads.Add(1)
 			}
 			if metadata {
-				setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 64, xetTestAuthRoute)
+				setXetMetadataHeaders(w.Header(), xetTestFileID, xetTestCommit, 64, "http://"+r.Host+xetTestAuthPath)
 			}
 			w.WriteHeader(http.StatusOK)
 		}))

@@ -6,9 +6,12 @@ package hfdownloader
 // The CAS session seed of one Xet file. A pinned resolve response names the
 // Hub's own token endpoint (the descriptor's auth route); a bounded request to
 // it, carrying the same Hub Authorization as the metadata request, grants a
-// short-lived CAS endpoint and access token. The seed is a secret: it travels
-// only into the helper's framed start_transfer message (xet_client.go) and is
-// never logged, formatted, persisted or put into a public shape.
+// short-lived CAS endpoint and access token. The route is used only when it is
+// same-origin with the resolve request that produced the metadata
+// (xetAuthRouteTrusted); Hub metadata never redirects the Hub token to another
+// origin. The seed is a secret: it travels only into the helper's framed
+// start_transfer message (xet_client.go) and is never logged, formatted,
+// persisted or put into a public shape.
 //
 // The seed itself is never refreshed proactively. A token that expires
 // mid-transfer is reported by the helper as its classified auth error; the
@@ -129,8 +132,8 @@ func xetSeedCASURLValid(value string) bool {
 }
 
 // xetAuthRouteReachable reports whether the Hub Authorization may be sent to
-// route: https anywhere, plain http only to a loopback test endpoint. Any
-// other route is a capability miss, never a request carrying the Hub token.
+// route on transport grounds: https anywhere, plain http only to a loopback
+// test endpoint.
 func xetAuthRouteReachable(route *url.URL) bool {
 	switch route.Scheme {
 	case "https":
@@ -140,6 +143,52 @@ func xetAuthRouteReachable(route *url.URL) bool {
 	default:
 		return false
 	}
+}
+
+// xetAuthRouteTrusted reports whether the Hub Authorization may be sent to
+// route. Hub metadata is not a trust anchor: the route must be same-origin
+// with the pinned resolve request that produced it (scheme, host and effective
+// port; host case-insensitive, default port normalized), carry no userinfo,
+// and be reachable. Any other route is a capability miss, never a request
+// carrying the Hub token. resolveOrigin is the canonical origin from xetOrigin.
+func xetAuthRouteTrusted(route, resolveOrigin string) bool {
+	u, err := url.Parse(route)
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	if !xetAuthRouteReachable(u) {
+		return false
+	}
+	return resolveOrigin != "" && xetOrigin(route) == resolveOrigin
+}
+
+// xetOrigin returns the canonical origin of rawURL -- lowercased scheme and
+// host with the scheme's default port made explicit -- or "" when rawURL has
+// no http(s) host. Two URLs are same-origin exactly when their canonical
+// origins are equal.
+func xetOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	var port string
+	switch scheme {
+	case "http":
+		port = "80"
+	case "https":
+		port = "443"
+	default:
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		port = p
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
 }
 
 // isLoopbackHost reports whether host names this machine.
@@ -162,12 +211,16 @@ func isLoopbackHost(host string) bool {
 // same policy as the metadata discovery; genuine caller cancellation
 // propagates. Redirects are never followed: the Hub Authorization must not
 // reach another origin than the route itself.
+//
+// Defense in depth: parse-time validity already binds the route to the
+// resolve origin (xetAuthRouteTrusted), and this check repeats that same rule
+// before any Authorization is attached, so a descriptor built by another path
+// can never redirect the Hub token to a different origin.
 func fetchXetAuthSeed(parentCtx context.Context, httpc *http.Client, token string, desc *xetFileDescriptor) (xetAuthDescriptor, bool, error) {
 	if desc == nil || desc.authRoute == "" || httpc == nil {
 		return xetAuthDescriptor{}, false, nil
 	}
-	route, err := url.Parse(desc.authRoute)
-	if err != nil || route.Host == "" || !xetAuthRouteReachable(route) {
+	if !xetAuthRouteTrusted(desc.authRoute, desc.resolveOrigin) {
 		return xetAuthDescriptor{}, false, nil
 	}
 

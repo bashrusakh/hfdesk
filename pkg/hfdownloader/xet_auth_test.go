@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -131,27 +130,40 @@ func TestXetAuthSeedFormattingIsRedacted(t *testing.T) {
 	}
 }
 
-func TestXetAuthRouteReachable(t *testing.T) {
+func TestXetAuthRouteTrusted(t *testing.T) {
+	const (
+		hubResolve      = "https://hub.example/owner/repo/resolve/deadbeef/model.bin"
+		customResolve   = "https://mirror.example/owner/repo/resolve/deadbeef/model.bin"
+		loopbackResolve = "http://127.0.0.1:8080/owner/repo/resolve/deadbeef/model.bin"
+	)
 	tests := []struct {
-		route string
-		want  bool
+		name    string
+		route   string
+		resolve string
+		want    bool
 	}{
-		{"https://hub.example/xet-read-token", true},
-		{"http://127.0.0.1:8080/xet-read-token", true},
-		{"http://localhost:8080/xet-read-token", true},
-		{"http://[::1]:8080/xet-read-token", true},
-		{"http://192.0.2.1/xet-read-token", false},
-		{"http://hub.example/xet-read-token", false},
-		{"ftp://hub.example/xet-read-token", false},
+		{"same-origin https", "https://hub.example/xet-read-token", hubResolve, true},
+		{"mixed-case host and explicit default port", "https://HUB.example:443/xet-read-token", hubResolve, true},
+		{"cross-origin https", "https://evil.example/xet-read-token", hubResolve, false},
+		{"scheme downgrade", "http://hub.example/xet-read-token", hubResolve, false},
+		{"different port", "https://hub.example:8443/xet-read-token", hubResolve, false},
+		{"userinfo", "https://user:secret@hub.example/xet-read-token", hubResolve, false},
+		{"loopback http test endpoint", "http://127.0.0.1:8080/xet-read-token", loopbackResolve, true},
+		{"loopback http route for an https resolve", "http://127.0.0.1:8080/xet-read-token", hubResolve, false},
+		{"plain http non-loopback", "http://192.0.2.1/xet-read-token", "http://192.0.2.1/owner/repo/resolve/deadbeef/model.bin", false},
+		{"custom endpoint same origin", "https://mirror.example/xet-read-token", customResolve, true},
+		{"custom endpoint with the standard Hub route", "https://huggingface.co/xet-read-token", customResolve, false},
+		{"standard Hub with a custom endpoint route", "https://mirror.example/xet-read-token", "https://huggingface.co/owner/repo/resolve/deadbeef/model.bin", false},
+		{"ftp route", "ftp://hub.example/xet-read-token", hubResolve, false},
+		{"route without a host", "https:///xet-read-token", hubResolve, false},
+		{"missing resolve origin", "https://hub.example/xet-read-token", "", false},
 	}
 	for _, tt := range tests {
-		u, err := url.Parse(tt.route)
-		if err != nil {
-			t.Fatalf("parse %q: %v", tt.route, err)
-		}
-		if got := xetAuthRouteReachable(u); got != tt.want {
-			t.Errorf("xetAuthRouteReachable(%q) = %v, want %v", tt.route, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if got := xetAuthRouteTrusted(tt.route, xetOrigin(tt.resolve)); got != tt.want {
+				t.Errorf("xetAuthRouteTrusted = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -164,10 +176,11 @@ func TestFetchXetAuthSeed(t *testing.T) {
 		srv := httptest.NewServer(handler)
 		t.Cleanup(srv.Close)
 		return &xetFileDescriptor{
-			fileID:    xetTestFileID,
-			size:      1,
-			commit:    xetTestCommit,
-			authRoute: srv.URL + xetTestAuthPath,
+			fileID:        xetTestFileID,
+			size:          1,
+			commit:        xetTestCommit,
+			authRoute:     srv.URL + xetTestAuthPath,
+			resolveOrigin: xetOrigin(srv.URL),
 		}, srv
 	}
 
@@ -266,9 +279,10 @@ func TestFetchXetAuthSeed(t *testing.T) {
 	t.Run("transport failure is a capability miss", func(t *testing.T) {
 		srv := httptest.NewServer(http.NotFoundHandler())
 		route := srv.URL + xetTestAuthPath
+		origin := xetOrigin(srv.URL)
 		client := srv.Client()
 		srv.Close()
-		desc := &xetFileDescriptor{authRoute: route}
+		desc := &xetFileDescriptor{authRoute: route, resolveOrigin: origin}
 		seed, ok, err := fetchXetAuthSeed(context.Background(), client, "", desc)
 		if err != nil || ok {
 			t.Fatalf("fetch = %+v, %v, %v; want a capability miss", seed, ok, err)
@@ -313,11 +327,60 @@ func TestFetchXetAuthSeed(t *testing.T) {
 	})
 
 	t.Run("unreachable scheme is never contacted", func(t *testing.T) {
-		desc := &xetFileDescriptor{authRoute: "http://192.0.2.1/xet-read-token"}
+		desc := &xetFileDescriptor{authRoute: "http://192.0.2.1/xet-read-token", resolveOrigin: "http://192.0.2.1:80"}
 		seed, ok, err := fetchXetAuthSeed(context.Background(), http.DefaultClient, "", desc)
 		if err != nil || ok {
 			t.Fatalf("fetch = %+v, %v, %v; want a capability miss without a request", seed, ok, err)
 		}
+	})
+
+	// An auth route outside the resolve origin is a capability miss: the Hub
+	// Authorization is never attached, so the target receives no request.
+	countingTarget := func(t *testing.T) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+		t.Cleanup(srv.Close)
+		return srv, &calls
+	}
+	assertUntrusted := func(t *testing.T, calls *atomic.Int32, client *http.Client, desc *xetFileDescriptor) {
+		t.Helper()
+		seed, ok, err := fetchXetAuthSeed(context.Background(), client, "hf_hub_synthetic", desc)
+		if err != nil || ok {
+			t.Fatalf("fetch = %+v, %v, %v; want a capability miss", seed, ok, err)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("the untrusted target received %d requests; the Hub auth must not leave the trusted origin", got)
+		}
+	}
+	t.Run("cross-origin https route is never contacted", func(t *testing.T) {
+		var calls atomic.Int32
+		foreign := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+		t.Cleanup(foreign.Close)
+		desc := &xetFileDescriptor{authRoute: foreign.URL + xetTestAuthPath, resolveOrigin: "https://hub.example:443"}
+		assertUntrusted(t, &calls, foreign.Client(), desc)
+	})
+	t.Run("different port is never contacted", func(t *testing.T) {
+		other, calls := countingTarget(t)
+		trusted, _ := countingTarget(t)
+		desc := &xetFileDescriptor{authRoute: other.URL + xetTestAuthPath, resolveOrigin: xetOrigin(trusted.URL)}
+		assertUntrusted(t, calls, other.Client(), desc)
+	})
+	t.Run("scheme downgrade is never contacted", func(t *testing.T) {
+		target, calls := countingTarget(t)
+		desc := &xetFileDescriptor{
+			authRoute:     target.URL + xetTestAuthPath,
+			resolveOrigin: "https://" + strings.TrimPrefix(target.URL, "http://"),
+		}
+		assertUntrusted(t, calls, target.Client(), desc)
+	})
+	t.Run("userinfo is never contacted", func(t *testing.T) {
+		target, calls := countingTarget(t)
+		desc := &xetFileDescriptor{
+			authRoute:     "http://user:secret@" + strings.TrimPrefix(target.URL, "http://") + xetTestAuthPath,
+			resolveOrigin: xetOrigin(target.URL),
+		}
+		assertUntrusted(t, calls, target.Client(), desc)
 	})
 
 	t.Run("redirect is not followed off-origin", func(t *testing.T) {

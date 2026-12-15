@@ -85,6 +85,14 @@ without it every transfer keeps the HTTP path, and a helper failure never
 fails a download that has not started; an in-flight transfer keeps its own
 deterministic error (see "Resume identity" for the staging rules).
 
+The auth route named by the pinned resolve metadata is used only when it is
+same-origin with the resolve request that produced it: same scheme, host and
+effective port (host case-insensitive, default port normalized), with no
+userinfo. Hub metadata cannot redirect the Hub Authorization to another
+origin. An unsafe route is a capability miss -- the HTTP path runs unchanged
+and no request carrying the token is made -- never an auth error; a 401/403
+from the trusted route stays a hard failure.
+
 `Settings.DisableXet` is the explicit opt-out. When set, the run performs no
 Xet work at all: no helper discovery or capability probe, no Xet metadata
 request and no helper process. Every file then runs the unchanged HTTP path.

@@ -393,10 +393,16 @@ func fakeXetTransferRequest(t *testing.T) xetTransferRequest {
 		t.Fatalf("create the staging payload: %v", err)
 	}
 	return xetTransferRequest{
-		Descriptor: xetFileDescriptor{fileID: xetTestFileID, size: 16, commit: xetTestCommit, authRoute: xetTestAuthRoute},
-		Staging:    staging,
-		Size:       16,
-		Units:      []xetUnit{{Start: 0, End: 7}, {Start: 12, End: 15}},
+		Descriptor: xetFileDescriptor{
+			fileID:        xetTestFileID,
+			size:          16,
+			commit:        xetTestCommit,
+			authRoute:     xetTestAuthRoute,
+			resolveOrigin: xetOrigin(xetTestResolveURL),
+		},
+		Staging: staging,
+		Size:    16,
+		Units:   []xetUnit{{Start: 0, End: 7}, {Start: 12, End: 15}},
 	}
 }
 

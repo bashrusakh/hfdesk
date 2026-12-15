@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +44,11 @@ type xetFileDescriptor struct {
 	size      int64  // X-Linked-Size: the actual file size
 	commit    string // X-Repo-Commit: the commit the metadata describes
 	authRoute string // Link rel="xet-auth", else X-Xet-Refresh-Route
+	// resolveOrigin is the canonical origin (xetOrigin) of the pinned resolve
+	// request that produced this descriptor. The auth route is usable only
+	// when it is same-origin with it: Hub metadata is not a trust anchor for
+	// another origin, and the Hub Authorization must never travel there.
+	resolveOrigin string
 }
 
 // validFor reports whether the descriptor describes pinnedCommit, matches the
@@ -74,19 +78,22 @@ func (d *xetFileDescriptor) validFor(pinnedCommit string, expectedSize int64) bo
 	if d.size <= 0 || expectedSize <= 0 || d.size != expectedSize {
 		return false
 	}
-	return validXetAuthRoute(d.authRoute)
+	return xetAuthRouteTrusted(d.authRoute, d.resolveOrigin)
 }
 
 // parseXetFileDescriptor builds a descriptor from resolve response headers. It
 // returns nil unless every retained field is present and usable for
 // pinnedCommit and expectedSize: a missing/mismatched commit, a missing or
-// malformed Xet hash, a missing or inconsistent size, and a missing/malformed
-// auth route all mean "not Xet".
-func parseXetFileDescriptor(header http.Header, pinnedCommit string, expectedSize int64) *xetFileDescriptor {
+// malformed Xet hash, a missing or inconsistent size, and an auth route that is
+// missing, malformed or not bound to the origin of resolveURL all mean "not
+// Xet". Binding at parse time makes an unsafe route indistinguishable from
+// absent capability, so no later stage can send the Hub Authorization to it.
+func parseXetFileDescriptor(header http.Header, resolveURL, pinnedCommit string, expectedSize int64) *xetFileDescriptor {
 	desc := &xetFileDescriptor{
-		fileID:    strings.ToLower(strings.TrimSpace(header.Get(headerXetHash))),
-		commit:    strings.TrimSpace(header.Get(headerRepoCommit)),
-		authRoute: xetAuthRoute(header),
+		fileID:        strings.ToLower(strings.TrimSpace(header.Get(headerXetHash))),
+		commit:        strings.TrimSpace(header.Get(headerRepoCommit)),
+		authRoute:     xetAuthRoute(header),
+		resolveOrigin: xetOrigin(resolveURL),
 	}
 	if size, err := strconv.ParseInt(strings.TrimSpace(header.Get(headerXetLinkedSize)), 10, 64); err == nil {
 		desc.size = size
@@ -105,19 +112,6 @@ func xetAuthRoute(header http.Header) string {
 		return route
 	}
 	return strings.TrimSpace(header.Get(headerXetRefreshRoute))
-}
-
-// validXetAuthRoute reports whether route is an absolute http(s) URL, the
-// shape of both Hub auth-route forms.
-func validXetAuthRoute(route string) bool {
-	if route == "" {
-		return false
-	}
-	u, err := url.Parse(route)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return u.Scheme == "http" || u.Scheme == "https"
 }
 
 // linkValue is one "<target>; params" entry of a Link header.
@@ -252,7 +246,7 @@ func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, to
 	default:
 		return nil, nil
 	}
-	return parseXetFileDescriptor(resp.Header, pinnedCommit, expectedSize), nil
+	return parseXetFileDescriptor(resp.Header, resolveURL, pinnedCommit, expectedSize), nil
 }
 
 // xetHelperCapability is the injected native Xet helper's reported state.

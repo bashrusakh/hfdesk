@@ -109,7 +109,13 @@ func (d *reportingXetDriver) Transfer(ctx context.Context, req xetTransferReques
 }
 
 func xetTestDescriptor(size int64) xetFileDescriptor {
-	return xetFileDescriptor{fileID: xetTestFileID, size: size, commit: xetTestCommit, authRoute: xetTestAuthRoute}
+	return xetFileDescriptor{
+		fileID:        xetTestFileID,
+		size:          size,
+		commit:        xetTestCommit,
+		authRoute:     xetTestAuthRoute,
+		resolveOrigin: xetOrigin(xetTestResolveURL),
+	}
 }
 
 func xetCheckpointTestItem(size int) PlanItem {
