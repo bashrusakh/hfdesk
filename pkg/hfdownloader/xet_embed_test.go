@@ -9,6 +9,7 @@ package hfdownloader
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,24 +21,54 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
-// withEmbeddedXetPayload injects payload as this platform's embedded helper
-// and points extraction at a private temporary cache root. It returns the
-// cache root and restores both seams when the test ends.
-func withEmbeddedXetPayload(t *testing.T, payload []byte) string {
+// withEmbeddedXetFiles injects files as this platform's embedded payload
+// source and points extraction at a private temporary cache root. It returns
+// the cache root and restores both seams when the test ends.
+func withEmbeddedXetFiles(t *testing.T, files fstest.MapFS) string {
 	t.Helper()
 	cache := t.TempDir()
 	originalFS, originalCacheDir := xetEmbeddedHelperFS, xetHelperCacheDir
-	xetEmbeddedHelperFS = fstest.MapFS{
-		xetEmbeddedHelperPath(): &fstest.MapFile{Data: payload},
-	}
+	xetEmbeddedHelperFS = files
 	xetHelperCacheDir = func() (string, error) { return cache, nil }
 	t.Cleanup(func() {
 		xetEmbeddedHelperFS = originalFS
 		xetHelperCacheDir = originalCacheDir
 	})
 	return cache
+}
+
+// withEmbeddedXetPayload injects payload as this platform's raw embedded
+// helper.
+func withEmbeddedXetPayload(t *testing.T, payload []byte) string {
+	t.Helper()
+	return withEmbeddedXetFiles(t, fstest.MapFS{
+		xetEmbeddedHelperPath(): &fstest.MapFile{Data: payload},
+	})
+}
+
+// gzipPayload compresses payload for the embedded gzip form.
+func gzipPayload(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(payload); err != nil {
+		t.Fatalf("gzip the payload: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("finish the gzip payload: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// withEmbeddedXetGzipPayload injects the gzip form of payload.
+func withEmbeddedXetGzipPayload(t *testing.T, payload []byte) string {
+	t.Helper()
+	return withEmbeddedXetFiles(t, fstest.MapFS{
+		xetEmbeddedHelperGzipPath(): &fstest.MapFile{Data: gzipPayload(t, payload)},
+	})
 }
 
 func TestEmbeddedXetHelperExtractsPrivateExecutable(t *testing.T) {
@@ -91,6 +122,109 @@ func TestEmbeddedXetHelperExtractsPrivateExecutable(t *testing.T) {
 				t.Fatalf("%s dir permissions = %o, want 0700", name, perm)
 			}
 		}
+	}
+}
+
+func TestEmbeddedXetHelperExtractsGzipPayload(t *testing.T) {
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	withEmbeddedXetGzipPayload(t, payload)
+
+	path, err := extractEmbeddedXetHelper()
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the extracted helper: %v", err)
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("extracted bytes = %q, want the decompressed payload", data)
+	}
+	digest := sha256.Sum256(payload)
+	if got, want := filepath.Base(filepath.Dir(path)), hex.EncodeToString(digest[:xetHelperDigestPrefixBytes]); got != want {
+		t.Fatalf("content-addressed directory = %q, want the SHA-256 of the decompressed bytes %q", got, want)
+	}
+}
+
+func TestEmbeddedXetHelperPrefersGzipPayload(t *testing.T) {
+	want := []byte("gzip wins")
+	withEmbeddedXetFiles(t, fstest.MapFS{
+		xetEmbeddedHelperPath():     &fstest.MapFile{Data: []byte("raw loses")},
+		xetEmbeddedHelperGzipPath(): &fstest.MapFile{Data: gzipPayload(t, want)},
+	})
+
+	path, err := extractEmbeddedXetHelper()
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("extracted bytes = %q, want the gzip payload %q", data, want)
+	}
+}
+
+func TestEmbeddedXetHelperRejectsOversizedPayload(t *testing.T) {
+	original := xetHelperMaxPayloadBytes
+	xetHelperMaxPayloadBytes = 8
+	t.Cleanup(func() { xetHelperMaxPayloadBytes = original })
+
+	payload := []byte("0123456789") // 10 bytes, above the injected bound
+	cases := map[string]fstest.MapFS{
+		"raw":  {xetEmbeddedHelperPath(): &fstest.MapFile{Data: payload}},
+		"gzip": {xetEmbeddedHelperGzipPath(): &fstest.MapFile{Data: gzipPayload(t, payload)}},
+	}
+	for name, files := range cases {
+		t.Run(name, func(t *testing.T) {
+			cache := withEmbeddedXetFiles(t, files)
+			path, err := extractEmbeddedXetHelper()
+			if err == nil {
+				t.Fatalf("extract = %q, nil; want the oversize rejection", path)
+			}
+			if path != "" {
+				t.Fatalf("extract returned %q with an error", path)
+			}
+			if errors.Is(err, errXetEmbeddedHelperAbsent) {
+				t.Fatalf("an oversized payload was reported as absent: %v", err)
+			}
+			entries, readErr := os.ReadDir(cache)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("an oversized payload wrote cache entries: %v", entries)
+			}
+		})
+	}
+}
+
+func TestEmbeddedXetHelperRejectsCorruptGzipPayload(t *testing.T) {
+	valid := gzipPayload(t, []byte("corrupt me"))
+	badChecksum := append([]byte(nil), valid...)
+	badChecksum[len(badChecksum)-1] ^= 0xff
+	cases := map[string][]byte{
+		"not gzip":     []byte("not a gzip stream"),
+		"truncated":    valid[:len(valid)-6],
+		"bad checksum": badChecksum,
+	}
+	for name, compressed := range cases {
+		t.Run(name, func(t *testing.T) {
+			withEmbeddedXetFiles(t, fstest.MapFS{
+				xetEmbeddedHelperGzipPath(): &fstest.MapFile{Data: compressed},
+			})
+			path, err := extractEmbeddedXetHelper()
+			if err == nil {
+				t.Fatalf("extract = %q, nil; want the corrupt stream rejection", path)
+			}
+			if path != "" {
+				t.Fatalf("extract returned %q with an error", path)
+			}
+			if errors.Is(err, errXetEmbeddedHelperAbsent) {
+				t.Fatalf("a corrupt gzip payload was reported as absent: %v", err)
+			}
+		})
 	}
 }
 
@@ -274,6 +408,125 @@ func TestEmbeddedXetHelperConcurrentExtraction(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), ".hfdesk-xet-") {
 			t.Fatalf("concurrent extraction left temporary residue: %s", entry.Name())
 		}
+	}
+}
+
+func TestEmbeddedXetHelperPrunesOldVersions(t *testing.T) {
+	withEmbeddedXetPayload(t, []byte("prune payload"))
+	path, err := extractEmbeddedXetHelper()
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	versionDir := filepath.Dir(path)
+	group := filepath.Dir(versionDir)
+	current := filepath.Base(versionDir)
+	// The current version must survive even when it is the oldest.
+	oldest := time.Now().Add(-10 * time.Hour)
+	if err := os.Chtimes(versionDir, oldest, oldest); err != nil {
+		t.Fatal(err)
+	}
+	ages := map[string]time.Duration{
+		"0000000000000001": -4 * time.Hour,
+		"0000000000000002": -3 * time.Hour,
+		"0000000000000003": -2 * time.Hour,
+		"0000000000000004": -1 * time.Hour,
+	}
+	for name, age := range ages {
+		dir := filepath.Join(group, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(age)
+		if err := os.Chtimes(dir, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := extractEmbeddedXetHelper(); err != nil {
+		t.Fatalf("extract again: %v", err)
+	}
+	entries, err := os.ReadDir(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		got[entry.Name()] = true
+	}
+	want := map[string]bool{current: true, "0000000000000003": true, "0000000000000004": true}
+	if len(got) != len(want) {
+		t.Fatalf("surviving versions = %v, want %v", got, want)
+	}
+	for name := range want {
+		if !got[name] {
+			t.Fatalf("surviving versions = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestEmbeddedXetHelperPruneIgnoresRemovalErrors(t *testing.T) {
+	withEmbeddedXetPayload(t, []byte("prune error payload"))
+	path, err := extractEmbeddedXetHelper()
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	group := filepath.Dir(filepath.Dir(path))
+	for _, name := range []string{"0000000000000011", "0000000000000012", "0000000000000013", "0000000000000014"} {
+		if err := os.Mkdir(filepath.Join(group, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := xetHelperRemoveAll
+	xetHelperRemoveAll = func(string) error { return errors.New("sharing violation") }
+	t.Cleanup(func() { xetHelperRemoveAll = original })
+
+	if _, err := extractEmbeddedXetHelper(); err != nil {
+		t.Fatalf("extract with a failing remover: %v", err)
+	}
+	entries, err := os.ReadDir(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 5 {
+		t.Fatalf("version directories after a failed prune = %d, want the current one plus four untouched", len(entries))
+	}
+}
+
+func TestEmbeddedXetHelperFailsClosedWhenTargetCannotBeReplaced(t *testing.T) {
+	withEmbeddedXetPayload(t, []byte("genuine payload"))
+	path, err := extractEmbeddedXetHelper()
+	if err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		t.Fatalf("make the helper writable: %v", err)
+	}
+	stale := []byte("stale payload")
+	if err := os.WriteFile(path, stale, 0o600); err != nil {
+		t.Fatalf("tamper with the helper: %v", err)
+	}
+
+	originalRename, originalRemove := xetHelperRename, xetHelperRemove
+	xetHelperRename = func(string, string) error { return errors.New("sharing violation") }
+	xetHelperRemove = func(string) error { return errors.New("sharing violation") }
+	t.Cleanup(func() {
+		xetHelperRename = originalRename
+		xetHelperRemove = originalRemove
+	})
+
+	got, err := extractEmbeddedXetHelper()
+	if err == nil {
+		t.Fatalf("extract = %q, nil; want a bounded failure", got)
+	}
+	if got != "" {
+		t.Fatalf("extract returned %q with an error; a stale file must never be returned", got)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !bytes.Equal(data, stale) {
+		t.Fatalf("the unreplaceable target changed unexpectedly: %q", data)
 	}
 }
 

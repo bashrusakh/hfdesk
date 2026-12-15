@@ -10,16 +10,34 @@ package hfdownloader
 // the fallback when external discovery finds nothing.
 //
 // The embed input is xetbin/binaries. Payload files are named
-// hfdesk-xet_<goos>_<goarch>[.exe], are gitignored, and are never committed:
-// a committed .keep keeps the directory (and `//go:embed all:xetbin/binaries`)
-// non-empty in a source checkout. A build embeds every payload present at
-// compile time, so release packaging must place exactly the matching one.
+// hfdesk-xet_<goos>_<goarch>[.exe], or the gzip form of that name with a .gz
+// suffix, are gitignored, and are never committed: a committed .keep keeps the
+// directory (and `//go:embed all:xetbin/binaries`) non-empty in a source
+// checkout. A build embeds every payload present at compile time, so release
+// packaging must place exactly the matching one. cmd/hfdesk-xet-pack produces
+// the gzip form; when a platform's raw and gzip payloads are both embedded the
+// gzip form wins deterministically (exactly one payload is expected in
+// practice).
+//
+// A gzip payload is decompressed in memory under a fixed hard size bound,
+// and the SHA-256 of the DECOMPRESSED helper bytes is what names the cache
+// directory and what is verified before anything is published. A corrupt or
+// oversized stream is an extraction failure, never a capability miss.
+//
+// After a verified extraction the helper cache is pruned best-effort: only
+// sibling content-addressed version directories are candidates, the current
+// version and at most two most recently modified others are kept, and every
+// error is ignored. Pruning is not a security or liveness boundary: a running
+// helper may keep an old version alive (Windows then reports a sharing
+// violation, which is ignored), and a failed removal only leaves residue.
 //
 // Nothing here is a public setting, and no path or payload reaches a log
 // record: the extraction target is an implementation detail of the helper
 // boundary.
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -30,6 +48,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"time"
 )
 
@@ -50,7 +69,18 @@ const (
 	// always re-verified against the full digest, so a prefix collision can
 	// only cause a rewrite, never trust in the wrong bytes.
 	xetHelperDigestPrefixBytes = 8
+
+	// xetHelperPruneKeepOthers is how many stale content-addressed version
+	// directories survive pruning besides the current one.
+	xetHelperPruneKeepOthers = 2
 )
+
+// xetHelperMaxPayloadBytes bounds the helper payload held in memory, whether
+// it is embedded raw or decompressed from gzip (a gzip bomb is rejected before
+// anything is written). It is a package variable, not a public setting, so
+// tests can exercise the bound without producing a huge stream. The real
+// helper is ~17 MiB today; the bound leaves room for growth.
+var xetHelperMaxPayloadBytes int64 = 64 << 20
 
 //go:embed all:xetbin/binaries
 var xetHelperEmbedded embed.FS
@@ -80,6 +110,58 @@ func xetEmbeddedHelperName() string {
 // xetEmbeddedHelperPath is the slash-separated embed path of that payload.
 func xetEmbeddedHelperPath() string {
 	return xetHelperPayloadDir + "/" + xetEmbeddedHelperName()
+}
+
+// xetEmbeddedHelperGzipPath is the slash-separated embed path of the gzip form
+// of that payload. When both forms exist the gzip form is the one used.
+func xetEmbeddedHelperGzipPath() string {
+	return xetEmbeddedHelperPath() + ".gz"
+}
+
+// readEmbeddedXetHelperPayload returns this platform's helper bytes from the
+// embedded payload source, decompressing the gzip form when present. A
+// missing payload is errXetEmbeddedHelperAbsent; a present but corrupt or
+// oversized payload is an error, and the raw form is not silently substituted
+// for a broken gzip one.
+func readEmbeddedXetHelperPayload() ([]byte, error) {
+	compressed, err := fs.ReadFile(xetEmbeddedHelperFS, xetEmbeddedHelperGzipPath())
+	switch {
+	case err == nil:
+		return decompressXetHelperPayload(compressed)
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("read the embedded xet helper: %w", err)
+	}
+	payload, err := fs.ReadFile(xetEmbeddedHelperFS, xetEmbeddedHelperPath())
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errXetEmbeddedHelperAbsent
+		}
+		return nil, fmt.Errorf("read the embedded xet helper: %w", err)
+	}
+	if int64(len(payload)) > xetHelperMaxPayloadBytes {
+		return nil, fmt.Errorf("the embedded xet helper exceeds the size limit: %w", os.ErrInvalid)
+	}
+	return payload, nil
+}
+
+// decompressXetHelperPayload inflates a gzip helper payload under the hard
+// size bound. Reading to EOF makes gzip verify its checksum, so a truncated or
+// corrupted stream is an error; a stream that hits the bound is rejected
+// before the bound can be exceeded.
+func decompressXetHelperPayload(compressed []byte) ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, fmt.Errorf("decompress the embedded xet helper: %w", err)
+	}
+	defer reader.Close()
+	payload, err := io.ReadAll(io.LimitReader(reader, xetHelperMaxPayloadBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("decompress the embedded xet helper: %w", err)
+	}
+	if int64(len(payload)) > xetHelperMaxPayloadBytes {
+		return nil, fmt.Errorf("the embedded xet helper exceeds the size limit: %w", os.ErrInvalid)
+	}
+	return payload, nil
 }
 
 // xetEmbeddedHelperErrorSummary reduces an extraction error to a bounded,
@@ -113,12 +195,9 @@ func xetEmbeddedHelperErrorSummary(err error) string {
 // an atomic rename. The returned path is verified against the full payload
 // digest, so a caller never receives unverified bytes.
 func extractEmbeddedXetHelper() (string, error) {
-	payload, err := fs.ReadFile(xetEmbeddedHelperFS, xetEmbeddedHelperPath())
+	payload, err := readEmbeddedXetHelperPayload()
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", errXetEmbeddedHelperAbsent
-		}
-		return "", fmt.Errorf("read the embedded xet helper: %w", err)
+		return "", err
 	}
 	if len(payload) == 0 {
 		return "", errXetEmbeddedHelperAbsent
@@ -151,18 +230,22 @@ func extractEmbeddedXetHelper() (string, error) {
 		return "", err
 	}
 	if matches {
+		pruneXetHelperVersions(group, filepath.Base(dir))
 		return target, nil
 	}
 	if err := writeEmbeddedXetHelper(dir, target, payload, digest); err != nil {
 		return "", err
 	}
+	pruneXetHelperVersions(group, filepath.Base(dir))
 	return target, nil
 }
 
 // ensureXetHelperDir requires path to be a real directory (never a symlink)
 // and creates it 0700 when missing. With private, an existing directory's
-// group/other bits are tightened to 0700 on Unix. Errors name the base name
-// only: a cache path may embed a user name.
+// group/other bits are tightened to 0700 on Unix. Windows has no POSIX mode
+// bits: the directory inherits the per-user cache ACL, and ACL hardening is
+// outside this boundary. Errors name the base name only: a cache path may
+// embed a user name.
 func ensureXetHelperDir(path string, private bool) error {
 	info, err := os.Lstat(path)
 	switch {
@@ -193,11 +276,85 @@ func ensureXetHelperDir(path string, private bool) error {
 	return nil
 }
 
+// xetHelperRemoveAll removes one stale version directory. It is a package
+// variable so tests can inject a failing remover (a Windows sharing violation
+// for a running helper is the real-world case).
+var xetHelperRemoveAll = removeXetHelperVersionDir
+
+// isXetHelperDigestName reports whether name has the shape of a
+// content-addressed version directory (the hex digest prefix).
+func isXetHelperDigestName(name string) bool {
+	if len(name) != 2*xetHelperDigestPrefixBytes {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
+}
+
+// pruneXetHelperVersions best-effort removes old content-addressed version
+// directories under group, keeping current and the xetHelperPruneKeepOthers
+// most recently modified others. Only real directories with a digest-shaped
+// name are candidates, so the current version is never removed even when it is
+// the oldest, and no file or symlink is ever touched. Every error is ignored:
+// pruning must never fail a download, and on Windows a running helper's .exe
+// cannot be deleted at all. Concurrent extractors may race here; the worst
+// outcome is that a version another process was about to start is gone, which
+// is a capability miss (HTTP fallback), never a wrong-bytes publication.
+func pruneXetHelperVersions(group, current string) {
+	entries, err := os.ReadDir(group)
+	if err != nil {
+		return
+	}
+	type version struct {
+		name     string
+		modified time.Time
+	}
+	stale := make([]version, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == current || !entry.IsDir() || !isXetHelperDigestName(name) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		stale = append(stale, version{name: name, modified: info.ModTime()})
+	}
+	// Newest first; the name breaks mtime ties deterministically.
+	sort.Slice(stale, func(i, j int) bool {
+		if stale[i].modified.Equal(stale[j].modified) {
+			return stale[i].name > stale[j].name
+		}
+		return stale[i].modified.After(stale[j].modified)
+	})
+	for i := xetHelperPruneKeepOthers; i < len(stale); i++ {
+		_ = xetHelperRemoveAll(filepath.Join(group, stale[i].name))
+	}
+}
+
+// removeXetHelperVersionDir removes one pruned version directory. On Windows a
+// published helper is read-only, which blocks deletion, so that attribute is
+// cleared first (best-effort); a running helper still fails with a sharing
+// violation, which pruning ignores.
+func removeXetHelperVersionDir(path string) error {
+	if runtime.GOOS == "windows" {
+		_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && d.Type()&os.ModeSymlink == 0 {
+				_ = os.Chmod(p, 0o600)
+			}
+			return nil
+		})
+	}
+	return os.RemoveAll(path)
+}
+
 // xetHelperFileMatches reports whether target is a regular file (never a
-// symlink) whose bytes hash to want and that is executable by its owner. A
-// mismatch is not an error: the caller replaces it. The open file is checked
-// against the inspected entry, so a path swapped between Lstat and Open is a
-// mismatch rather than a read through the new target.
+// symlink) whose bytes hash to want and that, where the platform has an
+// executable mode bit, is executable by its owner. A mismatch is not an error:
+// the caller replaces it. The open file is checked against the inspected
+// entry, so a path swapped between Lstat and Open is a mismatch rather than a
+// read through the new target.
 func xetHelperFileMatches(target string, want [sha256.Size]byte) (bool, error) {
 	info, err := os.Lstat(target)
 	if err != nil {
@@ -234,10 +391,11 @@ func xetHelperFileMatches(target string, want [sha256.Size]byte) (bool, error) {
 }
 
 // writeEmbeddedXetHelper writes payload to a private temporary file in dir,
-// makes it durable and owner-executable, renames it over target and verifies
-// the result. The rename is the publication: it never follows a symlink at
-// target, and a concurrent extractor that wins the same content-addressed name
-// wrote the same bytes, so the post-rename verification accepts either winner.
+// makes it durable and applies the platform's helper hardening, renames it
+// over target and verifies the result. The rename is the publication: it never
+// follows a symlink at target, and a concurrent extractor that wins the same
+// content-addressed name wrote the same bytes, so the post-rename verification
+// accepts either winner.
 func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.Size]byte) error {
 	tmp, err := os.CreateTemp(dir, ".hfdesk-xet-*.tmp")
 	if err != nil {
@@ -246,7 +404,7 @@ func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.S
 	tmpName := tmp.Name()
 	discard := func() {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		removeXetHelperFile(tmpName)
 	}
 	if _, err := tmp.Write(payload); err != nil {
 		discard()
@@ -256,25 +414,21 @@ func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.S
 		discard()
 		return fmt.Errorf("sync the xet helper: %w", err)
 	}
-	if runtime.GOOS != "windows" {
-		// Read-only and executable for the owner. The helper is never edited
-		// in place: different bytes get a different content-addressed path.
-		if err := tmp.Chmod(0o500); err != nil {
-			discard()
-			return fmt.Errorf("make the xet helper executable: %w", err)
-		}
+	if err := hardenXetHelperFile(tmp); err != nil {
+		discard()
+		return fmt.Errorf("protect the xet helper: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+		removeXetHelperFile(tmpName)
 		return fmt.Errorf("close the xet helper: %w", err)
 	}
 	if err := publishXetHelper(tmpName, target, digest); err != nil {
-		_ = os.Remove(tmpName)
+		removeXetHelperFile(tmpName)
 		return fmt.Errorf("publish the xet helper: %w", err)
 	}
 	// A winner accepted without a rename leaves this extractor's temporary
 	// file behind; after a successful rename the name is already gone.
-	_ = os.Remove(tmpName)
+	removeXetHelperFile(tmpName)
 	matches, err := xetHelperFileMatches(target, digest)
 	if err != nil {
 		return err
@@ -285,20 +439,30 @@ func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.S
 	return nil
 }
 
+// xetHelperRename and xetHelperRemove are the publication seams. They are
+// package variables so tests can inject the Windows failure modes (an open or
+// running target refuses both) without a real sharing violation.
+var (
+	xetHelperRename = os.Rename
+	xetHelperRemove = os.Remove
+)
+
 // publishXetHelper publishes tmpName as target. On Unix the rename atomically
 // replaces whatever entry is there (including a symlink) and cannot fail for
 // an existing target. Windows cannot replace a target that is open or running,
 // so a concurrent extractor's verified winner is accepted as publication, and
-// otherwise the unverified entry is removed and the rename retried a bounded
+// otherwise the mismatched entry is removed and the rename retried a bounded
 // number of times. Removing it is safe: a mismatch is either invalid or
-// re-extracted by the next attempt.
+// re-extracted by the next attempt. If it cannot be replaced, the error is
+// returned and the stale file is never handed to the caller: the extraction
+// fails and the caller keeps the HTTP transport.
 func publishXetHelper(tmpName, target string, digest [sha256.Size]byte) error {
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
 		}
-		if err = os.Rename(tmpName, target); err == nil {
+		if err = xetHelperRename(tmpName, target); err == nil {
 			return nil
 		}
 		// Another extractor may have published the same content-addressed
@@ -306,9 +470,49 @@ func publishXetHelper(tmpName, target string, digest [sha256.Size]byte) error {
 		if matches, matchErr := xetHelperFileMatches(target, digest); matchErr == nil && matches {
 			return nil
 		}
-		if removeErr := os.Remove(target); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		// A published helper is read-only on Windows, which blocks both the
+		// rename and the removal until the attribute is cleared.
+		clearXetHelperReadOnly(target)
+		if removeErr := xetHelperRemove(target); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			continue
 		}
 	}
 	return err
+}
+
+// hardenXetHelperFile applies the strongest protection the standard library
+// exposes on this platform to the written helper. Unix: read and execute for
+// the owner only (0500); the helper is never edited in place, different bytes
+// get a different content-addressed path. Windows has no POSIX mode bits -
+// os.Chmod only toggles the read-only attribute, which is set here. ACLs,
+// Defender and SmartScreen are outside this boundary: the file inherits the
+// per-user cache directory's ACL and nothing here configures or bypasses them.
+func hardenXetHelperFile(f *os.File) error {
+	if runtime.GOOS == "windows" {
+		return f.Chmod(0o400)
+	}
+	return f.Chmod(0o500)
+}
+
+// clearXetHelperReadOnly clears the Windows read-only attribute before a
+// mismatched target or a temporary file is removed. Unix needs nothing: the
+// rename replaces the target atomically and the mode belongs to the old inode.
+// Only a real regular file is touched, so a symlink target never re-attributes
+// the file it points at; removing the link itself needs no attribute change.
+func clearXetHelperReadOnly(path string) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	_ = os.Chmod(path, 0o600)
+}
+
+// removeXetHelperFile removes a file this package created, clearing the
+// Windows read-only attribute first. Errors are ignored: this is cleanup.
+func removeXetHelperFile(path string) {
+	clearXetHelperReadOnly(path)
+	_ = os.Remove(path)
 }
