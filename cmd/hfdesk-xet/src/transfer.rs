@@ -749,18 +749,25 @@ mod tests {
         let file = staged(&path, 16, 0xAA);
         let mut writer = UnitWriter::new(file, Unit { start: 4, end: 11 });
 
-        // Out-of-unit offsets are refused before the file is touched.
-        assert_eq!(writer.write_chunk(7, &[1]), Err(ErrorClass::Integrity));
+        // The unit is an absolute inclusive range: [4, 11] holds eight
+        // bytes, so offset 7 is the last in-unit byte and offset 8 is one
+        // past it. Out-of-unit offsets are refused before the file is
+        // touched.
+        assert_eq!(writer.write_chunk(8, &[1]), Err(ErrorClass::Integrity));
         assert_eq!(writer.write_chunk(9, &[1]), Err(ErrorClass::Integrity));
         assert!(writer.write_chunk(0, &[1, 2, 3]).is_ok());
         assert_eq!(writer.write_chunk(1, &[9]), Err(ErrorClass::Integrity));
+        // The inclusive boundary itself is writable.
+        assert!(writer.write_chunk(7, &[4]).is_ok());
 
-        // `seek_write` placed the accepted chunk at the absolute offset and
-        // left every byte outside the unit alone.
+        // `seek_write` placed the accepted chunks at their absolute offsets
+        // and left every byte outside the unit alone.
         let bytes = std::fs::read(&path).expect("read payload");
         assert_eq!(&bytes[4..7], &[1, 2, 3]);
+        assert_eq!(&bytes[11..12], &[4]);
         assert_eq!(&bytes[..4], &[0xAA; 4]);
-        assert_eq!(&bytes[7..], &[0xAA; 9]);
+        assert_eq!(&bytes[7..11], &[0xAA; 4]);
+        assert_eq!(&bytes[12..], &[0xAA; 4]);
     }
 
     #[test]
