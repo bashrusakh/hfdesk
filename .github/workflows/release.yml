@@ -56,26 +56,37 @@ jobs:
 
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
-    needs: create-release
+    # The helper artifacts feed the embedded payload below, so the Go build
+    # waits for both native helper jobs. Without that wiring the download
+    # steps would race the artifact uploads.
+    needs: [create-release, build-xet-helper, build-xet-helper-macos-windows]
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
+          # xet_helper marks the platforms with a native helper build; only
+          # those legs embed a payload. darwin amd64 and linux arm64 have no
+          # native runner/toolchain here and stay HTTP-only.
           - os: linux
             arch: amd64
             ext: ""
+            xet_helper: true
           - os: linux
             arch: arm64
             ext: ""
+            xet_helper: false
           - os: darwin
             arch: amd64
             ext: ""
+            xet_helper: false
           - os: darwin
             arch: arm64
             ext: ""
+            xet_helper: true
           - os: windows
             arch: amd64
             ext: ".exe"
+            xet_helper: true
 
     steps:
       - name: Checkout
@@ -115,6 +126,24 @@ jobs:
           go run ./cmd/hfdesk/genico.go
           rsrc -ico cmd/hfdesk/hfdesk.ico -o cmd/hfdesk/resource_windows_amd64.syso
           rsrc -ico cmd/hfdesk/hfdesk.ico -manifest cmd/hfdesk-desktop/hfdesk.manifest -o cmd/hfdesk-desktop/resource_windows_amd64.syso
+
+      # The matching helper from the native helper jobs is packed into the
+      # embed input directory under its platform payload name (gzip), so the
+      # linker embeds it into the binary it builds. The other two legs skip
+      # both steps and carry no payload.
+      - name: Download Xet helper for embedding
+        if: ${{ matrix.xet_helper }}
+        uses: actions/download-artifact@v8
+        with:
+          name: hfdesk-xet-helper-${{ matrix.os }}-${{ matrix.arch }}
+          path: embed
+
+      - name: Pack the embedded Xet helper
+        if: ${{ matrix.xet_helper }}
+        run: |
+          go run ./cmd/hfdesk-xet-pack \
+            -helper "embed/hfdesk-xet${{ matrix.ext }}" \
+            -goos ${{ matrix.os }} -goarch ${{ matrix.arch }}
 
       - name: Build binary
         env:
@@ -188,11 +217,31 @@ jobs:
       # verified build toolchain, not a declared MSRV. The runner image ships
       # rustup, so no extra action is needed to select the version.
       - name: Set up Rust
+        id: rust
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
           rustc --version
           cargo --version
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      # The registry, git checkouts and the release target directory are the
+      # expensive parts of the build. The key is per runner OS, rustc version
+      # and Cargo.lock, so a changed toolchain or dependency set starts a new
+      # cache, and a miss only rebuilds. Cargo verifies crate checksums
+      # against Cargo.lock (--locked) and fingerprints its own artifacts, so
+      # a stale or partial restore never changes what is built.
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            cmd/hfdesk-xet/target
+          key: ${{ runner.os }}-cargo-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('cmd/hfdesk-xet/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-rust-${{ steps.rust.outputs.version }}-
+            ${{ runner.os }}-cargo-
 
       - name: Build helper
         working-directory: cmd/hfdesk-xet
@@ -219,6 +268,20 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           files: dist/hfdesk-xet_linux_amd64_${{ steps.version.outputs.tag }}
           make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
+
+      # The Go release build downloads this artifact to embed the same helper
+      # into the binaries; it is a workflow artifact, not a release asset.
+      - name: Stage embedded helper input
+        run: |
+          mkdir -p embed
+          cp cmd/hfdesk-xet/target/release/hfdesk-xet embed/hfdesk-xet
+
+      - name: Upload helper for embedding
+        uses: actions/upload-artifact@v7
+        with:
+          name: hfdesk-xet-helper-linux-amd64
+          path: embed/hfdesk-xet
+          if-no-files-found: error
 
   # The helper for the other platforms with an established native runner:
   # macos-latest is Apple silicon and windows-latest is amd64. The asset name
@@ -269,12 +332,28 @@ jobs:
       # image ships rustup, so no extra action is needed. Bash is explicit
       # because the Windows default shell is pwsh.
       - name: Set up Rust
+        id: rust
         shell: bash
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
           rustc --version
           cargo --version
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      # Same cache contract as the Linux helper job: per runner OS, rustc
+      # version and Cargo.lock, with a miss only causing a rebuild.
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            cmd/hfdesk-xet/target
+          key: ${{ runner.os }}-cargo-rust-${{ steps.rust.outputs.version }}-${{ hashFiles('cmd/hfdesk-xet/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-rust-${{ steps.rust.outputs.version }}-
+            ${{ runner.os }}-cargo-
 
       - name: Build helper
         shell: bash
@@ -325,6 +404,21 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           files: dist/hfdesk-xet_${{ matrix.os }}_${{ matrix.arch }}_${{ steps.version.outputs.tag }}${{ matrix.ext }}
           make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
+
+      # The Go release build downloads this artifact to embed the same helper
+      # into the binaries; it is a workflow artifact, not a release asset.
+      - name: Stage embedded helper input
+        shell: bash
+        run: |
+          mkdir -p embed
+          cp "cmd/hfdesk-xet/target/release/hfdesk-xet${{ matrix.ext }}" "embed/hfdesk-xet${{ matrix.ext }}"
+
+      - name: Upload helper for embedding
+        uses: actions/upload-artifact@v7
+        with:
+          name: hfdesk-xet-helper-${{ matrix.os }}-${{ matrix.arch }}
+          path: embed/hfdesk-xet${{ matrix.ext }}
+          if-no-files-found: error
 
   linux-desktop:
     name: Build Linux RPM
@@ -395,10 +489,91 @@ jobs:
           files: /tmp/rpm-output/**/*.rpm
           make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
 
+  # The archive bundle is the third delivery form: one archive per Go build
+  # platform with the binary, the Windows desktop host and the helper when
+  # that platform has one. Raw binaries and helper assets stay published
+  # separately, and no build output, model data or Cargo sources enter an
+  # archive.
+  release-archives:
+    name: Bundle release archives
+    runs-on: ubuntu-latest
+    needs: [create-release, build, build-xet-helper, build-xet-helper-macos-windows]
+    steps:
+      - name: Download release assets
+        env:
+          TAG: ${{ needs.create-release.outputs.tag }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$TAG" -D release-assets -R "$REPO"
+          ls -l release-assets/
+
+      - name: Assemble archives
+        env:
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          set -eu
+          mkdir -p dist stage
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os="${platform%/*}"
+            arch="${platform#*/}"
+            ext=""
+            if [ "$os" = windows ]; then ext=".exe"; fi
+            base="hfdesk-${os}-${arch}"
+            dir="stage/${base}"
+            mkdir -p "$dir"
+            cp "release-assets/hfdesk_${os}_${arch}_${TAG}${ext}" "${dir}/hfdesk${ext}"
+            helper="release-assets/hfdesk-xet_${os}_${arch}_${TAG}${ext}"
+            xet_note="This platform has no native Xet helper: Xet downloads stay on HTTP."
+            if [ -f "$helper" ]; then
+              cp "$helper" "${dir}/hfdesk-xet${ext}"
+              xet_note="hfdesk also embeds this helper; the hfdesk-xet file beside it is used first."
+            fi
+            if [ "$os" = windows ] && [ "$arch" = amd64 ]; then
+              cp "release-assets/hfdesk-desktop_windows_amd64_${TAG}.exe" "${dir}/hfdesk-desktop.exe"
+            fi
+            {
+              echo "HFDesk ${TAG} for ${os} ${arch}"
+              echo
+              echo "Contents:"
+              echo "  hfdesk${ext}  the HFDesk server and command line"
+              if [ -f "$helper" ]; then echo "  hfdesk-xet${ext}  the optional native Xet helper"; fi
+              if [ -f "${dir}/hfdesk-desktop.exe" ]; then echo "  hfdesk-desktop.exe  the Windows desktop host"; fi
+              echo
+              echo "The helper is optional: without it, or when it is incompatible,"
+              echo "downloads continue over HTTP. Xet support also needs an endpoint"
+              echo "that serves Xet metadata."
+              echo "$xet_note"
+              echo
+              if [ "$os" = windows ]; then
+                echo "Run hfdesk.exe from this directory; no install step is required."
+              else
+                echo "Run ./hfdesk; mark the helper executable first if it is present:"
+                echo "  chmod +x hfdesk hfdesk-xet"
+              fi
+            } > "${dir}/README.txt"
+            if [ "$os" = windows ]; then
+              (cd stage && zip -qr "../dist/${base}-${TAG}.zip" "$base")
+            else
+              tar -czf "dist/${base}-${TAG}.tar.gz" -C stage "$base"
+            fi
+          done
+          ls -l dist/
+
+      - name: Upload archives
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
+        with:
+          tag_name: ${{ needs.create-release.outputs.tag }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+          make_latest: ${{ needs.create-release.outputs.prerelease == 'true' && 'false' || '' }}
+
   checksums:
     name: Generate checksums
     runs-on: ubuntu-latest
-    needs: [create-release, build, build-xet-helper, build-xet-helper-macos-windows, linux-desktop]
+    needs: [create-release, build, build-xet-helper, build-xet-helper-macos-windows, linux-desktop, release-archives]
     steps:
       - name: Download release assets
         env:
