@@ -5,6 +5,12 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.4.0-beta.1] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.1.md](docs/releases/1.4.0-beta.1.md).
+
 ### Added
 
 - Optional native Xet downloads through an `hfdesk-xet` helper installed beside the executable and built on the official hf-xet stack; without a usable helper or Xet metadata, downloads keep the HTTP path (#143).
