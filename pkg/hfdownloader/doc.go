@@ -558,7 +558,13 @@ renew the CAS session at most once through the same bounded auth route and
 retry only the units still missing; the durable record keeps every committed
 unit. A second auth error, a failed renewal, cancellation during it, or an
 unavailable auth route surfaces its own classified error, never a silent HTTP
-fallback, and the staging pair is preserved.
+fallback, and the staging pair is preserved. Once the shared helper's session
+has failed terminally, a file that has not started yet is a capability miss
+and takes the independent HTTP transport; a transfer already using the helper
+keeps its own deterministic error and its preserved checkpoint, so a helper
+failure is never masked for work in flight, and the helper is never restarted
+within the run. The terminal failure is reported once, with the bounded
+redacted helper stderr and the versions the handshake retained.
 
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported

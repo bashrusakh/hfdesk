@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -476,6 +477,14 @@ func (c *xetHubCounters) recordedAuth() (auth, host []string) {
 	return append([]string(nil), c.authAuth...), append([]string(nil), c.authHost...)
 }
 
+// xetHubFile is one repository file served by the Xet test hub: its payload
+// and the resolve metadata a HEAD carries for it (nil means no Xet metadata).
+type xetHubFile struct {
+	path     string
+	payload  []byte
+	metadata http.Header
+}
+
 // newXetDownloadHub serves a one-file LFS repository whose resolve endpoint
 // answers HEAD with metadata (when non-nil) and GET with payload. A Xet auth
 // route in the metadata is rewritten to this server, which serves the default
@@ -489,21 +498,56 @@ func newXetDownloadHub(t *testing.T, payload []byte, metadata http.Header) (*htt
 // route handler; nil serves the default seed.
 func newXetDownloadHubAuth(t *testing.T, payload []byte, metadata http.Header, authHandler http.HandlerFunc) (*httptest.Server, *xetHubCounters) {
 	t.Helper()
-	sha := singleTestSHA(payload)
+	return newXetDownloadHubFiles(t, []xetHubFile{{path: "model.bin", payload: payload, metadata: metadata}}, authHandler)
+}
+
+// xetResolveFilePath extracts the repository-relative path of a
+// /<repo>/resolve/<revision>/<path> request.
+func xetResolveFilePath(urlPath string) string {
+	const marker = "/resolve/"
+	i := strings.Index(urlPath, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := urlPath[i+len(marker):]
+	j := strings.IndexByte(rest, '/')
+	if j < 0 {
+		return ""
+	}
+	rel, err := url.PathUnescape(rest[j+1:])
+	if err != nil {
+		return ""
+	}
+	return rel
+}
+
+// newXetDownloadHubFiles is the shared multi-file Xet hub: the tree lists
+// every file in order, and each resolve request is answered for its own file
+// (HEAD metadata, GET payload). Every other endpoint behaves as
+// newXetDownloadHubAuth documents.
+func newXetDownloadHubFiles(t *testing.T, files []xetHubFile, authHandler http.HandlerFunc) (*httptest.Server, *xetHubCounters) {
+	t.Helper()
 	counters := &xetHubCounters{seed: xetHubSeed{
 		casURL: fakeXetSeedCASURL,
 		token:  fakeXetSeedToken,
 		expiry: time.Now().Add(time.Hour).Unix(),
 	}}
-	node := fmt.Sprintf(`{"type":"file","path":"model.bin","size":%d,"lfs":{"oid":%q,"size":%d,"sha256":%q}}`,
-		len(payload), sha, len(payload), sha)
+	byPath := make(map[string]xetHubFile, len(files))
+	nodes := make([]string, 0, len(files))
+	for _, f := range files {
+		sha := singleTestSHA(f.payload)
+		nodes = append(nodes, fmt.Sprintf(`{"type":"file","path":%q,"size":%d,"lfs":{"oid":%q,"size":%d,"sha256":%q}}`,
+			f.path, len(f.payload), sha, len(f.payload), sha))
+		byPath[f.path] = f
+	}
+	nodeList := "[" + strings.Join(nodes, ",") + "]"
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/revision/main"):
 			_, _ = w.Write([]byte(fmt.Sprintf(`{"sha":%q}`, xetTestCommit)))
 		case strings.Contains(r.URL.Path, "/tree/"):
-			_, _ = w.Write([]byte("[" + node + "]"))
+			_, _ = w.Write([]byte(nodeList))
 		case strings.HasSuffix(r.URL.Path, xetTestAuthPath):
 			counters.authCalls.Add(1)
 			counters.recordAuth(r)
@@ -516,9 +560,14 @@ func newXetDownloadHubAuth(t *testing.T, payload []byte, metadata http.Header, a
 			w.Header().Set(headerXetTokenExpiry, strconv.FormatInt(counters.seed.expiry, 10))
 			w.WriteHeader(http.StatusOK)
 		case strings.Contains(r.URL.Path, "/resolve/"):
+			file, ok := byPath[xetResolveFilePath(r.URL.Path)]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
 			if r.Method == http.MethodHead {
 				counters.resolveHead.Add(1)
-				served := metadata.Clone()
+				served := file.metadata.Clone()
 				rewriteXetAuthRoute(served, srv.URL+xetTestAuthPath)
 				for name, values := range served {
 					for _, value := range values {
@@ -532,7 +581,7 @@ func newXetDownloadHubAuth(t *testing.T, payload []byte, metadata http.Header, a
 				counters.resolveGet.Add(1)
 			}
 			counters.recordRange(r)
-			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file.payload))
 		default:
 			http.NotFound(w, r)
 		}
