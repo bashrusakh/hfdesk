@@ -9,7 +9,7 @@ marker=$tmp/manifest
 prefix=go-ci-v1-toolchain-deps
 plan() { bash "$script" plan "$mod" "$build" "$marker" "$prefix" "$1"; }
 get() { sed -n "s/^$1=//p"; }
-finalize() { bash "$script" finalize "$mod" "$build" "$marker" "$1" "$2" | get save; }
+finalize() { bash "$script" finalize "$mod" "$build" "$marker" "$1" "$2" "${3:-false}" | get save; }
 # Negative fixtures must verify the diagnostic without emitting Actions annotations.
 assert_incomplete() {
   test "$(finalize true "$1" 2>"$tmp/expected-warning")" = false
@@ -28,11 +28,18 @@ test "$(plan "go-ci-v1-toolchain-other-1-1" | get needs-save)" = true
 warm=$(plan "$prefix-1-1")
 before=$(printf '%s\n' "$warm" | get modules)
 test "$(finalize false "$before")" = false
+printf 'new compiler result' > "$build/b-d"
+test "$(finalize false "$before" true)" = false
+touch -d '2 days ago' "$marker"
+test "$(finalize false "$before" false)" = false
+test "$(finalize false "$before" true)" = true
+touch -d '2 days ago' "$marker"
+test "$(finalize false "$before" true)" = false
 printf 'zip' > "$mod/cache/download/example/b.zip"
 test "$(finalize false "$before")" = true
 test "$(plan "$prefix-2-1" | get needs-save)" = false
 # A partial cache must be repaired even if the primary dependency identity matches.
-rm "$build/a-d"
+rm "$build/a-d" "$build/b-d"
 test "$(plan "$prefix-2-1" | get needs-save)" = true
 assert_incomplete "$before"
 printf 'data' > "$build/a-d"

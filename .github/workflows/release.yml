@@ -38,14 +38,7 @@ jobs:
           VERSION=${RELEASE_VERSION[0]}
           PRERELEASE=${RELEASE_VERSION[1]}
           git fetch origin main:refs/remotes/origin/main
-          # Stable releases must come from main. Beta branches must include
-          # the latest main release/CI contract commit, not necessarily every app change.
-          if [ "$PRERELEASE" = false ]; then
-            git merge-base --is-ancestor HEAD origin/main
-          fi
-          contract=$(git log -1 --format=%H origin/main -- .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docker-publish.yml .github/workflows/beta-release-validation.yml .github/scripts/release-version.sh .github/scripts/release-aliases.sh .github/scripts/build-windows.sh)
-          test -n "$contract"
-          git merge-base --is-ancestor "$contract" HEAD
+          bash .github/scripts/release-contract.sh origin/main "$PRERELEASE"
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
@@ -231,9 +224,10 @@ jobs:
           test -s "hfdesk-desktop_windows_amd64_${TAG}.exe"
           test -n "$(find . -maxdepth 1 -name '*.x86_64.rpm' -type f -size +0c -print -quit)"
           test -n "$(find . -maxdepth 1 -name '*.src.rpm' -type f -size +0c -print -quit)"
+          rm -f checksums.txt
           sha256sum * > checksums.txt
           sha256sum -c checksums.txt
-      - name: Stage complete GitHub release as draft
+      - name: Stage or verify GitHub release
         env:
           TAG: ${{ needs.release-input.outputs.tag }}
           PRERELEASE: ${{ needs.release-input.outputs.prerelease }}
@@ -245,18 +239,24 @@ jobs:
           if [ ! -s release-notes.md ]; then
             printf 'See CHANGELOG.md for release notes.\n' > release-notes.md
           fi
-          if gh release view "$TAG" --json isDraft > "$RUNNER_TEMP/release.json" 2>/dev/null; then
-            # Never modify an already published release on rerun.
-            if [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" != true ]; then
-              echo "Release already published; refusing to overwrite $TAG"
-              exit 1
-            fi
-          else
+          # Listing drafts is supported by the authenticated releases API. A
+          # transport failure must not be interpreted as a missing release.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | if length > 1 then error("duplicate release tag") else .[0] end' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+          if jq -e '. == null' "$RUNNER_TEMP/release.json" >/dev/null; then
             args=(--draft --verify-tag --title "$TAG" --notes-file release-notes.md)
             if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
             gh release create "$TAG" "${args[@]}"
+          elif jq -e '.draft == false' "$RUNNER_TEMP/release.json" >/dev/null; then
+            jq -e --argjson pre "$PRERELEASE" '.prerelease == $pre' "$RUNNER_TEMP/release.json" >/dev/null
+            bash .github/scripts/release-assets.sh release-files "$RUNNER_TEMP/release.json"
+            echo "Published release matches prepared artifacts; leaving it unchanged"
+            exit 0
           fi
           gh release upload "$TAG" release-files/* --clobber
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -e --arg tag "$TAG" --argjson pre "$PRERELEASE" '.[][] | select(.tag_name == $tag and .draft and .prerelease == $pre)' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release.json"
+          bash .github/scripts/release-assets.sh release-files "$RUNNER_TEMP/release.json"
 
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -268,7 +268,7 @@ jobs:
         with:
           pattern: docker-digest-*
           path: ${{ runner.temp }}/digests
-      - name: Publish tested Docker manifest
+      - name: Publish exact tested Docker manifest
         id: promote
         env:
           TAG: ${{ needs.release-input.outputs.tag }}
@@ -281,32 +281,50 @@ jobs:
           done
           test "$amd64" != "$arm64"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          # Query remote tags while holding the publication lock. An older
-          # release may publish its exact tag but must not roll back aliases.
-          git ls-remote --tags --refs origin > "$RUNNER_TEMP/release-refs"
-          cut -f2 "$RUNNER_TEMP/release-refs" | sed 's|^refs/tags/||' > "$RUNNER_TEMP/release-tags"
-          bash .github/scripts/release-aliases.sh "$TAG" < "$RUNNER_TEMP/release-tags" > "$RUNNER_TEMP/image-tags"
-          args=()
-          while IFS= read -r tag; do
-            args+=(--tag "$image:$tag")
-          done < "$RUNNER_TEMP/image-tags"
-          test "${#args[@]}" -gt 0
+          exact="$image:${TAG#v}"
           docker buildx imagetools create --dry-run "$image@$amd64" "$image@$arm64" > "$RUNNER_TEMP/index.json"
           jq -e '([.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort) == ["amd64","arm64"]' "$RUNNER_TEMP/index.json" >/dev/null
-          docker buildx imagetools create "${args[@]}" "$image@$amd64" "$image@$arm64"
-          if grep -Fxq latest "$RUNNER_TEMP/image-tags"; then
-            echo "latest=true" >> "$GITHUB_OUTPUT"
+          # Never replace an already published exact tag. Inspect failures
+          # other than a missing manifest fail closed.
+          if docker buildx imagetools inspect --raw "$exact" > "$RUNNER_TEMP/existing.json" 2>"$RUNNER_TEMP/inspect.err"; then
+            bash .github/scripts/release-manifest.sh "$RUNNER_TEMP/index.json" "$RUNNER_TEMP/existing.json"
           else
-            echo "latest=false" >> "$GITHUB_OUTPUT"
+            cat "$RUNNER_TEMP/inspect.err" >&2
+            grep -Eiq "(manifest unknown|not found|MANIFEST_UNKNOWN)" "$RUNNER_TEMP/inspect.err"
+            docker buildx imagetools create --tag "$exact" "$image@$amd64" "$image@$arm64"
           fi
-      - name: Publish GitHub release after Docker promotion
+          docker buildx imagetools inspect --raw "$exact" > "$RUNNER_TEMP/existing.json"
+          bash .github/scripts/release-manifest.sh "$RUNNER_TEMP/index.json" "$RUNNER_TEMP/existing.json"
+      - name: Publish GitHub release after exact Docker promotion
         env:
           TAG: ${{ needs.release-input.outputs.tag }}
           PRERELEASE: ${{ needs.release-input.outputs.prerelease }}
-          LATEST: ${{ steps.promote.outputs.latest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          args=(--draft=false "--latest=$LATEST")
-          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
-          gh release edit "$TAG" "${args[@]}"
+          if jq -e '.draft == true' "$RUNNER_TEMP/release.json" >/dev/null; then
+            args=(--draft=false --latest=false)
+            if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+            gh release edit "$TAG" "${args[@]}"
+          fi
+      - name: Advance eligible moving aliases
+        env:
+          TAG: ${{ needs.release-input.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -e --arg tag "$TAG" 'any(.[][]; .tag_name == $tag and (.draft | not))' "$RUNNER_TEMP/releases.json" >/dev/null
+          jq -r '.[][] | select((.draft | not) and (.prerelease | not)) | .tag_name' "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/release-tags"
+          bash .github/scripts/release-aliases.sh "$TAG" < "$RUNNER_TEMP/release-tags" > "$RUNNER_TEMP/image-tags"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          args=()
+          while IFS= read -r tag; do
+            [ "$tag" = "${TAG#v}" ] || args+=(--tag "$image:$tag")
+          done < "$RUNNER_TEMP/image-tags"
+          if [ "${#args[@]}" -gt 0 ]; then
+            docker buildx imagetools create "${args[@]}" "$image:${TAG#v}"
+          fi
+          if grep -Fxq latest "$RUNNER_TEMP/image-tags"; then
+            gh release edit "$TAG" --latest=true
+          fi

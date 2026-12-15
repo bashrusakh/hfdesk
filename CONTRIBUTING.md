@@ -45,10 +45,15 @@ version-tag builds write them. PR builds keep their Actions cache.
 
 The `CI gate` includes applicable beta/RPM validation. Stable `vMAJOR.MINOR.PATCH`
 release tags must point to main history; beta tags may point to a feature branch
-that includes the current main release/CI contract. Do not tag an old workflow
+whose release/CI contract matches the current main content. Do not tag an old workflow
 revision. The tag release prepares and checks all artifacts before publication;
-manual Docker publication is not supported. Only the highest stable tag in each
+manual Docker publication is not supported. Only the highest published stable release in each
 version series can advance its moving Docker alias; beta tags never update `latest`.
+Retry the failed publication job using the original artifacts: published assets
+and exact image tags are verified, never overwritten. The exact image is
+published before the GitHub release; moving aliases advance afterwards.
+Successful main pushes refresh a changed host Go compiler cache at most daily
+per dependency/toolchain identity; warm PR caches are not refreshed just for code changes.
 
 ## Branches and commits
 

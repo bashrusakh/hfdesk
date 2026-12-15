@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Test Go cache policy
         run: |
@@ -181,9 +181,10 @@ jobs:
           BUILD: ${{ steps.go-ci-cache.outputs.build }}
           NEEDS_SAVE: ${{ steps.go-ci-plan.outputs.needs-save }}
           OLD_MODULES: ${{ steps.go-ci-plan.outputs.modules }}
+          REFRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
-          bash .github/scripts/go-ci-cache.sh finalize "$MOD" "$BUILD" .ci-go-cache/manifest "$NEEDS_SAVE" "$OLD_MODULES" >> "$GITHUB_OUTPUT"
+          bash .github/scripts/go-ci-cache.sh finalize "$MOD" "$BUILD" .ci-go-cache/manifest "$NEEDS_SAVE" "$OLD_MODULES" "$REFRESH" >> "$GITHUB_OUTPUT"
       - name: Save populated Go CI cache
         if: ${{ needs.changes.outputs.skip_app != 'true' && steps.go-ci-final.outputs.save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

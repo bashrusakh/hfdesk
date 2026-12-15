@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# stdin: canonical Git tag names; stdout: exact Docker tag and eligible moving aliases.
+# stdin: published stable release tags; stdout: exact Docker tag and eligible moving aliases.
 tag=${1:?tag required}
 source "$(dirname "${BASH_SOURCE[0]}")/release-version.sh"
-data=$(release_version "$tag")
+release_version "$tag" >/dev/null
 version=${tag#v}
 printf '%s\n' "$version"
 if [[ "$version" == *-beta.* ]]; then exit 0; fi
