@@ -26,7 +26,7 @@ See [Service mode](docs/SERVICE.md#network-exposure) and [Docker](docs/DOCKER.md
 
 Download a prebuilt binary for Linux, macOS, or Windows from the [Releases](https://github.com/bashrusakh/hfdesk/releases) page. Releases include SHA-256 checksums in `checksums.txt`; verify the downloaded asset before running it.
 
-Go 1.26 or newer is required to build from source. To install the CLI with Go:
+The minimum Go version required to build from source is declared in [go.mod](go.mod). To install the CLI with Go:
 
 ```bash
 go install github.com/bashrusakh/hfdesk/cmd/hfdesk@latest

@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Get version
         id: version
@@ -36,6 +37,15 @@ jobs:
           mapfile -t RELEASE_VERSION <<< "$RELEASE_DATA"
           VERSION=${RELEASE_VERSION[0]}
           PRERELEASE=${RELEASE_VERSION[1]}
+          git fetch origin main:refs/remotes/origin/main
+          # Stable releases must come from main. Beta branches must include
+          # the latest main release/CI contract commit, not necessarily every app change.
+          if [ "$PRERELEASE" = false ]; then
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+          contract=$(git log -1 --format=%H origin/main -- .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/docker-publish.yml .github/workflows/beta-release-validation.yml .github/scripts/release-version.sh .github/scripts/release-aliases.sh .github/scripts/build-windows.sh)
+          test -n "$contract"
+          git merge-base --is-ancestor "$contract" HEAD
           echo "tag=$TAG" >> $GITHUB_OUTPUT
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
@@ -52,8 +62,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    with:
-      checked: true
 
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
@@ -87,7 +95,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.5'
+          go-version-file: go.mod
 
       - name: Get version
         id: version
@@ -101,52 +109,22 @@ jobs:
         if: ${{ matrix.os == 'windows' }}
         run: go install github.com/akavel/rsrc@v0.10.2
 
-      # The icon is generated once and embedded into both Windows binaries.
-      # Every package needs its own resource file: the linker picks up the
-      # .syso file of the package it builds, so the desktop host cannot
-      # borrow the resource of the console host.
-      #
-      # The desktop resource also carries the application manifest: it
-      # declares the version 6 of the common controls, which the choice
-      # dialog of the service gate needs, and it keeps the process at the
-      # rights of the user who starts it.
-      - name: Generate Windows icon resources (Windows only)
-        if: ${{ matrix.os == 'windows' }}
-        run: |
-          go run ./cmd/hfdesk/genico.go
-          rsrc -ico cmd/hfdesk/hfdesk.ico -o cmd/hfdesk/resource_windows_amd64.syso
-          rsrc -ico cmd/hfdesk/hfdesk.ico -manifest cmd/hfdesk-desktop/hfdesk.manifest -o cmd/hfdesk-desktop/resource_windows_amd64.syso
-
-      - name: Build binary
+      - name: Build non-Windows binary
+        if: ${{ matrix.os != 'windows' }}
         env:
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: 0
-        run: |
-          go build -ldflags="-s -w -X main.Version=${{ steps.version.outputs.version }}" \
-            -o hfdesk_${{ matrix.os }}_${{ matrix.arch }}_${{ steps.version.outputs.tag }}${{ matrix.ext }} \
-            ./cmd/hfdesk
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: go build -ldflags="-s -w -X main.Version=$VERSION" -o "hfdesk_${GOOS}_${GOARCH}_${TAG}" ./cmd/hfdesk
 
-      # The desktop host is the second Windows binary. It is built with the
-      # GUI subsystem, so it never opens a console window: the subsystem is a
-      # property of the produced file, and the CI check reads it out of the
-      # PE header of the artifact.
-      - name: Build desktop binary (Windows only)
+      - name: Build and verify Windows artifacts
         if: ${{ matrix.os == 'windows' }}
         env:
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: 0
-        run: |
-          go build -ldflags="-s -w -X main.Version=${{ steps.version.outputs.version }} -H=windowsgui" \
-            -o hfdesk-desktop_${{ matrix.os }}_${{ matrix.arch }}_${{ steps.version.outputs.tag }}${{ matrix.ext }} \
-            ./cmd/hfdesk-desktop
-
-      - name: Cleanup Windows resources (Windows only)
-        if: ${{ matrix.os == 'windows' }}
-        run: |
-          rm -f cmd/hfdesk/resource_windows_amd64.syso cmd/hfdesk/hfdesk.ico
-          rm -f cmd/hfdesk-desktop/resource_windows_amd64.syso
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: bash .github/scripts/build-windows.sh "$VERSION" "$TAG" release
 
       - name: Upload built binaries
         uses: actions/upload-artifact@v7
@@ -222,10 +200,15 @@ jobs:
 
   publish-release:
     name: Publish complete GitHub release
-    needs: [release-input, source-checks, build, linux-desktop]
+    needs: [release-input, source-checks, build, linux-desktop, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
+    concurrency:
+      group: publish-hfdesk-release
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
         with:
@@ -246,10 +229,11 @@ jobs:
           done
           test -s "hfdesk_windows_amd64_${TAG}.exe"
           test -s "hfdesk-desktop_windows_amd64_${TAG}.exe"
-          test -n "$(find . -maxdepth 1 -name '*.rpm' -type f -print -quit)"
+          test -n "$(find . -maxdepth 1 -name '*.x86_64.rpm' -type f -size +0c -print -quit)"
+          test -n "$(find . -maxdepth 1 -name '*.src.rpm' -type f -size +0c -print -quit)"
           sha256sum * > checksums.txt
           sha256sum -c checksums.txt
-      - name: Publish only after all assets are ready
+      - name: Stage complete GitHub release as draft
         env:
           TAG: ${{ needs.release-input.outputs.tag }}
           PRERELEASE: ${{ needs.release-input.outputs.prerelease }}
@@ -273,8 +257,56 @@ jobs:
             gh release create "$TAG" "${args[@]}"
           fi
           gh release upload "$TAG" release-files/* --clobber
-          args=(--draft=false --notes-file release-notes.md)
-          if [ "$PRERELEASE" = true ]; then
-            args+=(--prerelease --latest=false)
+
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: docker-digest-*
+          path: ${{ runner.temp }}/digests
+      - name: Publish tested Docker manifest
+        id: promote
+        env:
+          TAG: ${{ needs.release-input.outputs.tag }}
+        run: |
+          set -euo pipefail
+          amd64="$(cat "$RUNNER_TEMP/digests/docker-digest-amd64/amd64")"
+          arm64="$(cat "$RUNNER_TEMP/digests/docker-digest-arm64/arm64")"
+          for digest in "$amd64" "$arm64"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          test "$amd64" != "$arm64"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          # Query remote tags while holding the publication lock. An older
+          # release may publish its exact tag but must not roll back aliases.
+          git ls-remote --tags --refs origin > "$RUNNER_TEMP/release-refs"
+          cut -f2 "$RUNNER_TEMP/release-refs" | sed 's|^refs/tags/||' > "$RUNNER_TEMP/release-tags"
+          bash .github/scripts/release-aliases.sh "$TAG" < "$RUNNER_TEMP/release-tags" > "$RUNNER_TEMP/image-tags"
+          args=()
+          while IFS= read -r tag; do
+            args+=(--tag "$image:$tag")
+          done < "$RUNNER_TEMP/image-tags"
+          test "${#args[@]}" -gt 0
+          docker buildx imagetools create --dry-run "$image@$amd64" "$image@$arm64" > "$RUNNER_TEMP/index.json"
+          jq -e '([.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort) == ["amd64","arm64"]' "$RUNNER_TEMP/index.json" >/dev/null
+          docker buildx imagetools create "${args[@]}" "$image@$amd64" "$image@$arm64"
+          if grep -Fxq latest "$RUNNER_TEMP/image-tags"; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Publish GitHub release after Docker promotion
+        env:
+          TAG: ${{ needs.release-input.outputs.tag }}
+          PRERELEASE: ${{ needs.release-input.outputs.prerelease }}
+          LATEST: ${{ steps.promote.outputs.latest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--draft=false "--latest=$LATEST")
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
           gh release edit "$TAG" "${args[@]}"

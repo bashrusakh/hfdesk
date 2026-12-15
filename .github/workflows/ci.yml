@@ -26,6 +26,7 @@ jobs:
     outputs:
       skip_app: ${{ steps.diff.outputs.skip_app }}
       validate_config: ${{ steps.diff.outputs.validate_config }}
+      validate_release: ${{ steps.diff.outputs.validate_release }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,13 +47,18 @@ jobs:
           # Unknown history or an empty diff: validate config and run full CI.
           skip_app=true
           validate_config=false
+          validate_release=false
           if [ "$FULL_CI" = true ] || [ -z "$BASE_SHA" ] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD 2>/dev/null ||
              ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths" ||
              [ ! -s "$RUNNER_TEMP/changed-paths" ]; then
             skip_app=false
             validate_config=true
+            validate_release=true
           else
             while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/scripts/release-*|.github/scripts/test-release-*|.github/scripts/build-windows.sh|.github/scripts/pesubsystem.go|.github/workflows/ci.yml|.github/workflows/release.yml|.github/workflows/docker-publish.yml|.github/workflows/beta-release-validation.yml|packaging/rpm/*|cmd/*|internal/*|pkg/*|go.mod|go.sum|CHANGELOG.md|README.md|LICENSE) validate_release=true ;;
+              esac
               case "$path" in
                 renovate.json) validate_config=true ;;
                 .github/workflows/ci.yml) validate_config=true; skip_app=false ;;
@@ -63,6 +69,7 @@ jobs:
           fi
           echo "skip_app=$skip_app" >> "$GITHUB_OUTPUT"
           echo "validate_config=$validate_config" >> "$GITHUB_OUTPUT"
+          echo "validate_release=$validate_release" >> "$GITHUB_OUTPUT"
 
   go:
     needs: changes
@@ -284,7 +291,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.5"
+          go-version-file: go.mod
           cache: true
 
       - name: Vet
@@ -317,53 +324,19 @@ jobs:
       # The empty-chain pruning and ownership path-resolution vanish
       # regressions are symlink-free and privilege-free, so they run here too.
       - name: Test downloader ownership, resume and publication
-        run: go test ./pkg/hfdownloader -count=1 -run '^(TestPrepareStagingPayloadWindowsAllocation|TestOwnershipScopeHeldByLiveProcessBlocksTakeover|TestOwnershipScopeReleasedByCrashedProcess|TestDownload_UnresolvableContentionFailsInsteadOfSkipping|TestRangedMultipart_OutOfOrderRangesProduceExactBytes|TestRangedResumeKeepsAPinnedMatchingIdentity|TestPublishBlobNoReplaceRefusesToOverwrite|TestFinalizeBlobNeverReplacesAnExistingBlob|TestDownloadSingle_ResumesFromExistingPartial|TestDownloadFlatModeRoutesExcludeEachOther|TestDownloadFlatModeSingleRouteWritersAreExcluded|TestDownloadFlatModeSingleRouteUsesExternalOwnership|TestDownloadFlatModeUnknownSizeHandoffUsesOneDomain|TestCleanupJobPartFilesFlatModeRespectsTheDestinationDomain|TestDownloadSingle_CancelDuringProofRemovesPartial|TestCacheManyItemConcurrentDownloadCompletes|TestSameProcessBootstrapContentionIsNotAForeignOwnerError|TestKeyedDomainWaiterTimeoutIsSameProcessContention|TestCancelCleanupPrunesEmptyDirectoryChainToRoot|TestEmptyChainPruneRefusesLiveWriterInChain|TestWriterResolutionVanishHealsWriter|TestFlatTreeRemovalGapVanishMatchesPreResolutionVanish|TestPruneContinuesWhenDirectoryVanishesBeforeAdmission|TestRangedCancelCleanupPrunesEmptyDirectoryChain)$' -v
+        shell: bash
+        run: |
+          pattern='^(TestPrepareStagingPayloadWindowsAllocation|TestOwnershipScopeHeldByLiveProcessBlocksTakeover|TestOwnershipScopeReleasedByCrashedProcess|TestDownload_UnresolvableContentionFailsInsteadOfSkipping|TestRangedMultipart_OutOfOrderRangesProduceExactBytes|TestRangedResumeKeepsAPinnedMatchingIdentity|TestPublishBlobNoReplaceRefusesToOverwrite|TestFinalizeBlobNeverReplacesAnExistingBlob|TestDownloadSingle_ResumesFromExistingPartial|TestDownloadFlatModeRoutesExcludeEachOther|TestDownloadFlatModeSingleRouteWritersAreExcluded|TestDownloadFlatModeSingleRouteUsesExternalOwnership|TestDownloadFlatModeUnknownSizeHandoffUsesOneDomain|TestCleanupJobPartFilesFlatModeRespectsTheDestinationDomain|TestDownloadSingle_CancelDuringProofRemovesPartial|TestCacheManyItemConcurrentDownloadCompletes|TestSameProcessBootstrapContentionIsNotAForeignOwnerError|TestKeyedDomainWaiterTimeoutIsSameProcessContention|TestCancelCleanupPrunesEmptyDirectoryChainToRoot|TestEmptyChainPruneRefusesLiveWriterInChain|TestWriterResolutionVanishHealsWriter|TestFlatTreeRemovalGapVanishMatchesPreResolutionVanish|TestPruneContinuesWhenDirectoryVanishesBeforeAdmission|TestRangedCancelCleanupPrunesEmptyDirectoryChain)
 
 
-      # The Windows desktop host is a second binary of HFDesk. Its defining
-      # property is the PE subsystem of the produced file: the console host
-      # stays a console subsystem executable and the desktop host is a GUI
-      # subsystem executable, so a desktop launch never opens a console
-      # window. The subsystem is a build time property, so CI checks it
-      # instead of trusting the build script.
-      #
-      # The desktop host itself is covered by the test of the package below:
-      # the notification area host and the Runtime / Logs window are created
-      # and reported ready. A machine that cannot host them (no interactive
-      # window station, no WebView2 runtime) skips that coverage instead of
-      # failing the job.
       - name: Install rsrc
         run: |
           go install github.com/akavel/rsrc@v0.10.2
-          echo "$(go env GOPATH)\bin" >> $env:GITHUB_PATH
+          echo "$(go env GOPATH)\\bin" >> $env:GITHUB_PATH
 
-      - name: Build the Windows artifacts
-        env:
-          VERSION: ci
-          # The target of the step is stated here, so a runner default
-          # cannot change it. The desktop artifact is linked with
-          # -H=windowsgui, and that flag makes the linker emit a Windows
-          # PE image whatever the target is, so an unset or changed GOOS
-          # would silently produce a PE binary where a host binary was
-          # intended.
-          GOOS: windows
-          GOARCH: amd64
-          CGO_ENABLED: 0
-        run: |
-          go run ./cmd/hfdesk/genico.go
-          rsrc -ico cmd/hfdesk/hfdesk.ico -o cmd/hfdesk/resource_windows_amd64.syso
-          rsrc -ico cmd/hfdesk/hfdesk.ico -manifest cmd/hfdesk-desktop/hfdesk.manifest -o cmd/hfdesk-desktop/resource_windows_amd64.syso
-          go build -ldflags "-s -w -X main.Version=$env:VERSION" -o hfdesk_windows_amd64_ci.exe ./cmd/hfdesk
-          go build -ldflags "-s -w -X main.Version=$env:VERSION -H=windowsgui" -o hfdesk-desktop_windows_amd64_ci.exe ./cmd/hfdesk-desktop
-
-      - name: Check the PE subsystem of the Windows artifacts
-        run: |
-          go run .github/scripts/pesubsystem.go hfdesk_windows_amd64_ci.exe 3
-          go run .github/scripts/pesubsystem.go hfdesk-desktop_windows_amd64_ci.exe 2
-
-      - name: Cleanup Windows resources
-        run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue cmd/hfdesk/resource_windows_amd64.syso, cmd/hfdesk/hfdesk.ico, cmd/hfdesk-desktop/resource_windows_amd64.syso
+      - name: Build and verify Windows artifacts
+        shell: bash
+        run: bash .github/scripts/build-windows.sh ci ci release
 
       # The desktop host: the single instance lock, the server lifecycle, the
       # notification area host and the Runtime / Logs window. The last two
@@ -409,7 +382,136 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.5"
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+
+      # The service package covers the launchd manager, the plutil -lint
+      # validation of the generated property list and the launchctl
+      # lifecycle where the runner allows it.
+      - name: Test service package
+        run: go test ./internal/service -v
+
+
+      # The command layer is platform independent, so it is exercised on
+      # macOS too: a check of the command line that only holds on another
+      # platform would otherwise stay unnoticed until a macOS installation.
+      - name: Test command layer
+        run: go test ./cmd/hfdesk -v
+
+  beta-rpm:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.validate_release == 'true' }}
+    uses: ./.github/workflows/beta-release-validation.yml
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, go, go-windows, go-macos, docker, beta-rpm]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all applicable checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          GO: ${{ needs.go.result }}
+          WINDOWS: ${{ needs.go-windows.result }}
+          MACOS: ${{ needs.go-macos.result }}
+          DOCKER: ${{ needs.docker.result }}
+          SKIP_APP: ${{ needs.changes.outputs.skip_app }}
+          RELEASE: ${{ inputs.release_build == true }}
+          BETA: ${{ needs.beta-rpm.result }}
+          VALIDATE_RELEASE: ${{ needs.changes.outputs.validate_release }}
+        run: |
+          set -eu
+          test "$CHANGES" = success
+          test "$GO" = success
+          case "$SKIP_APP" in
+            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
+          case "$VALIDATE_RELEASE" in
+            true) test "$BETA" = success ;;
+            false) test "$BETA" = skipped ;;
+            *) exit 1 ;;
+          esac
+          if [ "$RELEASE" = true ]; then
+            test "$SKIP_APP" = false
+            test "$DOCKER" = skipped
+          else
+            test "$DOCKER" = success
+          fi
+
+          listed=$(go test ./pkg/hfdownloader -list "$pattern")
+          names=${pattern#^\(}
+          names=${names%\)\$}
+          IFS='|' read -ra required <<< "$names"
+          for name in "${required[@]}"; do
+            printf '%s\n' "$listed" | tr -d '\r' | grep -Fx "$name"
+          done
+          go test ./pkg/hfdownloader -count=1 -run "$pattern" -v
+
+
+      - name: Install rsrc
+        run: |
+          go install github.com/akavel/rsrc@v0.10.2
+          echo "$(go env GOPATH)\\bin" >> $env:GITHUB_PATH
+
+      - name: Build and verify Windows artifacts
+        shell: bash
+        run: bash .github/scripts/build-windows.sh ci ci release
+
+      # The desktop host: the single instance lock, the server lifecycle, the
+      # notification area host and the Runtime / Logs window. The last two
+      # skip themselves on a machine that cannot host them.
+      - name: Test the desktop host lifecycle
+        run: go test ./internal/desktop -count=1 -v
+
+      # The service tests skip cleanly when the runner is not elevated, so the
+      # SCM registration itself is only exercised where the runner allows it.
+      - name: Test service package
+        run: go test ./internal/service -v
+
+      # The command layer is platform independent, so it is exercised on
+      # Windows too: a check of the command line that only holds on Unix
+      # would otherwise stay unnoticed until a Windows installation.
+      - name: Test command layer
+        run: go test ./cmd/hfdesk -v
+
+  # The launchd manager and the property list rendering are darwin-only code,
+  # so they need a macOS runner. The run executes the plist validation
+  # (plutil -lint) and the launchctl integration cycle where the runner
+  # allows it.
+  #
+  # The repository has never run its full suite on macOS, so the job covers
+  # the darwin-only code and the platform-independent command layer: the
+  # launchd manager, the property list rendering, the plutil validation,
+  # the launchctl lifecycle and the `go test ./cmd/hfdesk` step. Widening
+  # it to the full suite is a separate, deliberate step.
+  go-macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.skip_app == 'false' }}
+    name: Go checks (macOS)
+    runs-on: macos-latest
+    # A macOS runner is slow and a stalled lifecycle test would occupy it
+    # until the default limit of the platform. The limit is comfortably
+    # above the duration of the job.
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
           cache: true
 
       - name: Vet
