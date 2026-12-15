@@ -157,9 +157,11 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 		Domain:        opts.Domain,
 		Auth:          opts.Auth,
 		OnCommit:      progress.committed,
-		// One renewal per transfer: the same bounded, no-redirect seed
-		// request the selection used, with the same Hub token. It keeps the
-		// token in Go; the helper only ever receives the resulting CAS seed.
+		// Bounded renewals per transfer: the same no-redirect seed request the
+		// selection used, with the same Hub token. It keeps the token in Go;
+		// the helper only ever receives the resulting CAS seed. The checkpoint
+		// decides when another renewal is justified (durable progress since
+		// the previous one) and caps how many may happen (xet_resume.go).
 		RenewAuth: func(ctx context.Context) (xetAuthDescriptor, bool, error) {
 			return fetchXetAuthSeed(ctx, opts.HTTPClient, cfg.Token, &opts.Descriptor)
 		},

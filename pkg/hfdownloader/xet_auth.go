@@ -15,8 +15,13 @@ package hfdownloader
 //
 // The seed itself is never refreshed proactively. A token that expires
 // mid-transfer is reported by the helper as its classified auth error; the
-// checkpoint then re-fetches the seed through this same path at most once and
-// retries only the units still missing (see xet_resume.go).
+// checkpoint then re-fetches the seed through this same path, bounded by
+// durable progress, and retries only the units still missing (see
+// xet_resume.go). hf-xet's native token refresher would run inside the helper:
+// its refresh GET carries only the headers the helper is given
+// (xet-client-1.8.2 cas_client/auth.rs, DirectRefreshRouteTokenRefresher), so
+// matching this route's authenticated behavior would put the Hub token inside
+// the helper. The Hub token therefore stays in Go.
 
 import (
 	"context"

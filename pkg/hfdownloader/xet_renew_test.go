@@ -32,7 +32,18 @@ var (
 	renewFirstToken  = "hf_synthetic_RENEW_FIRST_do_not_leak_111111"
 	renewSecondCAS   = "https://cas-second.example.test/xet"
 	renewSecondToken = "hf_synthetic_RENEW_SECOND_do_not_leak_222222"
+	renewThirdCAS    = "https://cas-third.example.test/xet"
+	renewThirdToken  = "hf_synthetic_RENEW_THIRD_do_not_leak_333333"
 )
+
+// renewSecrets lists every synthetic CAS value the renewal tests must never
+// find on a diagnostic surface.
+func renewSecrets() []string {
+	return []string{
+		renewFirstToken, renewSecondToken, renewThirdToken,
+		renewFirstCAS, renewSecondCAS, renewThirdCAS,
+	}
+}
 
 // xetSeedHandler serves one CAS seed in the header form.
 func xetSeedHandler(casURL, token string) http.HandlerFunc {
@@ -157,10 +168,73 @@ func TestDownloadXetAuthRenewal(t *testing.T) {
 		if got := f.counters.resolveGet.Load(); got != 0 {
 			t.Fatalf("HTTP payload requests = %d, want 0 (no HTTP fallback)", got)
 		}
-		for _, secret := range []string{renewFirstToken, renewSecondToken, renewFirstCAS, renewSecondCAS} {
+		for _, secret := range renewSecrets() {
 			if strings.Contains(rawLog.String(), secret) {
 				t.Errorf("the log carries the CAS secret %q: %s", secret, rawLog.String())
 			}
+		}
+	})
+
+	t.Run("progress renews repeatedly", func(t *testing.T) {
+		rawLog := installRawLogger(t)
+		seeds := xetSeedSequence(
+			xetSeedHandler(renewFirstCAS, renewFirstToken),
+			xetSeedHandler(renewSecondCAS, renewSecondToken),
+			xetSeedHandler(renewThirdCAS, renewThirdToken),
+		)
+		f := newXetRenewFixture(t, payload, seeds, "auth_twice")
+		if err := f.download(context.Background()); err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if got := f.counters.authCalls.Load(); got != 3 {
+			t.Fatalf("auth route requests = %d, want the initial fetch plus two renewals", got)
+		}
+		starts := fakeRecordedStarts(t, f.marker)
+		if len(starts) != 3 {
+			t.Fatalf("start_transfer assignments = %d, want 3 (two auth errors and the final attempt)", len(starts))
+		}
+		for i := 1; i < len(starts); i++ {
+			if got, want := wireUnits(starts[i]), wireUnits(starts[i-1])[1:]; !slices.Equal(got, want) {
+				t.Fatalf("assignment %d requested %v, want only the complement %v", i, got, want)
+			}
+		}
+		wantTokens := []string{renewFirstToken, renewSecondToken, renewThirdToken}
+		if tokens := fakeRecordedAuthTokens(t, f.marker); !slices.Equal(tokens, wantTokens) {
+			t.Fatalf("helper CAS tokens = %v, want %v", tokens, wantTokens)
+		}
+		assertExactFile(t, f.finalPath(), helperPayload)
+		assertXetPairGone(t, f.stagingPath())
+		if got := f.counters.resolveGet.Load(); got != 0 {
+			t.Fatalf("HTTP payload requests = %d, want 0 (no HTTP fallback)", got)
+		}
+		for _, secret := range renewSecrets() {
+			if strings.Contains(rawLog.String(), secret) {
+				t.Errorf("the log carries the CAS secret %q: %s", secret, rawLog.String())
+			}
+		}
+	})
+
+	t.Run("second renewal failure surfaces", func(t *testing.T) {
+		reject := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }
+		seeds := xetSeedSequence(
+			xetSeedHandler(renewFirstCAS, renewFirstToken),
+			xetSeedHandler(renewSecondCAS, renewSecondToken),
+			reject,
+		)
+		f := newXetRenewFixture(t, payload, seeds, "auth_twice")
+		err := f.download(context.Background())
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("Download error = %v, want the second refresh's unauthorized classification", err)
+		}
+		if got := f.counters.authCalls.Load(); got != 3 {
+			t.Fatalf("auth route requests = %d, want the initial fetch, one renewal and the failed one", got)
+		}
+		if starts := fakeRecordedStarts(t, f.marker); len(starts) != 2 {
+			t.Fatalf("start_transfer assignments = %d, want the two failing attempts", len(starts))
+		}
+		assertXetPairPresent(t, f.stagingPath())
+		if got := f.counters.resolveGet.Load(); got != 0 {
+			t.Fatalf("HTTP payload requests = %d, want 0 (no HTTP fallback)", got)
 		}
 	})
 
@@ -276,6 +350,7 @@ func TestXetCheckpointAuthRenewalBounds(t *testing.T) {
 	full := rangedTestPayload(size)
 	firstSeed := xetAuthDescriptor{casURL: renewFirstCAS, token: renewFirstToken, expiresAt: time.Now().Add(time.Hour).Unix()}
 	secondSeed := xetAuthDescriptor{casURL: renewSecondCAS, token: renewSecondToken, expiresAt: time.Now().Add(time.Hour).Unix()}
+	thirdSeed := xetAuthDescriptor{casURL: renewThirdCAS, token: renewThirdToken, expiresAt: time.Now().Add(time.Hour).Unix()}
 
 	openWithRenew := func(t *testing.T, renew func(context.Context) (xetAuthDescriptor, bool, error)) *xetCheckpoint {
 		t.Helper()
@@ -376,6 +451,175 @@ func TestXetCheckpointAuthRenewalBounds(t *testing.T) {
 		}
 		assertExactFile(t, c.opts.Staging, full)
 	})
+
+	t.Run("no progress stops renewal", func(t *testing.T) {
+		var renewCalls int
+		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {
+			renewCalls++
+			return secondSeed, true, nil
+		})
+		err := c.run(context.Background(), xetDriverFunc(func(context.Context, xetTransferRequest, func(xetUnit) error) error {
+			return &xetHelperError{class: xetAuthErrorClass}
+		}), xetTestDescriptor(size))
+		var helperErr *xetHelperError
+		if !errors.As(err, &helperErr) || helperErr.class != xetAuthErrorClass {
+			t.Fatalf("run error = %v, want the helper's auth classification", err)
+		}
+		if renewCalls != 1 {
+			t.Fatalf("renewal calls = %d, want 1: no unit was committed between the auth errors", renewCalls)
+		}
+	})
+
+	t.Run("renewals repeat while units are committed", func(t *testing.T) {
+		seeds := []xetAuthDescriptor{secondSeed, thirdSeed}
+		var requests [][]xetUnit
+		var assignmentSeeds []xetAuthDescriptor
+		attempt := 0
+		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {
+			seed := seeds[0]
+			seeds = seeds[1:]
+			return seed, true, nil
+		})
+		err := c.run(context.Background(), xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			attempt++
+			requests = append(requests, append([]xetUnit(nil), req.Units...))
+			assignmentSeeds = append(assignmentSeeds, req.Auth)
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			assigned := req.Units
+			if attempt <= 2 {
+				// Commit one unit, then lose the CAS session: the next
+				// attempt is justified by exactly this durable progress.
+				assigned = req.Units[:1]
+			}
+			for _, u := range assigned {
+				if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+					return werr
+				}
+				if cerr := completed(u); cerr != nil {
+					return cerr
+				}
+			}
+			if attempt <= 2 {
+				return &xetHelperError{class: xetAuthErrorClass}
+			}
+			return nil
+		}), xetTestDescriptor(size))
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if len(requests) != 3 {
+			t.Fatalf("driver assignments = %d, want 3", len(requests))
+		}
+		if !slices.Equal(requests[1], requests[0][1:]) || !slices.Equal(requests[2], requests[1][1:]) {
+			t.Fatalf("retries requested %v, want only the complements of %v and %v", requests[1:], requests[0], requests[1])
+		}
+		if want := []xetAuthDescriptor{firstSeed, secondSeed, thirdSeed}; !slices.Equal(assignmentSeeds, want) {
+			t.Fatalf("assignment seeds = %v, want %v", assignmentSeeds, want)
+		}
+		record := readXetRecord(t, c.opts.Staging)
+		if done := doneXetUnits(record.XetUnits); len(done) != len(record.XetUnits) {
+			t.Fatalf("durable units after the renewals = %v, want the complete tiling", done)
+		}
+		assertExactFile(t, c.opts.Staging, full)
+	})
+
+	t.Run("renewal cap bounds a progressing loop", func(t *testing.T) {
+		original := xetMaxAuthRenewals
+		xetMaxAuthRenewals = 2
+		t.Cleanup(func() { xetMaxAuthRenewals = original })
+		var renewCalls int
+		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {
+			renewCalls++
+			return secondSeed, true, nil
+		})
+		err := c.run(context.Background(), xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			u := req.Units[0]
+			if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+				return werr
+			}
+			if cerr := completed(u); cerr != nil {
+				return cerr
+			}
+			return &xetHelperError{class: xetAuthErrorClass}
+		}), xetTestDescriptor(size))
+		var helperErr *xetHelperError
+		if !errors.As(err, &helperErr) || helperErr.class != xetAuthErrorClass {
+			t.Fatalf("run error = %v, want the helper's auth classification", err)
+		}
+		if renewCalls != 2 {
+			t.Fatalf("renewal calls = %d, want the cap of 2", renewCalls)
+		}
+		if done := doneXetUnits(readXetRecord(t, c.opts.Staging).XetUnits); len(done) != 3 {
+			t.Fatalf("durable units = %v, want one committed unit per attempt", done)
+		}
+	})
+
+	t.Run("resume after a crash keeps committed units", func(t *testing.T) {
+		staging := newXetCheckpointTestPair(t)
+		it := xetCheckpointTestItem(size)
+		first := openTestXetCheckpoint(t, staging, it, 4)
+		first.opts.Auth = firstSeed
+		var renewCalls int
+		first.opts.RenewAuth = func(context.Context) (xetAuthDescriptor, bool, error) {
+			renewCalls++
+			return secondSeed, true, nil
+		}
+		attempt := 0
+		err := first.run(context.Background(), xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			attempt++
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			u := req.Units[0]
+			if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+				return werr
+			}
+			if cerr := completed(u); cerr != nil {
+				return cerr
+			}
+			if attempt == 1 {
+				return &xetHelperError{class: xetAuthErrorClass}
+			}
+			return errSimulatedXetCrash
+		}), xetTestDescriptor(size))
+		if !errors.Is(err, errSimulatedXetCrash) {
+			t.Fatalf("first run error = %v, want the simulated crash", err)
+		}
+		if renewCalls != 1 {
+			t.Fatalf("renewal calls = %d, want 1", renewCalls)
+		}
+		if err := first.close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if got := doneXetUnits(readXetRecord(t, staging).XetUnits); len(got) != 2 {
+			t.Fatalf("durable units after the crash = %v, want the two committed units", got)
+		}
+
+		second := openTestXetCheckpoint(t, staging, it, 4)
+		driver := &fakeXetDriver{payload: full}
+		if err := second.run(context.Background(), driver, xetTestDescriptor(size)); err != nil {
+			t.Fatalf("recovery run: %v", err)
+		}
+		if len(driver.requests) != 1 || len(driver.requests[0]) != 2 {
+			t.Fatalf("recovery requested %v, want only the two uncommitted units", driver.requests)
+		}
+		if err := second.finish(); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		_ = second.close()
+		assertExactFile(t, staging, full)
+	})
 }
 
 // The renewed seed enters the same redaction capture as the original: errors,
@@ -385,16 +629,20 @@ func TestXetAuthRenewalRedactsEverySurface(t *testing.T) {
 	const size = 4096
 	firstSeed := xetAuthDescriptor{casURL: renewFirstCAS, token: renewFirstToken, expiresAt: time.Now().Add(time.Hour).Unix()}
 	secondSeed := xetAuthDescriptor{casURL: renewSecondCAS, token: renewSecondToken, expiresAt: time.Now().Add(time.Hour).Unix()}
+	thirdSeed := xetAuthDescriptor{casURL: renewThirdCAS, token: renewThirdToken, expiresAt: time.Now().Add(time.Hour).Unix()}
 
-	client, marker := newFakeXetClient(t, "auth_once", func(o *xetHelperClientOptions) {
+	client, marker := newFakeXetClient(t, "auth_twice", func(o *xetHelperClientOptions) {
 		o.Auth = firstSeed
 		o.Env = append(o.Env, xetFakeEchoAuthEnv+"=1")
 		o.StderrLimit = 4096
 	})
 	c := openTestXetCheckpoint(t, newXetCheckpointTestPair(t), xetCheckpointTestItem(size), 4)
 	c.opts.Auth = firstSeed
+	renewed := []xetAuthDescriptor{secondSeed, thirdSeed}
 	c.opts.RenewAuth = func(context.Context) (xetAuthDescriptor, bool, error) {
-		return secondSeed, true, nil
+		seed := renewed[0]
+		renewed = renewed[1:]
+		return seed, true, nil
 	}
 	if err := c.run(context.Background(), client, xetTestDescriptor(size)); err != nil {
 		t.Fatalf("run: %v", err)
@@ -407,11 +655,12 @@ func TestXetAuthRenewalRedactsEverySurface(t *testing.T) {
 	}
 
 	starts := fakeRecordedStarts(t, marker)
-	if len(starts) != 2 {
-		t.Fatalf("start_transfer assignments = %d, want 2", len(starts))
+	if len(starts) != 3 {
+		t.Fatalf("start_transfer assignments = %d, want 3", len(starts))
 	}
-	if tokens := fakeRecordedAuthTokens(t, marker); len(tokens) != 2 || tokens[1] != secondSeed.token {
-		t.Fatalf("helper CAS tokens = %v, want the renewed token on the retry", tokens)
+	wantTokens := []string{firstSeed.token, secondSeed.token, thirdSeed.token}
+	if tokens := fakeRecordedAuthTokens(t, marker); !slices.Equal(tokens, wantTokens) {
+		t.Fatalf("helper CAS tokens = %v, want %v", tokens, wantTokens)
 	}
 	captured := client.stderrText()
 	if !strings.Contains(captured, xetRedactedText) {
@@ -421,6 +670,7 @@ func TestXetAuthRenewalRedactsEverySurface(t *testing.T) {
 		"stderr":           captured,
 		"log":              rawLog.String(),
 		"renewed auth fmt": fmt.Sprintf("%v %+v %#v %s %q %d %x", secondSeed, secondSeed, secondSeed, secondSeed, secondSeed, secondSeed, secondSeed),
+		"latest auth fmt":  fmt.Sprintf("%v %+v %#v %s %q %d %x", thirdSeed, thirdSeed, thirdSeed, thirdSeed, thirdSeed, thirdSeed, thirdSeed),
 	}
 	client.mu.Lock()
 	cmd := client.proc.cmd
@@ -429,8 +679,10 @@ func TestXetAuthRenewalRedactsEverySurface(t *testing.T) {
 		surfaces["argv"] = strings.Join(cmd.Args, " ")
 		surfaces["environment"] = strings.Join(cmd.Env, " ")
 	}
+	allSecrets := append(xetAuthSecrets(firstSeed), xetAuthSecrets(secondSeed)...)
+	allSecrets = append(allSecrets, xetAuthSecrets(thirdSeed)...)
 	for name, text := range surfaces {
-		for _, secret := range append(xetAuthSecrets(firstSeed), xetAuthSecrets(secondSeed)...) {
+		for _, secret := range allSecrets {
 			if strings.Contains(text, secret) {
 				t.Errorf("%s carries the auth value %q: %q", name, secret, text)
 			}

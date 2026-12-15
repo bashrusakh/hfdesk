@@ -603,11 +603,14 @@ publication. The driver receives only the staging payload and its assigned
 units, never the record or a final path: Go validates every reported unit,
 orders each checkpoint behind its payload sync, and places the result under the
 still-held claim. When the helper classifies an auth error, the checkpoint may
-renew the CAS session at most once through the same bounded auth route and
-retry only the units still missing; the durable record keeps every committed
-unit. A second auth error, a failed renewal, cancellation during it, or an
-unavailable auth route surfaces its own classified error, never a silent HTTP
-fallback, and the staging pair is preserved. Once the shared helper's session
+renew the CAS session through the same bounded auth route and retry only the
+units still missing; the durable record keeps every committed unit. Renewal is
+bounded: the first auth error may renew once, every later one only after at
+least one more unit was durably committed since the previous renewal, and at
+most a fixed cap per transfer. An auth error without new durable progress, an
+exhausted cap, a failed renewal, cancellation during it, or an unavailable
+auth route surfaces its own classified error, never a silent HTTP fallback,
+and the staging pair is preserved. Once the shared helper's session
 has failed terminally, a file that has not started yet is a capability miss
 and takes the independent HTTP transport; a transfer already using the helper
 keeps its own deterministic error and its preserved checkpoint, so a helper

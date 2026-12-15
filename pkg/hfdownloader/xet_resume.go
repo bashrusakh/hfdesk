@@ -253,10 +253,13 @@ type xetCheckpointOpts struct {
 	// copied into the transfer request and never into the record.
 	Auth xetAuthDescriptor
 	// RenewAuth re-fetches this file's CAS session from its auth route after
-	// the helper classified an auth error. It is consulted at most once per
-	// transfer, only while the domain and the record claim are still held.
-	// ok=false means no usable seed was granted; the classified auth error is
-	// then returned unchanged. A nil callback disables renewal.
+	// the helper classified an auth error. It is consulted only while the
+	// domain and the record claim are still held, once per auth failure: the
+	// first may renew, every later one only after at least one more unit was
+	// durably committed since the previous renewal, and never more than
+	// xetMaxAuthRenewals times per transfer. ok=false means no usable seed was
+	// granted; the classified auth error is then returned unchanged. A nil
+	// callback disables renewal.
 	RenewAuth func(ctx context.Context) (seed xetAuthDescriptor, ok bool, err error)
 	// OnCommit, when non-nil, is called after a unit's checkpoint was durably
 	// recorded, with the cumulative durable committed bytes of the layout. It
@@ -502,39 +505,64 @@ func (c *xetCheckpoint) writeRecordLocked(ctx context.Context) error {
 	return nil
 }
 
+// xetMaxAuthRenewals bounds the CAS-session renewals of one Xet transfer.
+// Renewal beyond the first also requires a unit committed since the previous
+// renewal, so the cap is defense in depth against a peer that keeps failing
+// auth while making minimal progress. It is a package variable (not a public
+// API) so tests can lower it deterministically.
+var xetMaxAuthRenewals = 64
+
 // run asks the driver for exactly the missing units and commits each reported
 // unit with the #140 ordering. When the helper classifies an AUTH error and a
-// renewal source is configured, the CAS session is renewed at most once and
-// the transfer retried for the units still missing; durably committed units
-// are never reset. A second auth error, a failed renewal or an unavailable
-// auth route surfaces its own classified error instead of an HTTP fallback.
-// It succeeds only when every assigned unit was reported exactly once and
-// durably checkpointed.
+// renewal source is configured, the CAS session is renewed and the transfer
+// retried for the units still missing; durably committed units are never
+// reset. Renewal is bounded: the first auth error may renew once, every later
+// one only after at least one more unit was durably committed since the
+// previous renewal, and never more than xetMaxAuthRenewals times. A failed
+// renewal, an auth error without new durable progress, an exhausted bound or
+// an unavailable auth route surfaces its own classified error instead of an
+// HTTP fallback. It succeeds only when every assigned unit was reported
+// exactly once and durably checkpointed.
 func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc xetFileDescriptor) error {
 	if driver == nil {
 		return errXetDriverUnavailable
 	}
-	err := c.runAttempt(ctx, driver, desc)
-	if !isXetAuthError(err) || c.opts.RenewAuth == nil || desc.authRoute == "" {
-		return err
+	renewals := 0
+	committedAtRenewal := int64(-1) // no renewal yet: the first needs no progress
+	for {
+		err := c.runAttempt(ctx, driver, desc)
+		if !isXetAuthError(err) || c.opts.RenewAuth == nil || desc.authRoute == "" {
+			return err
+		}
+		// Cancellation is the caller's outcome, never a reason to fetch a seed.
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if renewals >= xetMaxAuthRenewals {
+			return err
+		}
+		// A renewed session must be justified by durable progress: the first
+		// renewal keeps the single-retry behavior, every later one requires at
+		// least one unit committed since the previous renewal.
+		committed := c.committed()
+		if committedAtRenewal >= 0 && committed <= committedAtRenewal {
+			return err
+		}
+		// A renewed session may only be used for a pair this run still owns.
+		if lerr := c.verifyClaimHeld(); lerr != nil {
+			return lerr
+		}
+		seed, ok, rerr := c.opts.RenewAuth(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		if !ok {
+			return err
+		}
+		c.opts.Auth = seed
+		renewals++
+		committedAtRenewal = committed
 	}
-	// Cancellation is the caller's outcome, never a reason to fetch a seed.
-	if cerr := ctx.Err(); cerr != nil {
-		return cerr
-	}
-	// A renewed session may only be used for a pair this run still owns.
-	if lerr := c.verifyClaimHeld(); lerr != nil {
-		return lerr
-	}
-	seed, ok, rerr := c.opts.RenewAuth(ctx)
-	if rerr != nil {
-		return rerr
-	}
-	if !ok {
-		return err
-	}
-	c.opts.Auth = seed
-	return c.runAttempt(ctx, driver, desc)
 }
 
 // runAttempt is one driver assignment over the current complement. Renewal is
@@ -641,6 +669,14 @@ func (c *xetCheckpoint) commitUnit(u xetUnit, assigned, done map[xetUnit]bool) (
 	}
 	done[u] = true
 	return c.committedLocked(), nil
+}
+
+// committed returns the layout's current durable coverage. It is the progress
+// baseline of the renewal guard.
+func (c *xetCheckpoint) committed() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.committedLocked()
 }
 
 // committedLocked is the layout's durable coverage: Done units carry their
