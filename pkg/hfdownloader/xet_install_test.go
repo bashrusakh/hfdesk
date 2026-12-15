@@ -8,6 +8,7 @@ package hfdownloader
 // Nothing here depends on the real Rust binary.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -100,12 +101,14 @@ func installStaleFakeXetHelper(t *testing.T, dir string, payload []byte) (path, 
 }
 
 func TestInstalledXetTransportAbsent(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
 		t.Fatalf("transport = %+v, want nil for an absent helper", tr)
 	}
 }
 
 func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	t.Run("directory", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, xetHelperExecutableName()), 0o755); err != nil {
@@ -132,6 +135,7 @@ func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
 // A helper that starts but speaks another protocol version is a capability
 // miss: no transport, no failure, and a bounded warning without the path.
 func TestInstalledXetTransportIncompatibleIsACapabilityMiss(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "mismatch")
@@ -154,6 +158,7 @@ func TestInstalledXetTransportIncompatibleIsACapabilityMiss(t *testing.T) {
 // A helper that cannot be spawned is a warning and an HTTP fallback, never a
 // failed download.
 func TestInstalledXetTransportSpawnFailureFallsBack(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, xetHelperExecutableName()), []byte("not an executable image\n"), 0o755); err != nil {
@@ -177,6 +182,7 @@ func TestInstalledXetTransportSpawnFailureFallsBack(t *testing.T) {
 // The helper is only ever looked up in the explicit directory: a working fake
 // on PATH must be ignored.
 func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	pathDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, pathDir, "success")
 	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -203,6 +209,7 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 // With a compatible helper installed, Download selects the Xet path, runs the
 // transfer, and the per-run owner closes the helper exactly once afterwards.
 func TestInstalledXetTransportRunsADownloadAndClosesOnce(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	payload := []byte("installed xet helper payload")
 	server, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
 	helperDir := t.TempDir()
@@ -246,6 +253,7 @@ func TestInstalledXetTransportRunsADownloadAndClosesOnce(t *testing.T) {
 
 // Without an installed helper the HTTP path is unchanged.
 func TestDownloadWithoutInstalledHelperKeepsHTTP(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	withXetHelperSearchDir(t, t.TempDir())
 	payload := []byte("http fallback payload")
 	server, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
@@ -263,6 +271,7 @@ func TestDownloadWithoutInstalledHelperKeepsHTTP(t *testing.T) {
 // An incompatible installed helper falls back to HTTP without a Xet metadata
 // request.
 func TestDownloadWithIncompatibleInstalledHelperKeepsHTTP(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, "mismatch")
 	withXetHelperSearchDir(t, helperDir)
@@ -284,6 +293,7 @@ func TestDownloadWithIncompatibleInstalledHelperKeepsHTTP(t *testing.T) {
 // A cache hit returns before transport selection, so the helper is not even
 // started.
 func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	payload := []byte("cache hit payload")
 	server, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
 	out := t.TempDir()
@@ -310,6 +320,7 @@ func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
 // shared helper dies, a new selection is a capability miss (HTTP), never the
 // sticky session error. The run owner still closes the helper exactly once.
 func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "partial_crash")
 	tr := newInstalledXetTransport(context.Background(), dir, nil)
@@ -335,6 +346,7 @@ func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
 // A helper start interrupted by the item's own context is not a verdict for
 // the run: the next item re-attempts instead of inheriting the context error.
 func TestXetTransportResolverRetriesAfterCancelledStart(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	helperDir := t.TempDir()
 	installFakeXetHelper(t, helperDir, "success")
 	start := func(ctx context.Context) *xetTransport {
@@ -401,49 +413,49 @@ func TestXetTransportResolverUsesInjectedTransport(t *testing.T) {
 	}
 }
 
-// A helper adjacent to the executable is used without extraction when it is
-// the same release as the embedded payload (matching SHA-256).
-func TestInstalledXetTransportUsesMatchingExternalHelper(t *testing.T) {
-	cache := withEmbeddedXetPayload(t, testExecutablePayload(t))
+// A build with an embedded payload launches only the verified extracted copy:
+// an adjacent helper is not launched even when its SHA-256 matches the payload,
+// because verification and launch must bind to the same file.
+func TestInstalledXetTransportLaunchesVerifiedCopyNotMatchingExternalHelper(t *testing.T) {
+	payload := testExecutablePayload(t)
+	cache := withEmbeddedXetPayload(t, payload)
 	dir := t.TempDir()
-	external, marker := installFakeXetHelper(t, dir, "success")
-	rawLog := installRawLogger(t)
+	external, _ := installFakeXetHelper(t, dir, "success")
 
 	tr := newInstalledXetTransport(context.Background(), dir, nil)
 	if tr == nil {
-		t.Fatal("the matching installed helper was not used")
+		t.Fatal("the embedded helper was not used")
 	}
 	defer func() { _ = tr.close() }()
-	if got := xetTransportExecutable(t, tr); got != external {
-		t.Fatalf("launched helper = %q, want the matching installed helper %q", got, external)
+	launched := xetTransportExecutable(t, tr)
+	if launched == external {
+		t.Fatalf("launched the adjacent helper %q instead of the verified copy", external)
 	}
-	waitXetMarker(t, marker, "helper-start")
-
-	entries, err := os.ReadDir(cache)
+	if !strings.HasPrefix(launched, cache+string(os.PathSeparator)) {
+		t.Fatalf("launched helper %q is not the extracted payload under the cache", launched)
+	}
+	got, err := os.ReadFile(launched)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read the launched helper: %v", err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("a matching helper caused an extraction: %v", entries)
-	}
-	text := rawLog.String()
-	if strings.Contains(text, "does not match") || strings.Contains(text, "not verified") {
-		t.Fatalf("a matching helper produced an integrity diagnostic: %s", text)
+	if !bytes.Equal(got, payload) {
+		t.Fatal("the launched helper's bytes differ from the embedded payload")
 	}
 }
 
-// A stale adjacent helper is ignored: the verified embedded copy runs instead,
-// with exactly one bounded warning that never contains the helper's directory.
-func TestInstalledXetTransportRejectsStaleExternalHelper(t *testing.T) {
+// A stale adjacent helper is ignored: with an embedded payload it is not even
+// inspected, so no integrity warning is emitted and the verified embedded copy
+// runs instead.
+func TestInstalledXetTransportIgnoresStaleExternalHelper(t *testing.T) {
 	payload := testExecutablePayload(t)
 	cache := withEmbeddedXetPayload(t, payload)
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
-	external, marker := installStaleFakeXetHelper(t, dir, payload)
+	external, _ := installStaleFakeXetHelper(t, dir, payload)
 
 	tr := newInstalledXetTransport(context.Background(), dir, nil)
 	if tr == nil {
-		t.Fatal("the embedded helper was not used after the stale helper was ignored")
+		t.Fatal("the embedded helper was not used")
 	}
 	defer func() { _ = tr.close() }()
 	launched := xetTransportExecutable(t, tr)
@@ -453,13 +465,7 @@ func TestInstalledXetTransportRejectsStaleExternalHelper(t *testing.T) {
 	if !strings.HasPrefix(launched, cache+string(os.PathSeparator)) {
 		t.Fatalf("launched helper %q is not the extracted payload under the cache", launched)
 	}
-	waitXetMarker(t, marker, "helper-start")
-
-	text := rawLog.String()
-	if got := strings.Count(text, "does not match the release payload"); got != 1 {
-		t.Fatalf("mismatch warnings = %d, want exactly 1: %s", got, text)
-	}
-	if strings.Contains(text, dir) {
+	if text := rawLog.String(); strings.Contains(text, dir) {
 		t.Fatalf("the helper directory leaked into the log: %s", text)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // hasExactEnv reports whether the environment contains this exact variable
@@ -497,6 +498,7 @@ func TestXetHelperProxyEnvInvalidURLCarriesNoCredentials(t *testing.T) {
 // The installed helper is started with the policy in its own environment: the
 // credentials reach the child environment and nowhere else.
 func TestInstalledXetTransportCarriesTheProxyPolicy(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "success")
@@ -540,6 +542,7 @@ func TestInstalledXetTransportCarriesTheProxyPolicy(t *testing.T) {
 // started with a policy that cannot be parsed, and the URL never reaches the
 // warning.
 func TestInstalledXetTransportInvalidProxyKeepsHTTP(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "success")
@@ -569,6 +572,7 @@ func TestInstalledXetTransportInvalidProxyKeepsHTTP(t *testing.T) {
 // is never started, one bounded warning names the limitation, and the proxy
 // credentials stay out of it.
 func TestInstalledXetTransportProxyLimitationKeepsHTTP(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "success")
@@ -598,6 +602,7 @@ func TestInstalledXetTransportProxyLimitationKeepsHTTP(t *testing.T) {
 // An untranslatable NO_PROXY entry keeps the HTTP transport as well, and the
 // warning carries the fixed no-proxy phrase, never the entry.
 func TestInstalledXetTransportNoProxyLimitationKeepsHTTP(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "success")
@@ -632,6 +637,7 @@ func TestInstalledXetTransportNoProxyLimitationKeepsHTTP(t *testing.T) {
 // A direct policy reaches the helper as a forced direct connection: the child
 // environment carries no proxy URL and a NO_PROXY list matching every host.
 func TestInstalledXetTransportDirectPolicyCarriesTheDirectNoProxy(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "success")
 

@@ -600,6 +600,7 @@ func TestInstalledXetTransportFallsBackToEmbeddedHelper(t *testing.T) {
 // Without an embedded payload the installed helper is used: no embedded
 // extraction is attempted.
 func TestInstalledXetTransportPrefersExternalHelper(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "success")
 

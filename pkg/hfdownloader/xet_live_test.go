@@ -81,11 +81,10 @@ func liveXetHelperPath(t *testing.T) string {
 // dir, so the existing installed-helper seam discovers exactly that binary.
 //
 // The embedded payload seam is emptied first: otherwise a build that carries a
-// release helper could select the embedded copy instead of the helper named by
-// HF_XET_HELPER (selection prefers the adjacent file only when its digest
-// matches the payload), and the live test would silently exercise a different
-// binary than the one it was pointed at. The selection is asserted both by
-// path and by file identity.
+// release helper would launch the embedded copy instead of the helper named by
+// HF_XET_HELPER (selection never uses the adjacent file when a payload exists),
+// and the live test would silently exercise a different binary than the one it
+// was pointed at. The selection is asserted both by path and by file identity.
 func installLiveHelper(t *testing.T, dir, helper string) {
 	t.Helper()
 	link := filepath.Join(dir, xetHelperExecutableName())
@@ -268,10 +267,33 @@ func (tr *liveHelperTracker) scan() {
 	}
 }
 
-// assertReaped stops the tracker and verifies every helper process it observed
-// exited and was reaped. Without /proc, or when a run was never observed, the
-// check is reported as unavailable instead of asserting a weaker path match.
-func (tr *liveHelperTracker) assertReaped(t *testing.T) {
+// helperProcessDone returns the run's process-completion signal: the wait
+// goroutine closes it once the helper exited and was reaped. nil means no
+// helper process is reachable, so the /proc poll stays as the fallback.
+func helperProcessDone(tr *xetTransport) <-chan struct{} {
+	if tr == nil {
+		return nil
+	}
+	client, ok := tr.driver.(*xetHelperClient)
+	if !ok {
+		return nil
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.proc == nil {
+		return nil
+	}
+	return client.proc.waitDone
+}
+
+// assertReaped stops the tracker and verifies the run's helper exited and was
+// reaped. processDone is the run's process-completion signal: when it is
+// reachable the helper's own reaping is checked immediately - a regression that
+// reaps late fails instead of passing a poll. The bounded /proc poll is kept
+// only as the explicit fallback when no process signal is reachable, and an
+// unobservable run is reported as unavailable instead of asserting a weaker
+// path match.
+func (tr *liveHelperTracker) assertReaped(t *testing.T, processDone <-chan struct{}) {
 	t.Helper()
 	close(tr.stop)
 	<-tr.done
@@ -282,8 +304,22 @@ func (tr *liveHelperTracker) assertReaped(t *testing.T) {
 		seen = append(seen, p)
 	}
 	tr.mu.Unlock()
+	if processDone != nil {
+		select {
+		case <-processDone:
+			return
+		default:
+			t.Fatalf("helper process was not reaped when Download returned")
+		}
+	}
+	// No process-completion signal was reachable: poll the observed /proc
+	// identities, explicitly as the fallback path.
 	if !observable {
 		t.Logf("helper reap check unavailable on %s: /proc cannot be inspected", runtime.GOOS)
+		return
+	}
+	if len(seen) == 0 {
+		t.Logf("helper reap check unavailable: no helper process was observed during the run")
 		return
 	}
 	deadline := time.Now().Add(liveHelperReapWait)
@@ -298,9 +334,6 @@ func (tr *liveHelperTracker) assertReaped(t *testing.T) {
 			}
 			time.Sleep(liveHelperPollInterval)
 		}
-	}
-	if len(seen) == 0 {
-		t.Logf("helper reap check unavailable: no helper process was observed during the run")
 	}
 }
 
@@ -388,7 +421,6 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 
 	helperDir := t.TempDir()
 	installLiveHelper(t, helperDir, helper)
-	withXetHelperSearchDir(t, helperDir)
 
 	cacheDir := t.TempDir()
 	cfg := Settings{
@@ -418,9 +450,23 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	t.Setenv(liveHelperMarkerEnv, marker)
 	tracker := startLiveHelperTracker(marker)
 
+	// The transport is built here, from the same selection Download would use,
+	// so this test owns the run's helper process and can check its
+	// process-completion signal the moment Download returns.
+	tr := newInstalledXetTransport(ctx, helperDir, nil)
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	cfg.xet = tr
+
 	if err := Download(ctx, job, cfg, progress); err != nil {
 		t.Fatalf("live Xet Download: %v (log: %s)", err, rawLog.String())
 	}
+
+	// The per-run owner must have shut the helper down and reaped it before
+	// Download returned. Checked first, before any other assertion: a late reap
+	// must fail here, not pass a later poll.
+	tracker.assertReaped(t, helperProcessDone(tr))
 
 	mu.Lock()
 	got := append([]ProgressEvent(nil), events...)
@@ -480,9 +526,6 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 			t.Errorf("blobs residue after a successful Xet download: %s", name)
 		}
 	}
-
-	// The per-run owner must have shut the helper down and reaped it.
-	tracker.assertReaped(t)
 
 	t.Logf("live Xet download verified: %s size=%d sha256=%s", liveXetFile, item.Size, item.SHA256)
 }

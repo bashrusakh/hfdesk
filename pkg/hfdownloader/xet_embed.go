@@ -6,9 +6,9 @@ package hfdownloader
 // The embedded Xet helper (issue #143, option 2): the release helper can
 // travel inside the HFDesk executable and is materialized on first use as a
 // private, content-addressed file in the user cache. Helper selection is owned
-// by xet_install.go: an adjacent installed helper is used only when it is the
-// same release as this payload (matching SHA-256); otherwise this verified copy
-// is extracted and used instead.
+// by xet_install.go: a build carrying this payload launches only the verified
+// extracted copy, never an adjacent installed helper; without a payload the
+// adjacent helper is used unverified.
 //
 // The embed input is xetbin/binaries. Payload files are named
 // hfdesk-xet_<goos>_<goarch>[.exe], or the gzip form of that name with a .gz
@@ -204,8 +204,7 @@ func extractEmbeddedXetHelper() (string, error) {
 }
 
 // extractXetHelperPayload materializes an already-read payload. The caller
-// reads it once: helper selection hashes the payload to verify an adjacent
-// helper and then extracts the same bytes.
+// reads it once so selection and extraction act on the same bytes.
 func extractXetHelperPayload(payload []byte) (string, error) {
 	if len(payload) == 0 {
 		return "", errXetEmbeddedHelperAbsent

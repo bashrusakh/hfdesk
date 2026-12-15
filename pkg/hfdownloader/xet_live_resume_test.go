@@ -226,8 +226,10 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 		len(done), len(record.XetUnits), done, maxProgress, item.Size)
 
 	// The per-run owner must have shut the helper down and reaped it before a
-	// second run could even start one.
-	firstTracker.assertReaped(t)
+	// second run could even start one. This first run resolved its transport
+	// inside Download, so no process signal is reachable here: the tracker's
+	// bounded /proc poll is the explicit fallback.
+	firstTracker.assertReaped(t, nil)
 
 	// Second run: the same scratch cache must resume the durable pair through
 	// the real helper and publish exact bytes.
@@ -249,6 +251,9 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	if transport == nil || transport.driver == nil {
 		t.Fatalf("the real installed helper transport was not created for the second run")
 	}
+	// Capture the run's process-completion signal before the driver is wrapped
+	// for observation.
+	secondProcessDone := helperProcessDone(transport)
 	assigned := &assignedUnitsDriver{inner: transport.driver}
 	transport.driver = assigned
 	secondCfg := cfg
@@ -304,7 +309,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 		}
 	}
 
-	secondTracker.assertReaped(t)
+	secondTracker.assertReaped(t, secondProcessDone)
 
 	// The durable record's missing units are the work contract the resumed run
 	// must request: every requested unit must be part of that complement, and
