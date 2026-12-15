@@ -72,7 +72,7 @@ func xetMarkerMissing(t *testing.T, marker string) bool {
 }
 
 func TestInstalledXetTransportAbsent(t *testing.T) {
-	if tr := newInstalledXetTransport(context.Background(), t.TempDir()); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
 		t.Fatalf("transport = %+v, want nil for an absent helper", tr)
 	}
 }
@@ -83,7 +83,7 @@ func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, xetHelperExecutableName()), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
+		if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
 			t.Fatalf("transport = %+v, want nil for a directory", tr)
 		}
 	})
@@ -95,7 +95,7 @@ func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, xetHelperExecutableName()), []byte("#!/bin/sh\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
+		if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
 			t.Fatalf("transport = %+v, want nil for a non-executable file", tr)
 		}
 	})
@@ -108,7 +108,7 @@ func TestInstalledXetTransportIncompatibleIsACapabilityMiss(t *testing.T) {
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "mismatch")
 
-	if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
@@ -132,7 +132,7 @@ func TestInstalledXetTransportSpawnFailureFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if tr := newInstalledXetTransport(context.Background(), dir); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
@@ -153,7 +153,7 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 	_, marker := installFakeXetHelper(t, pathDir, "success")
 	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if tr := newInstalledXetTransport(context.Background(), t.TempDir()); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
 		_ = tr.close()
 		t.Fatalf("transport = %+v, want nil: PATH must never be searched", tr)
 	}
@@ -162,7 +162,7 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 	}
 
 	// Control: the same fake is used when its own directory is passed.
-	tr := newInstalledXetTransport(context.Background(), pathDir)
+	tr := newInstalledXetTransport(context.Background(), pathDir, nil)
 	if tr == nil {
 		t.Fatal("the fake helper in its explicit directory was not used")
 	}
@@ -284,7 +284,7 @@ func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
 func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "partial_crash")
-	tr := newInstalledXetTransport(context.Background(), dir)
+	tr := newInstalledXetTransport(context.Background(), dir, nil)
 	if tr == nil {
 		t.Fatal("the installed helper was not resolved")
 	}
@@ -310,7 +310,7 @@ func TestXetTransportResolverRetriesAfterCancelledStart(t *testing.T) {
 	helperDir := t.TempDir()
 	installFakeXetHelper(t, helperDir, "success")
 	start := func(ctx context.Context) *xetTransport {
-		return newInstalledXetTransport(ctx, helperDir)
+		return newInstalledXetTransport(ctx, helperDir, nil)
 	}
 
 	resolver := newXetTransportResolver(nil)

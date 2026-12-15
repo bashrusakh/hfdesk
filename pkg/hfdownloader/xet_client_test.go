@@ -367,11 +367,13 @@ func newFakeXetClient(t *testing.T, mode string, mutate func(*xetHelperClientOpt
 		WriteTimeout:     5 * time.Second,
 		MaxLineBytes:     xetControlMaxLineBytes,
 		StderrLimit:      1024,
-		Env: []string{
-			xetFakeHelperEnv + "=1",
-			xetFakeModeEnv + "=" + mode,
-			xetFakeMarkerEnv + "=" + marker,
-		},
+		// Env is the complete child environment: keep the parent's and select
+		// the fake helper on top, exactly like an inherited environment.
+		Env: append(os.Environ(),
+			xetFakeHelperEnv+"=1",
+			xetFakeModeEnv+"="+mode,
+			xetFakeMarkerEnv+"="+marker,
+		),
 	}
 	if mutate != nil {
 		mutate(&opts)

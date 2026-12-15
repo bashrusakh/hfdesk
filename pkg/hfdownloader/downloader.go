@@ -212,7 +212,7 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 					"reason", "the directory of the running executable is unknown")
 				return nil
 			}
-			return newInstalledXetTransport(ctx, dir)
+			return newInstalledXetTransport(ctx, dir, cfg.Proxy)
 		})
 	}
 

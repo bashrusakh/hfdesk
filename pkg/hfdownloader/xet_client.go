@@ -330,8 +330,11 @@ type xetHelperClientOptions struct {
 	ClientVersion string
 	// Auth is the CAS session descriptor sent with every transfer.
 	Auth xetAuthDescriptor
-	// Env is appended to the inherited environment of the helper process.
-	// Tests use it to select a fake helper; nothing secret belongs here.
+	// Env is the complete environment of the helper process; nil inherits
+	// the parent's environment unchanged. The run's proxy policy is applied
+	// to a private copy of the parent environment (xetHelperProxyEnv) and
+	// arrives here; tests use it to select a fake helper. Nothing in it is
+	// ever persisted.
 	Env []string
 
 	HandshakeTimeout time.Duration
@@ -432,9 +435,10 @@ func spawnXetHelper(executable string, env []string, stderrLimit int, secrets []
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
+	// nil inherits the parent environment; a non-nil Env is the complete
+	// child environment, already a private copy rather than the process's
+	// own.
+	cmd.Env = env
 	p := &xetHelperProcess{
 		cmd:        cmd,
 		stdin:      stdinW,

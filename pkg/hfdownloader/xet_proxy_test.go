@@ -1,0 +1,425 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+package hfdownloader
+
+// Proxy policy of the native Xet helper process. The helper honors proxies
+// only through its environment (the pinned xet-core has no proxy API), so
+// these tests pin the mapping, the precedence and the capability misses. No
+// network is involved: the policy layer is a pure environment transformation,
+// and the installed-helper cases use the re-exec fake helper.
+
+import (
+	"context"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// hasExactEnv reports whether the environment contains this exact variable
+// name. Unlike hasEnv it does not fold case, so it can tell the ambient
+// lowercase spelling from the uppercase entry the policy sets.
+func hasExactEnv(env []string, name string) bool {
+	for _, entry := range env {
+		if key, _, ok := strings.Cut(entry, "="); ok && key == name {
+			return true
+		}
+	}
+	return false
+}
+
+// xetProxyParent is a parent environment with every ambient proxy spelling
+// plus an unrelated variable that must always survive.
+func xetProxyParent() []string {
+	return []string{
+		"PATH=/usr/bin",
+		"KEEP=1",
+		"HTTP_PROXY=http://ambient-http.example:1111",
+		"http_proxy=http://ambient-http-lower.example:1111",
+		"HTTPS_PROXY=http://ambient-https.example:2222",
+		"ALL_PROXY=http://ambient-all.example:3333",
+		"NO_PROXY=ambient-bypass.example",
+		"no_proxy=ambient-bypass-lower.example",
+	}
+}
+
+func TestXetHelperProxyEnvNoProxyConfigured(t *testing.T) {
+	parent := xetProxyParent()
+	env, limitation, err := xetHelperProxyEnv(nil, parent)
+	if err != nil || limitation != "" {
+		t.Fatalf("xetHelperProxyEnv(nil) = %q, %v; want no limitation and no error", limitation, err)
+	}
+	if !slices.Equal(env, parent) {
+		t.Fatalf("env = %q, want the parent environment unchanged %q", env, parent)
+	}
+}
+
+// The explicit proxy wins over every ambient proxy variable, keeps the
+// ambient NO_PROXY fallback (NoEnvProxy is false), and carries credentials
+// only inside the environment values.
+func TestXetHelperProxyEnvExplicitHTTPProxy(t *testing.T) {
+	proxy := &ProxyConfig{
+		URL:      "http://proxy.example:8080",
+		Username: proxyFixtureUser,
+		Password: proxyFixturePass,
+	}
+	env, limitation, err := xetHelperProxyEnv(proxy, xetProxyParent())
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	want := "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080"
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+		if got := envValue(env, name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	if got := envValue(env, "NO_PROXY"); got != "ambient-bypass.example" {
+		t.Errorf("NO_PROXY = %q, want the ambient fallback", got)
+	}
+	if hasEnv(env, "ALL_PROXY") {
+		t.Error("ALL_PROXY survived; the explicit policy replaces the ambient proxy")
+	}
+	// Exact names: hasEnv folds case and would match the uppercase entries the
+	// policy itself sets.
+	for _, name := range []string{"http_proxy", "https_proxy", "no_proxy"} {
+		if hasExactEnv(env, name) {
+			t.Errorf("the ambient %s survived; the explicit policy replaces it", name)
+		}
+	}
+	if got := envValue(env, "KEEP"); got != "1" {
+		t.Errorf("KEEP = %q, want the unrelated variable preserved", got)
+	}
+
+	// NoEnvProxy also drops the ambient bypass list.
+	proxy.NoEnvProxy = true
+	env, limitation, err = xetHelperProxyEnv(proxy, xetProxyParent())
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	if hasEnv(env, "NO_PROXY") {
+		t.Errorf("NO_PROXY survived with NoEnvProxy: %q", envValue(env, "NO_PROXY"))
+	}
+}
+
+// The pinned helper build enables reqwest's socks feature and hyper-util
+// parses socks5/socks5h proxy URLs from the environment, so a SOCKS5 policy is
+// representable (unlike a reqwest build without that feature).
+func TestXetHelperProxyEnvSocks5Representable(t *testing.T) {
+	for _, proxyURL := range []string{
+		"socks5://proxy.example:1080",
+		"socks5h://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:1080",
+	} {
+		env, limitation, err := xetHelperProxyEnv(&ProxyConfig{URL: proxyURL, NoEnvProxy: true}, xetProxyParent())
+		if err != nil || limitation != "" {
+			t.Fatalf("%s: limitation = %q, err = %v; want a representable SOCKS5 policy", proxyURL, limitation, err)
+		}
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+			if got := envValue(env, name); got != proxyURL {
+				t.Errorf("%s: %s = %q, want %q", proxyURL, name, got, proxyURL)
+			}
+		}
+		if hasEnv(env, "ALL_PROXY") || hasEnv(env, "NO_PROXY") {
+			t.Errorf("%s: ambient proxy variables survived NoEnvProxy", proxyURL)
+		}
+	}
+}
+
+// A scheme neither HFDesk's client nor the pinned helper supports is a
+// capability miss, never a silent direct connection.
+func TestXetHelperProxyEnvUnsupportedScheme(t *testing.T) {
+	for _, proxyURL := range []string{
+		"socks4://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:1080",
+		"ftp://proxy.example:21",
+		"proxy.example:8080",
+	} {
+		env, limitation, err := xetHelperProxyEnv(&ProxyConfig{URL: proxyURL}, nil)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", proxyURL, err)
+		}
+		if env != nil {
+			t.Errorf("%s: env = %q, want nil for a capability miss", proxyURL, env)
+		}
+		if limitation != xetProxyLimitationScheme {
+			t.Errorf("%s: limitation = %q, want %q", proxyURL, limitation, xetProxyLimitationScheme)
+		}
+		for _, secret := range []string{proxyFixtureUser, proxyFixturePass} {
+			if strings.Contains(limitation, secret) {
+				t.Errorf("%s: the limitation carries the credential %q", proxyURL, secret)
+			}
+		}
+	}
+}
+
+// No environment variable can disable the helper's TLS verification, so the
+// policy is not representable and the caller must keep the HTTP transport.
+func TestXetHelperProxyEnvInsecureSkipVerifyIsALimitation(t *testing.T) {
+	env, limitation, err := xetHelperProxyEnv(&ProxyConfig{
+		URL:                "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080",
+		InsecureSkipVerify: true,
+	}, xetProxyParent())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if env != nil {
+		t.Fatalf("env = %q, want nil for a capability miss", env)
+	}
+	if limitation != xetProxyLimitationTLS {
+		t.Fatalf("limitation = %q, want %q", limitation, xetProxyLimitationTLS)
+	}
+	if strings.Contains(limitation, proxyFixturePass) {
+		t.Fatal("the limitation carries the proxy password")
+	}
+}
+
+// hyper-util ignores every proxy variable when REQUEST_METHOD marks a CGI
+// process; the helper would connect directly, so the policy is not
+// representable there.
+func TestXetHelperProxyEnvCGIContextIsALimitation(t *testing.T) {
+	proxy := &ProxyConfig{URL: "http://proxy.example:8080"}
+	for _, requestMethod := range []string{"REQUEST_METHOD=GET", "REQUEST_METHOD="} {
+		parent := append(xetProxyParent(), requestMethod)
+		env, limitation, err := xetHelperProxyEnv(proxy, parent)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", requestMethod, err)
+		}
+		if env != nil || limitation != xetProxyLimitationCGI {
+			t.Errorf("%s: env = %q limitation = %q; want the CGI capability miss", requestMethod, env, limitation)
+		}
+	}
+	// Without the CGI marker the same policy is representable.
+	if _, limitation, _ := xetHelperProxyEnv(proxy, xetProxyParent()); limitation != "" {
+		t.Fatalf("limitation = %q without REQUEST_METHOD, want none", limitation)
+	}
+}
+
+func TestXetHelperProxyEnvNoProxyPassthrough(t *testing.T) {
+	cases := []struct {
+		name    string
+		proxy   *ProxyConfig
+		parent  []string
+		want    string
+		wantFor bool // want NO_PROXY present (even empty means absent here)
+	}{
+		{
+			name:    "explicit NoProxy wins over the ambient list",
+			proxy:   &ProxyConfig{URL: "http://proxy.example:8080", NoProxy: "localhost,10.0.0.0/8"},
+			parent:  xetProxyParent(),
+			want:    "localhost,10.0.0.0/8",
+			wantFor: true,
+		},
+		{
+			name:    "ambient NO_PROXY is the fallback",
+			proxy:   &ProxyConfig{URL: "http://proxy.example:8080"},
+			parent:  []string{"NO_PROXY=fallback.example"},
+			want:    "fallback.example",
+			wantFor: true,
+		},
+		{
+			name:    "ambient lowercase no_proxy is the second fallback",
+			proxy:   &ProxyConfig{URL: "http://proxy.example:8080"},
+			parent:  []string{"no_proxy=lower.example"},
+			want:    "lower.example",
+			wantFor: true,
+		},
+		{
+			name:   "NoEnvProxy drops the fallback",
+			proxy:  &ProxyConfig{URL: "http://proxy.example:8080", NoEnvProxy: true},
+			parent: []string{"NO_PROXY=fallback.example"},
+		},
+		{
+			name:   "no bypass list configured",
+			proxy:  &ProxyConfig{URL: "http://proxy.example:8080"},
+			parent: []string{"PATH=/usr/bin"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, limitation, err := xetHelperProxyEnv(tc.proxy, tc.parent)
+			if err != nil || limitation != "" {
+				t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+			}
+			got := envValue(env, "NO_PROXY")
+			if got != tc.want {
+				t.Errorf("NO_PROXY = %q, want %q", got, tc.want)
+			}
+			if present := hasEnv(env, "NO_PROXY"); present != tc.wantFor {
+				t.Errorf("NO_PROXY present = %v, want %v", present, tc.wantFor)
+			}
+		})
+	}
+}
+
+// NoEnvProxy without a proxy URL is an explicit direct connection; without it
+// the ambient variables are kept, like http.ProxyFromEnvironment.
+func TestXetHelperProxyEnvNoEnvProxy(t *testing.T) {
+	parent := xetProxyParent()
+
+	env, limitation, err := xetHelperProxyEnv(&ProxyConfig{NoEnvProxy: true}, parent)
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "no_proxy"} {
+		if hasEnv(env, name) {
+			t.Errorf("%s survived an explicit direct connection", name)
+		}
+	}
+	if got := envValue(env, "KEEP"); got != "1" {
+		t.Errorf("KEEP = %q, want the unrelated variable preserved", got)
+	}
+
+	env, limitation, err = xetHelperProxyEnv(&ProxyConfig{}, parent)
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	if !slices.Equal(env, parent) {
+		t.Errorf("env = %q, want the ambient environment kept %q", env, parent)
+	}
+}
+
+// The policy function only ever transforms its own copy: HFDesk's process
+// environment is identical before and after.
+func TestXetHelperProxyEnvNeverMutatesTheProcessEnvironment(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://ambient.example:3128")
+	t.Setenv("no_proxy", "ambient.example")
+	before := os.Environ()
+
+	for _, proxy := range []*ProxyConfig{
+		nil,
+		{URL: "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080"},
+		{URL: "socks5://proxy.example:1080", NoEnvProxy: true},
+		{NoEnvProxy: true},
+	} {
+		env, _, err := xetHelperProxyEnv(proxy, before)
+		if err != nil {
+			t.Fatalf("xetHelperProxyEnv(%+v): %v", proxy, err)
+		}
+		if len(env) > 0 {
+			env[0] = "MUTATED=1"
+		}
+	}
+
+	if after := os.Environ(); !slices.Equal(before, after) {
+		t.Fatalf("the process environment changed:\nbefore: %q\nafter:  %q", before, after)
+	}
+}
+
+// An unusable proxy URL is reported without the URL or its credentials.
+func TestXetHelperProxyEnvInvalidURLCarriesNoCredentials(t *testing.T) {
+	env, limitation, err := xetHelperProxyEnv(&ProxyConfig{
+		URL: "http://" + proxyFixtureUser + ":proxy%zzpassSECRET@proxy.example:8080",
+	}, nil)
+	if err == nil {
+		t.Fatal("expected an invalid proxy URL to fail")
+	}
+	if env != nil || limitation != "" {
+		t.Errorf("env = %q limitation = %q; want only the error", env, limitation)
+	}
+	text := err.Error() + " " + ProxyErrorReason(err)
+	for _, secret := range []string{proxyFixtureUser, "proxy%zzpassSECRET", "SECRET", "proxy.example"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("the error %q carries %q", text, secret)
+		}
+	}
+}
+
+// The installed helper is started with the policy in its own environment: the
+// credentials reach the child environment and nowhere else.
+func TestInstalledXetTransportCarriesTheProxyPolicy(t *testing.T) {
+	rawLog := installRawLogger(t)
+	dir := t.TempDir()
+	installFakeXetHelper(t, dir, "success")
+
+	proxy := &ProxyConfig{
+		URL:        "http://proxy.example:8080",
+		Username:   proxyFixtureUser,
+		Password:   proxyFixturePass,
+		NoProxy:    "internal.example",
+		NoEnvProxy: true,
+	}
+	tr := newInstalledXetTransport(context.Background(), dir, proxy)
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	client, ok := tr.driver.(*xetHelperClient)
+	if !ok {
+		t.Fatalf("driver = %T, want the helper client", tr.driver)
+	}
+	want := "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080"
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+		if got := envValue(client.opts.Env, name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	if got := envValue(client.opts.Env, "NO_PROXY"); got != "internal.example" {
+		t.Errorf("NO_PROXY = %q, want the explicit bypass list", got)
+	}
+	if hasEnv(client.opts.Env, "ALL_PROXY") {
+		t.Error("an ambient proxy variable survived the explicit policy")
+	}
+	if err := tr.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if logged := rawLog.String(); strings.Contains(logged, proxyFixturePass) {
+		t.Errorf("the proxy password reached the log: %s", logged)
+	}
+}
+
+// An unusable proxy URL keeps the HTTP transport too: the helper is never
+// started with a policy that cannot be parsed, and the URL never reaches the
+// warning.
+func TestInstalledXetTransportInvalidProxyKeepsHTTP(t *testing.T) {
+	rawLog := installRawLogger(t)
+	dir := t.TempDir()
+	_, marker := installFakeXetHelper(t, dir, "success")
+
+	tr := newInstalledXetTransport(context.Background(), dir, &ProxyConfig{
+		URL: "http://" + proxyFixtureUser + ":proxy%zzpassSECRET@proxy.example:8080",
+	})
+	if tr != nil {
+		_ = tr.close()
+		t.Fatalf("transport = %+v, want nil for an invalid proxy URL", tr)
+	}
+	if !xetMarkerMissing(t, marker) {
+		t.Fatal("the helper was started despite the invalid proxy URL")
+	}
+	logged := rawLog.String()
+	if !strings.Contains(logged, "not usable with the configured proxy") {
+		t.Fatalf("the proxy configuration failure was not logged: %s", logged)
+	}
+	for _, secret := range []string{proxyFixtureUser, "proxy%zzpassSECRET", "SECRET"} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the proxy credential %q reached the log: %s", secret, logged)
+		}
+	}
+}
+
+// A policy the pinned helper cannot honor keeps the HTTP transport: the helper
+// is never started, one bounded warning names the limitation, and the proxy
+// credentials stay out of it.
+func TestInstalledXetTransportProxyLimitationKeepsHTTP(t *testing.T) {
+	rawLog := installRawLogger(t)
+	dir := t.TempDir()
+	_, marker := installFakeXetHelper(t, dir, "success")
+
+	tr := newInstalledXetTransport(context.Background(), dir, &ProxyConfig{
+		URL:                "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080",
+		InsecureSkipVerify: true,
+	})
+	if tr != nil {
+		_ = tr.close()
+		t.Fatalf("transport = %+v, want nil for an unrepresentable proxy policy", tr)
+	}
+	if !xetMarkerMissing(t, marker) {
+		t.Fatal("the helper was started despite the unrepresentable proxy policy")
+	}
+	logged := rawLog.String()
+	if !strings.Contains(logged, "cannot honor the configured proxy") {
+		t.Fatalf("the capability miss was not logged: %s", logged)
+	}
+	for _, secret := range []string{proxyFixtureUser, proxyFixturePass} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the proxy credential %q reached the log: %s", secret, logged)
+		}
+	}
+}

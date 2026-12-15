@@ -99,6 +99,18 @@ request and no helper process. Every file then runs the unchanged HTTP path.
 Its zero value keeps the capability-gated selection; the helper's presence,
 not this setting, decides whether Xet can run.
 
+The helper is a separate process, so the run's proxy policy reaches it through
+that process's own environment, never through HFDesk's process environment: an
+explicit `Settings.Proxy` URL becomes the helper's HTTP/HTTPS proxy variables
+(with its credentials embedded only in that private child environment, never
+in a command line, a log record or a persisted file), its `NoProxy` (or the
+ambient `NO_PROXY` when unset) becomes the bypass list, and `NoEnvProxy` keeps
+ambient proxy variables out of the child. A policy the pinned helper cannot
+honor faithfully - a proxy scheme it cannot use, `InsecureSkipVerify`, or a
+CGI-marked environment whose HTTP stack ignores proxy variables - is a
+capability miss: the file keeps the HTTP transport and one bounded warning
+names the limitation, never a silent direct connection.
+
 A build can also carry the helper inside the HFDesk executable. The installed
 helper next to the executable stays the first choice; only when discovery finds
 nothing is the embedded copy extracted to a private, content-addressed file

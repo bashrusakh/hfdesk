@@ -119,6 +119,12 @@ func xetHelperErrorSummary(err error) string {
 // newInstalledXetTransport builds the per-run transport for the helper
 // installed in helperDir, or returns nil when no usable helper is installed.
 //
+// proxy is the run's explicit proxy policy (Settings.Proxy). It is applied to
+// the helper's private child environment, never to HFDesk's own environment: a
+// policy the pinned helper cannot honor is a capability miss with one bounded
+// warning, so the file keeps the HTTP transport instead of the helper silently
+// connecting directly.
+//
 // The helper is started exactly once here and the protocol handshake is the
 // capability probe, so a returned transport already has a compatible helper
 // and its probe needs no second process round trip. Every miss - absent, not
@@ -131,7 +137,7 @@ func xetHelperErrorSummary(err error) string {
 //
 // The returned transport carries the per-run close owner: Download closes it
 // exactly once, after every item goroutine stopped.
-func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTransport {
+func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *ProxyConfig) *xetTransport {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -164,8 +170,25 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 			return nil
 		}
 	}
+	// The helper is a separate process: the proxy policy reaches it through
+	// its private environment only. An unrepresentable policy keeps the HTTP
+	// transport rather than letting the helper take a different route.
+	env, limitation, proxyErr := xetHelperProxyEnv(proxy, os.Environ())
+	switch {
+	case proxyErr != nil:
+		downloadLog.Warn("xet helper is not usable with the configured proxy; keeping the HTTP transport",
+			"helper", xetHelperExecutableName(),
+			"reason", ProxyErrorReason(proxyErr))
+		return nil
+	case limitation != "":
+		downloadLog.Warn("xet helper cannot honor the configured proxy; keeping the HTTP transport",
+			"helper", xetHelperExecutableName(),
+			"reason", limitation)
+		return nil
+	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
 		Executable: exe,
+		Env:        env,
 	})
 	if err != nil {
 		downloadLog.Warn("xet helper is not usable; keeping the HTTP transport",

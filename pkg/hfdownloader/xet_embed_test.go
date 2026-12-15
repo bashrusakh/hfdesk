@@ -578,7 +578,7 @@ func installEmbeddedFakeXetHelper(t *testing.T, mode string) (marker string) {
 func TestInstalledXetTransportFallsBackToEmbeddedHelper(t *testing.T) {
 	marker := installEmbeddedFakeXetHelper(t, "success")
 
-	tr := newInstalledXetTransport(context.Background(), t.TempDir())
+	tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil)
 	if tr == nil {
 		t.Fatal("the embedded helper was not used")
 	}
@@ -602,7 +602,7 @@ func TestInstalledXetTransportPrefersExternalHelper(t *testing.T) {
 	}
 	t.Cleanup(func() { xetHelperCacheDir = original })
 
-	tr := newInstalledXetTransport(context.Background(), dir)
+	tr := newInstalledXetTransport(context.Background(), dir, nil)
 	if tr == nil {
 		t.Fatal("the installed helper was not used")
 	}
@@ -618,7 +618,7 @@ func TestInstalledXetTransportEmbeddedExtractionFailureKeepsHTTP(t *testing.T) {
 	}
 	rawLog := installRawLogger(t)
 
-	if tr := newInstalledXetTransport(context.Background(), t.TempDir()); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
