@@ -878,6 +878,15 @@
                   </div>
                 </div>
                 <div class="settings-row">
+                  <label class="checkbox-label" for="xetEnabled">
+                    <input type="checkbox" id="xetEnabled" aria-describedby="xetEnabledHelp">
+                    <span>Native Xet downloads</span>
+                  </label>
+                  <div class="settings-control">
+                    <p class="form-hint" id="xetEnabledHelp" style="margin-top:0">Uses the hfdesk-xet helper beside the executable when it is installed; falls back to HTTP otherwise.</p>
+                  </div>
+                </div>
+                <div class="settings-row">
                   <label for="availableRamGb" title="Restrict the recommended GGUF quantization to ones whose estimated RAM fits this budget. Leave empty for no budget: the recommendation then works exactly as before. When nothing fits, the smallest-RAM quant is recommended.">Recommended quant RAM budget</label>
                   <div class="settings-control">
                     <input type="number" id="availableRamGb" min="0" step="1" placeholder="unset" aria-describedby="availableRamGbHelp">

@@ -5501,6 +5501,10 @@ async function loadRepositoryDetails(entry) {
       syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
       $('#retries').value = data.retries ?? 4;
       $('#verify').value = data.verify || 'size';
+      // Xet is enabled by default; a missing field (older server) keeps that
+      // default rather than silently opting out.
+      const xetEnabledInput = $('#xetEnabled');
+      if (xetEnabledInput) xetEnabledInput.checked = data.xetEnabled !== false;
       $('#endpoint').value = data.endpoint || '';
       const ramGbInput = $('#availableRamGb');
       if (ramGbInput) {
@@ -5709,6 +5713,9 @@ async function loadRepositoryDetails(entry) {
       maxSpeed: mbitToMaxSpeedStr($('#maxSpeed')?.value),
       retries: Number.isNaN(retries) ? 4 : retries,
       verify: $('#verify')?.value || 'size',
+      // Always explicit: the server treats an omitted xetEnabled as preserve,
+      // and the checkbox is the user's current intent for this save.
+      xetEnabled: $('#xetEnabled')?.checked ?? true,
       endpoint: $('#endpoint')?.value || '',
       // RAM budget for the recommended GGUF quantization: empty/invalid or
       // non-positive input clears the budget (0 = unset).
@@ -5876,6 +5883,7 @@ async function loadRepositoryDetails(entry) {
     syncSpeedPresets();
     setVal('#retries', '4');
     setVal('#verify', 'size');
+    setChecked('#xetEnabled', true);
     setVal('#endpoint', '');
     setVal('#availableRamGb', '');
     setVal('#proxyUrl', '');
