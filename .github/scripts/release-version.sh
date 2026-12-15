@@ -4,6 +4,10 @@ set -euo pipefail
 
 release_version() {
   local tag=${1:?tag required}
+  if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]; then
+    echo "Unsupported release tag: $tag" >&2
+    return 1
+  fi
   local version=${tag#v}
 
   local prerelease=false rpm_version=$version

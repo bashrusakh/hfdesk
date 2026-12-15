@@ -35,13 +35,20 @@ For UI changes, run HFDesk and exercise the affected flow in a browser. For down
 ## CI and container builds
 
 Linux, Windows and macOS Go checks run independently; the PR Docker entrypoint
-build waits for the Linux Go checks. Development Windows artifacts are built
+build waits for all three platform checks. Development Windows artifacts are built
 only on pushes changing binary inputs (or on manual dispatch).
 
 Docker releases build and smoke-test AMD64 and ARM64 images on native runners
 before promoting a multi-platform manifest from the two tested digests.
 Platform-specific registry caches are shared for reading; only main or
-version-tag publication writes them. PR builds keep their Actions cache.
+version-tag builds write them. PR builds keep their Actions cache.
+
+The `CI gate` includes applicable beta/RPM validation. Stable `vMAJOR.MINOR.PATCH`
+release tags must point to main history; beta tags may point to a feature branch
+that includes the current main release/CI contract. Do not tag an old workflow
+revision. The tag release prepares and checks all artifacts before publication;
+manual Docker publication is not supported. Only the highest stable tag in each
+version series can advance its moving Docker alias; beta tags never update `latest`.
 
 ## Branches and commits
 

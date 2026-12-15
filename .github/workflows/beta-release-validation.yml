@@ -1,17 +1,7 @@
 name: Beta release validation
 
 on:
-  pull_request:
-    paths:
-      - '.github/scripts/release-version.sh'
-      - '.github/scripts/test-release-version.sh'
-      - '.github/scripts/pesubsystem.go'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/beta-release-validation.yml'
-      - 'packaging/rpm/**'
-      - 'cmd/hfdesk/**'
-      - 'cmd/hfdesk-desktop/**'
-      - 'CHANGELOG.md'
+  workflow_call:
 
 permissions:
   contents: read
@@ -29,13 +19,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.5'
+          go-version-file: go.mod
 
       - name: Install RPM build and comparison tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm
 
       - name: Check beta parsing and release notes
-        run: bash .github/scripts/test-release-version.sh
+        run: |
+          bash .github/scripts/test-release-version.sh
+          bash .github/scripts/test-release-aliases.sh
 
       - name: Build the beta application binary
         run: |

@@ -22,6 +22,13 @@ if release_version v1.3.0-beta >/dev/null 2>&1; then
   exit 1
 fi
 
+for invalid in 1.3.0 v1.3 v01.3.0 v1.3.0-rc.1 v1.3.0-beta.01 v1.3.0+build; do
+  if release_version "$invalid" >/dev/null 2>&1; then
+    echo "invalid tag accepted: $invalid" >&2
+    exit 1
+  fi
+done
+
 notes=$(extract_release_notes 1.3.0-beta.1 "$SCRIPT_DIR/../../CHANGELOG.md")
 [[ "$notes" == *'## [1.3.0-beta.1] - 2026-10-15'* ]]
 [[ "$notes" == *'Beta limitations and compatibility'* ]]
