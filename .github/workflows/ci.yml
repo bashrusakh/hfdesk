@@ -342,17 +342,30 @@ jobs:
   # agree on the wire. This job builds the real helper and runs the opt-in
   # interop test against it. It needs no Hub and no network: the test uses a
   # local:// CAS seam, and the build only fetches crates.
+  #
+  # The Rust checks run on every supported desktop OS. The helper carries
+  # platform-specific staging-open code (Unix opens with O_NOFOLLOW, Windows
+  # with FILE_FLAG_OPEN_REPARSE_POINT), and a Unix host cannot even compile
+  # the Windows branch, so windows-latest and macos-latest are the only way
+  # to prove it. The Go interop stays on Linux: its local:// CAS paths and
+  # the Go helper discovery are only proven there.
   xet-helper:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
-    name: Xet helper (Rust + Go interop)
-    runs-on: ubuntu-latest
+    name: Xet helper (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Go is only needed by the Linux-only interop test below; the Rust
+      # checks do not use it.
       - name: Set up Go
+        if: ${{ runner.os == 'Linux' }}
         uses: actions/setup-go@v7
         with:
           go-version: "1.27.5"
@@ -361,29 +374,37 @@ jobs:
       # Exact compiler pin in the repository's toolchain style (see
       # release.yml): the runner image ships rustup, so no extra action is
       # needed to select the version. rustfmt is the one component the
-      # format check needs beyond the minimal profile.
+      # format check needs beyond the minimal profile. Bash is explicit
+      # because the script is POSIX and the Windows default shell is pwsh.
       - name: Set up Rust
+        shell: bash
         run: |
           rustup toolchain install 1.97.1 --profile minimal --component rustfmt
           rustup default 1.97.1
           rustc --version
           cargo --version
 
+      # The cargo commands are portable; bash is set on every runner so the
+      # same shell semantics apply on Windows, where the default is pwsh.
       - name: Check helper formatting
+        shell: bash
         working-directory: cmd/hfdesk-xet
         run: cargo fmt --check
 
       - name: Test helper
+        shell: bash
         working-directory: cmd/hfdesk-xet
         run: cargo test --locked
 
       - name: Build release helper
+        shell: bash
         working-directory: cmd/hfdesk-xet
         run: cargo build --release --locked
 
       # The helper is named by an absolute path so the test does not depend
-      # on the step's working directory.
+      # on the step's working directory. Linux only: see the job comment.
       - name: Test Go client against the real helper
+        if: ${{ runner.os == 'Linux' }}
         env:
           HF_XET_HELPER_REAL: ${{ github.workspace }}/cmd/hfdesk-xet/target/release/hfdesk-xet
           GOTOOLCHAIN: go1.27.5
