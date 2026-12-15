@@ -1912,6 +1912,7 @@ func (m *JobManager) runJob(job *Job, activityID uint64) {
 		Proxy:              cfg.Proxy,
 		MaxSpeed:           cfg.MaxSpeed,
 		SpeedLimiter:       m.speedLimiter,
+		DisableXet:         !cfg.XetEnabled,
 	}
 
 	// When the downloader's context is cancelled, check whether this was

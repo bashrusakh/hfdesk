@@ -76,6 +76,20 @@ Get the file list without downloading:
 		fmt.Printf("%s (%d bytes, LFS=%v)\n", item.RelativePath, item.Size, item.LFS)
 	}
 
+# Native Xet transport
+
+An LFS file pinned to a commit may transfer through the native Xet data plane
+instead of HTTP when the hfdesk-xet helper of the same release is installed
+next to the running executable. The installed helper is the capability gate:
+without it every transfer keeps the HTTP path, and a helper failure never
+fails or masks the download (see "Resume identity" for the staging rules).
+
+`Settings.DisableXet` is the explicit opt-out. When set, the run performs no
+Xet work at all: no helper discovery or capability probe, no Xet metadata
+request and no helper process. Every file then runs the unchanged HTTP path.
+Its zero value keeps the capability-gated selection; the helper's presence,
+not this setting, decides whether Xet can run.
+
 # Progress Events
 
 The ProgressFunc callback receives events throughout the download:

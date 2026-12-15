@@ -67,6 +67,9 @@ type ConfigFile struct {
 	// AvailableRAMBytes is the RAM budget for the recommended GGUF
 	// quantization. 0/absent means unset.
 	AvailableRAMBytes int64 `json:"available-ram-bytes,omitempty" yaml:"available-ram-bytes,omitempty"`
+	// XetEnabled is the explicit opt-out of the native Xet transport.
+	// Absent means enabled: the installed helper is the capability gate.
+	XetEnabled *bool `json:"xet-enabled,omitempty" yaml:"xet-enabled,omitempty"`
 }
 
 // ProxyConfig holds proxy settings for the config file.
@@ -351,6 +354,10 @@ func ApplyConfigToServer(serverCfg *Config) error {
 	if serverCfg.AvailableRAMBytes == 0 && fileCfg.AvailableRAMBytes > 0 {
 		serverCfg.AvailableRAMBytes = fileCfg.AvailableRAMBytes
 	}
+	// Xet downloads are enabled unless the file explicitly opts out: the
+	// installed helper is the capability gate, so an absent key keeps the
+	// default and only a stored false disables the Xet transport.
+	serverCfg.XetEnabled = fileCfg.XetEnabled == nil || *fileCfg.XetEnabled
 
 	// Apply proxy settings if not already set
 	if serverCfg.Proxy == nil && fileCfg.Proxy != nil {

@@ -124,3 +124,51 @@ func TestApplyConfigToServer_RejectsNegativeAvailableRAM(t *testing.T) {
 		t.Errorf("AvailableRAMBytes = %d after a rejected load, want 0", cfg.AvailableRAMBytes)
 	}
 }
+
+// TestXetEnabledConfigRoundTrip guards the persistent native-Xet switch:
+// absence means the enabled default, an explicit true stays enabled, and an
+// explicit false survives a save/load cycle and reaches the server config.
+func TestXetEnabledConfigRoundTrip(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	tests := []struct {
+		name string
+		file *bool
+		want bool
+	}{
+		{name: "absent defaults to enabled", file: nil, want: true},
+		{name: "explicit true keeps enabled", file: boolPtr(true), want: true},
+		{name: "explicit false disables", file: boolPtr(false), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := isolateTokenConfig(t)
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("remove config: %v", err)
+			}
+			if tt.file != nil {
+				if err := SaveConfigFile(&ConfigFile{XetEnabled: tt.file}); err != nil {
+					t.Fatalf("SaveConfigFile: %v", err)
+				}
+			}
+
+			loaded, err := LoadConfigFile()
+			if err != nil {
+				t.Fatalf("LoadConfigFile: %v", err)
+			}
+			if (loaded.XetEnabled == nil) != (tt.file == nil) {
+				t.Fatalf("loaded XetEnabled = %v, want nil=%v", loaded.XetEnabled, tt.file == nil)
+			}
+			if tt.file != nil && *loaded.XetEnabled != *tt.file {
+				t.Fatalf("loaded XetEnabled = %v, want %v", *loaded.XetEnabled, *tt.file)
+			}
+
+			cfg := DefaultConfig()
+			if err := ApplyConfigToServer(&cfg); err != nil {
+				t.Fatalf("ApplyConfigToServer: %v", err)
+			}
+			if cfg.XetEnabled != tt.want {
+				t.Errorf("XetEnabled = %v, want %v", cfg.XetEnabled, tt.want)
+			}
+		})
+	}
+}
