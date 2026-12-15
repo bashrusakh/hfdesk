@@ -50,10 +50,13 @@ impl StagingFile {
     ///
     /// On Unix the final path component is opened with `O_NOFOLLOW`, so a
     /// symlink is refused by the kernel instead of being followed and then
-    /// checked. The size/type check runs on the opened descriptor (`fstat`),
-    /// never on the path, so a concurrent replacement cannot make it
-    /// describe a different object. No directory is created and no byte is
-    /// truncated.
+    /// checked. On Windows the final component is opened itself with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`, and the opened handle is refused when it
+    /// carries `FILE_ATTRIBUTE_REPARSE_POINT`, so a symlink, junction or any
+    /// other reparse point can never be written through. On both, the
+    /// size/type check runs on the opened handle (`fstat` / file information),
+    /// never on the path, so a concurrent replacement cannot make it describe
+    /// a different object. No directory is created and no byte is truncated.
     ///
     /// On platforms without a proven safe open, this reports
     /// [`ErrorClass::Unsupported`] instead of opening the path loosely.
@@ -65,7 +68,9 @@ impl StagingFile {
         let meta = file
             .metadata()
             .map_err(|_| ErrorClass::InvalidStagingPath)?;
-        if !meta.is_file() || meta.len() != expected_size as u64 {
+        // Checked before `is_file` because `Metadata::is_file` only recognizes
+        // symlink and mount-point tags, not every reparse point.
+        if is_reparse_point(&meta) || !meta.is_file() || meta.len() != expected_size as u64 {
             return Err(ErrorClass::InvalidStagingPath);
         }
         Ok(Self { file })
@@ -122,11 +127,61 @@ fn open_no_follow(path: &Path) -> Result<File, ErrorClass> {
         .map_err(|_| ErrorClass::InvalidStagingPath)
 }
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself instead of
+/// following a reparse point to its target. `std` does not export the Win32
+/// constant and this crate takes no Windows dependency, so it is spelled out.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the object is itself a reparse point
+/// (symlink, junction, cloud placeholder, ...).
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Opens the final component itself on Windows: `FILE_FLAG_OPEN_REPARSE_POINT`
+/// keeps the kernel from resolving a symlink, junction or other reparse point,
+/// so the handle refers to the object at the path and a write can never be
+/// redirected through it to a target. `StagingFile::open_assigned` then
+/// refuses the handle when its attributes carry
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+///
+/// Only a Windows runner compiles and exercises this branch; its runtime
+/// behavior is proven by a Windows CI job (`windows-latest`), not by a Unix
+/// development host.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> Result<File, ErrorClass> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| ErrorClass::InvalidStagingPath)
+}
+
 /// No safe-open primitive is proven on this platform, so refuse rather than
 /// follow a link or accept a non-regular target.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_no_follow(_path: &Path) -> Result<File, ErrorClass> {
     Err(ErrorClass::Unsupported)
+}
+
+/// Whether the opened object is itself a reparse point.
+///
+/// `file_attributes` covers every reparse tag; `Metadata::is_file` alone does
+/// not, because it only treats symlink and mount-point tags as links.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Reparse points are a Windows filesystem concept; nothing to refuse here.
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -624,6 +679,88 @@ mod tests {
             StagingFile::open_assigned(&link, 16).err(),
             Some(ErrorClass::InvalidStagingPath)
         );
+    }
+
+    // Windows-only checks for the Windows staging open. Only a Windows runner
+    // compiles and runs them; this branch is never exercised on a Unix host.
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_assigned_staging_accepts_an_exact_regular_file() {
+        let scratch = Scratch::new("win-open");
+        let path = scratch.file("payload.incomplete", &[0u8; 16]);
+        let file = StagingFile::open_assigned(&path, 16).expect("exact regular file");
+        file.sync().expect("sync opened staging");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_assigned_staging_rejects_wrong_size_and_a_directory() {
+        let scratch = Scratch::new("win-reject");
+        let path = scratch.file("payload.incomplete", &[0u8; 16]);
+        assert_eq!(
+            StagingFile::open_assigned(&path, 15).err(),
+            Some(ErrorClass::InvalidStagingPath)
+        );
+        assert_eq!(
+            StagingFile::open_assigned(&path, 17).err(),
+            Some(ErrorClass::InvalidStagingPath)
+        );
+        assert_eq!(
+            StagingFile::open_assigned(&scratch.0, 16).err(),
+            Some(ErrorClass::InvalidStagingPath)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_assigned_staging_refuses_a_symlink_when_privileges_allow() {
+        use std::os::windows::fs::MetadataExt;
+
+        let scratch = Scratch::new("win-symlink");
+        let target = scratch.file("target.incomplete", &[0u8; 16]);
+        let link = scratch.0.join("link.incomplete");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {}
+            // Creating a symlink needs Developer Mode or the
+            // SeCreateSymbolicLinkPrivilege; skip with a message on a runner
+            // that does not grant it instead of failing the suite.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping symlink check: symlink creation not permitted: {error}");
+                return;
+            }
+            Err(error) => panic!("create symlink: {error}"),
+        }
+        let attributes = std::fs::symlink_metadata(&link)
+            .expect("link metadata")
+            .file_attributes();
+        assert_ne!(attributes & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+        assert_eq!(
+            StagingFile::open_assigned(&link, 16).err(),
+            Some(ErrorClass::InvalidStagingPath)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unit_writer_bounds_writes() {
+        let scratch = Scratch::new("win-writer");
+        let path = scratch.0.join("payload.incomplete");
+        let file = staged(&path, 16, 0xAA);
+        let mut writer = UnitWriter::new(file, Unit { start: 4, end: 11 });
+
+        // Out-of-unit offsets are refused before the file is touched.
+        assert_eq!(writer.write_chunk(7, &[1]), Err(ErrorClass::Integrity));
+        assert_eq!(writer.write_chunk(9, &[1]), Err(ErrorClass::Integrity));
+        assert!(writer.write_chunk(0, &[1, 2, 3]).is_ok());
+        assert_eq!(writer.write_chunk(1, &[9]), Err(ErrorClass::Integrity));
+
+        // `seek_write` placed the accepted chunk at the absolute offset and
+        // left every byte outside the unit alone.
+        let bytes = std::fs::read(&path).expect("read payload");
+        assert_eq!(&bytes[4..7], &[1, 2, 3]);
+        assert_eq!(&bytes[..4], &[0xAA; 4]);
+        assert_eq!(&bytes[7..], &[0xAA; 9]);
     }
 
     #[test]
