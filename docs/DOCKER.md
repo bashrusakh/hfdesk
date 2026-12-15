@@ -22,17 +22,19 @@ The image sets `HOME=/data`, `XDG_CONFIG_HOME=/data/.config`, and
 ## Native Xet helper
 
 The shipped image runs HTTP-only: it contains the `hfdesk` binary but not the
-optional `hfdesk-xet` helper. That is a supported headless configuration,
-because HFDesk falls back to HTTP downloads when no usable helper is installed;
-the Xet path is described in the [README](../README.md#native-xet-downloads).
+optional `hfdesk-xet` helper, and it is built from source without an embedded
+helper payload. That is a supported headless configuration, because HFDesk
+falls back to HTTP downloads when no usable helper is available; the Xet path
+is described in the [README](../README.md#native-xet-downloads).
 
 If you build an image that includes the helper, place the platform-matched
 executable next to the `hfdesk` binary (in this image, `/usr/local/bin/`).
-HFDesk discovers the helper only in the directory of the running executable,
-never through `PATH`. The helper's Xet chunk cache is separate from the Hub
-model cache; hf-xet derives it from `HF_XET_CACHE`, then `HF_HOME`, then
-`XDG_CACHE_HOME`, so with the image's `HF_HOME` it stays under the `/data`
-volume, and `HF_XET_CACHE` can point it at another writable path.
+HFDesk prefers that installed helper and never searches `PATH`; a binary built
+with an embedded payload extracts the helper into the user cache under `/data`
+when no installed helper is found. The helper's Xet chunk cache is separate
+from the Hub model cache; hf-xet derives it from `HF_XET_CACHE`, then
+`HF_HOME`, then `XDG_CACHE_HOME`, so with the image's `HF_HOME` it stays under
+the `/data` volume, and `HF_XET_CACHE` can point it at another writable path.
 
 ## Identity
 
