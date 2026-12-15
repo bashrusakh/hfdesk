@@ -203,9 +203,11 @@ var xetMetadataTimeout = 10 * time.Second
 // A nil descriptor with a nil error means "no Xet capability" (a non-Xet file,
 // a mirror/endpoint without the metadata, a malformed response, or metadata
 // that disagrees with the pinned commit or the planned size), so the caller
-// keeps HTTP. An error is reserved for outcomes that must not be silently
-// converted into an HTTP fallback: caller cancellation and an authentication
-// reject (401/403).
+// keeps HTTP. The same holds for every non-success metadata status, including
+// 401/403: this probe establishes no transfer capability, and the ordinary
+// payload request reports its own authorization error authoritatively. An
+// error is reserved for outcomes that must not be silently converted into an
+// HTTP fallback: caller cancellation.
 func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, expectedSize int64) (*xetFileDescriptor, error) {
 	if pinnedCommit == "" {
 		// Unpinned metadata may describe different bytes than the planned
@@ -239,11 +241,13 @@ func discoverXetFileDescriptor(parentCtx context.Context, httpc *http.Client, to
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusFound:
-	case http.StatusUnauthorized, http.StatusForbidden:
-		// Auth is not a capability miss: surface it in the same *APIError
-		// vocabulary as a transfer response so it is never masked by HTTP.
-		return nil, classifyFileResponse(resp, resolveURL)
 	default:
+		// A reject of this optional metadata probe establishes no Xet
+		// capability: a mirror may refuse only this HEAD while serving the
+		// ordinary payload, so the HTTP route stays available and the
+		// payload request's own authorization error is authoritative. The
+		// trusted CAS auth route is different: once capability is
+		// established, its 401/403 stays a hard failure (xet_auth.go).
 		return nil, nil
 	}
 	return parseXetFileDescriptor(resp.Header, resolveURL, pinnedCommit, expectedSize), nil
@@ -322,8 +326,8 @@ func selectTransferBackend(desc *xetFileDescriptor, pinnedCommit string, expecte
 // injected probe runs BEFORE metadata discovery, so an absent or incompatible
 // helper costs no request. Capability/setup misses (no helper, incompatible
 // helper, no usable metadata, metadata inconsistent with the pinned commit or
-// planned size, endpoint without the metadata) return the HTTP backend; probe
-// and discovery errors that must not be masked are returned.
+// planned size, endpoint without the metadata or rejecting the probe) return
+// the HTTP backend; probe errors and caller cancellation are returned.
 func chooseXetBackend(ctx context.Context, httpc *http.Client, token, resolveURL, pinnedCommit string, expectedSize int64, probe xetHelperProbe) (transferBackend, *xetFileDescriptor, error) {
 	if probe == nil {
 		return transferBackendHTTP, nil, nil

@@ -523,14 +523,43 @@ var xetMaxAuthRenewals = 64
 // an unavailable auth route surfaces its own classified error instead of an
 // HTTP fallback. It succeeds only when every assigned unit was reported
 // exactly once and durably checkpointed.
+//
+// A pre-start rejection is a "never started" verdict only while this run sent
+// no assignment and committed no unit. Once one did, the pair may hold
+// committed units and the caller's HTTP fallback would be wrong, so the last
+// classified started-transfer error (the auth error after a renewal) is
+// returned instead of errXetPreStart.
 func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc xetFileDescriptor) error {
 	if driver == nil {
 		return errXetDriverUnavailable
 	}
 	renewals := 0
 	committedAtRenewal := int64(-1) // no renewal yet: the first needs no progress
+	committedAtStart := c.committed()
+	// started records that the transfer is no longer "never started": an
+	// earlier attempt returned a classified started-transfer error (so an
+	// assignment was sent) or a unit was durably committed by this run.
+	// classified is the last such error; after a renewal it is the auth error
+	// that justified the renewal.
+	started := false
+	var classified error
 	for {
 		err := c.runAttempt(ctx, driver, desc)
+		if c.committed() > committedAtStart {
+			started = true
+		}
+		if err != nil && !errors.Is(err, errXetPreStart) {
+			started = true
+			classified = err
+		}
+		if errors.Is(err, errXetPreStart) && started {
+			if classified != nil {
+				return classified
+			}
+			// A unit was committed without a classified error: keep the
+			// rejection's own message, never the pre-start fallback verdict.
+			return fmt.Errorf("xet transfer of %s cannot fall back to HTTP after committing units: %v", c.it.RelativePath, err)
+		}
 		if !isXetAuthError(err) || c.opts.RenewAuth == nil || desc.authRoute == "" {
 			return err
 		}

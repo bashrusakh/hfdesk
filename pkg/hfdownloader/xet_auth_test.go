@@ -231,6 +231,8 @@ func TestFetchXetAuthSeed(t *testing.T) {
 		{"unauthorized is hard", http.StatusUnauthorized},
 		{"forbidden is hard", http.StatusForbidden},
 		{"server error is hard", http.StatusInternalServerError},
+		{"no content is a hard seed error", http.StatusNoContent},
+		{"accepted is a hard seed error", http.StatusAccepted},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			desc, srv := serve(t, status(tt.code))
@@ -243,6 +245,12 @@ func TestFetchXetAuthSeed(t *testing.T) {
 			case http.StatusUnauthorized, http.StatusForbidden:
 				if !errors.Is(err, ErrUnauthorized) || ok {
 					t.Fatalf("fetch = %+v, %v, %v; want a hard auth error", seed, ok, err)
+				}
+			case http.StatusNoContent, http.StatusAccepted:
+				// A successful response without a usable seed is the concrete
+				// errXetAuthSeed, never a typed-nil *APIError.
+				if !errors.Is(err, errXetAuthSeed) || ok {
+					t.Fatalf("fetch = %+v, %v, %v; want errXetAuthSeed", seed, ok, err)
 				}
 			default:
 				if err == nil || ok {
@@ -447,6 +455,7 @@ func TestDownloadXetAuthRouteClassification(t *testing.T) {
 		{"405 keeps HTTP", status(http.StatusMethodNotAllowed), nil, true, false},
 		{"401 is not masked", status(http.StatusUnauthorized), ErrUnauthorized, false, false},
 		{"403 is not masked", status(http.StatusForbidden), ErrUnauthorized, false, false},
+		{"204 without a seed is hard", status(http.StatusNoContent), errXetAuthSeed, false, false},
 		{"malformed seed is hard", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("nope")) }, errXetAuthSeed, false, false},
 		{"expired seed is hard", expired, errXetAuthSeed, false, false},
 		{"valid seed runs Xet", nil, nil, false, true},

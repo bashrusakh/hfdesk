@@ -468,6 +468,35 @@ func TestXetCheckpointRequiresFullCoverageAndSize(t *testing.T) {
 		_ = c.close()
 	})
 
+	t.Run("pre-start after a committed unit is not a fallback", func(t *testing.T) {
+		staging := newXetCheckpointTestPair(t)
+		c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 2)
+		err := c.run(context.Background(), xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			u := req.Units[0]
+			if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+				return werr
+			}
+			if cerr := completed(u); cerr != nil {
+				return cerr
+			}
+			// The unit is durably committed, so a pre-start rejection of the
+			// same assignment cannot be reported as "never started".
+			return &xetPreStartError{cause: errXetHelperExited}
+		}), xetTestDescriptor(size))
+		if err == nil || errors.Is(err, errXetPreStart) {
+			t.Fatalf("run error = %v, want a hard error that cannot authorize the HTTP fallback", err)
+		}
+		if done := doneXetUnits(readXetRecord(t, staging).XetUnits); len(done) != 1 {
+			t.Fatalf("durable units = %v, want the one committed unit", done)
+		}
+		_ = c.close()
+	})
+
 	t.Run("nil driver return is not completion proof", func(t *testing.T) {
 		staging := newXetCheckpointTestPair(t)
 		c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 2)

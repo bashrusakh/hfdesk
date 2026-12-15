@@ -238,6 +238,32 @@ func TestDownloadXetAuthRenewal(t *testing.T) {
 		}
 	})
 
+	t.Run("pre-start after renewal is not a fallback", func(t *testing.T) {
+		// The first assignment commits a unit and loses the CAS session; the
+		// retry after the renewal is rejected before it starts. Because this
+		// file's Xet transfer already started, that rejection must surface the
+		// classified auth error instead of an HTTP fallback.
+		f := newXetRenewFixture(t, payload, rotatingSeeds(), "auth_then_prestart")
+		err := f.download(context.Background())
+		var helperErr *xetHelperError
+		if errors.Is(err, errXetPreStart) {
+			t.Fatalf("Download error = %v, must not authorize the HTTP fallback", err)
+		}
+		if !errors.As(err, &helperErr) || helperErr.class != xetAuthErrorClass {
+			t.Fatalf("Download error = %v, want the auth classification of the started attempt", err)
+		}
+		if got := f.counters.authCalls.Load(); got != 2 {
+			t.Fatalf("auth route requests = %d, want the initial fetch plus one renewal", got)
+		}
+		if starts := fakeRecordedStarts(t, f.marker); len(starts) != 2 {
+			t.Fatalf("start_transfer assignments = %d, want 2 (started attempt and rejected retry)", len(starts))
+		}
+		assertXetPairPresent(t, f.stagingPath())
+		if got := f.counters.resolveGet.Load(); got != 0 {
+			t.Fatalf("HTTP payload requests = %d, want 0 (no HTTP fallback)", got)
+		}
+	})
+
 	t.Run("second auth error surfaces", func(t *testing.T) {
 		f := newXetRenewFixture(t, payload, rotatingSeeds(), "auth_always")
 		err := f.download(context.Background())
@@ -450,6 +476,41 @@ func TestXetCheckpointAuthRenewalBounds(t *testing.T) {
 			t.Fatalf("durable units after renewal = %v, want the complete tiling", done)
 		}
 		assertExactFile(t, c.opts.Staging, full)
+	})
+
+	t.Run("pre-start after renewal keeps the started classification", func(t *testing.T) {
+		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {
+			return secondSeed, true, nil
+		})
+		attempt := 0
+		err := c.run(context.Background(), xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			attempt++
+			if attempt > 1 {
+				// The retry is rejected before it starts: no fallback may be
+				// derived from it because the first attempt already started.
+				return &xetPreStartError{cause: errXetHelperExited}
+			}
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			u := req.Units[0]
+			if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+				return werr
+			}
+			if cerr := completed(u); cerr != nil {
+				return cerr
+			}
+			return &xetHelperError{class: xetAuthErrorClass}
+		}), xetTestDescriptor(size))
+		var helperErr *xetHelperError
+		if errors.Is(err, errXetPreStart) {
+			t.Fatalf("run error = %v, must not authorize the HTTP fallback", err)
+		}
+		if !errors.As(err, &helperErr) || helperErr.class != xetAuthErrorClass {
+			t.Fatalf("run error = %v, want the auth classification of the started attempt", err)
+		}
 	})
 
 	t.Run("no progress stops renewal", func(t *testing.T) {

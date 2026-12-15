@@ -250,13 +250,18 @@ func fetchXetAuthSeed(parentCtx context.Context, httpc *http.Client, token strin
 	}
 	defer resp.Body.Close()
 
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusNotFound, http.StatusMethodNotAllowed:
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		return xetAuthDescriptor{}, false, nil
-	default:
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// 401/403 and every other non-success keep their HTTP error.
+		// classifyFileResponse is non-nil for every non-2xx response, so no
+		// nil *APIError can become a non-nil error interface here.
 		return xetAuthDescriptor{}, false, classifyFileResponse(resp, desc.authRoute)
 	}
+	// Any successful response is a grant attempt. A response without a usable
+	// seed -- 204 No Content carries none at all -- is the concrete
+	// errXetAuthSeed, never a typed-nil error.
 
 	// The header form needs no body read: a slow or endless body must not
 	// turn a granted session into a timeout.

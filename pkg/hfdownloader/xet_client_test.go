@@ -145,6 +145,19 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 	case "auth_always":
 		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
 		h.send(map[string]any{"type": "error", "class": "auth", "fatal": false, "transfer_id": msg.TransferID})
+	case "auth_then_prestart":
+		// The first assignment commits one unit and loses the CAS session;
+		// the retry after the renewal is rejected before it starts. That
+		// rejection must not become a "never started" HTTP fallback.
+		h.record("auth:%s|%s|%d", msg.Auth.CASURL, msg.Auth.AccessToken, msg.Auth.ExpiresAt)
+		if starts == 1 {
+			u := msg.Units[0]
+			fakeWriteUnit(msg.StagingPath, u)
+			h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+			h.send(map[string]any{"type": "error", "class": "auth", "fatal": false, "transfer_id": msg.TransferID})
+			return 0, false
+		}
+		h.send(map[string]any{"type": "error", "class": "unsupported", "fatal": false, "transfer_id": msg.TransferID, "pre_start": true})
 	case "network_event":
 		h.send(map[string]any{"type": "error", "class": "network", "fatal": false, "transfer_id": msg.TransferID})
 	case "partial_crash":

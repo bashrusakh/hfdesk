@@ -316,21 +316,17 @@ func TestDiscoverXetFileDescriptor(t *testing.T) {
 		}
 	})
 
-	t.Run("authentication reject is not a capability miss", func(t *testing.T) {
+	t.Run("authentication reject is not Xet capability", func(t *testing.T) {
+		// The metadata probe establishes no transfer capability: the ordinary
+		// payload request reports its own authorization error authoritatively,
+		// and the trusted CAS auth route keeps its reject hard (xet_auth.go).
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 		}))
 		defer srv.Close()
 		desc, err := discoverXetFileDescriptor(context.Background(), srv.Client(), "", srv.URL+"/resolve", xetTestCommit, 1)
-		if desc != nil {
-			t.Fatalf("descriptor = %+v, want nil", desc)
-		}
-		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("error = %v, want a 401 *APIError", err)
-		}
-		if !errors.Is(err, ErrUnauthorized) || !isFailFastError(err) {
-			t.Fatalf("error = %v, want fail-fast unauthorized classification", err)
+		if desc != nil || err != nil {
+			t.Fatalf("discover = %+v, %v; want no capability and no error", desc, err)
 		}
 	})
 
@@ -563,10 +559,14 @@ func (c *xetHubCounters) recordedAuth() (auth, host []string) {
 
 // xetHubFile is one repository file served by the Xet test hub: its payload
 // and the resolve metadata a HEAD carries for it (nil means no Xet metadata).
+// headStatus and getStatus override the resolve HEAD/GET status (0 serves the
+// metadata / payload), modelling a mirror that rejects only part of the route.
 type xetHubFile struct {
-	path     string
-	payload  []byte
-	metadata http.Header
+	path       string
+	payload    []byte
+	metadata   http.Header
+	headStatus int
+	getStatus  int
 }
 
 // newXetDownloadHub serves a one-file LFS repository whose resolve endpoint
@@ -651,6 +651,10 @@ func newXetDownloadHubFiles(t *testing.T, files []xetHubFile, authHandler http.H
 			}
 			if r.Method == http.MethodHead {
 				counters.resolveHead.Add(1)
+				if file.headStatus != 0 {
+					w.WriteHeader(file.headStatus)
+					return
+				}
 				served := file.metadata.Clone()
 				rewriteXetAuthRoute(served, srv.URL+xetTestAuthPath)
 				for name, values := range served {
@@ -663,6 +667,10 @@ func newXetDownloadHubFiles(t *testing.T, files []xetHubFile, authHandler http.H
 			}
 			if r.Header.Get("X-HFDesk-Addressing-Probe") != "1" {
 				counters.resolveGet.Add(1)
+			}
+			if file.getStatus != 0 {
+				w.WriteHeader(file.getStatus)
+				return
 			}
 			counters.recordRange(r)
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file.payload))
@@ -861,7 +869,10 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("authentication reject is not masked as HTTP fallback", func(t *testing.T) {
+	t.Run("metadata authentication reject keeps the HTTP route", func(t *testing.T) {
+		// The mirror rejects only the Xet metadata HEAD; the ordinary payload
+		// GET succeeds, so the file completes over HTTP with no Xet work. The
+		// payload request is the authoritative auth check.
 		sha := singleTestSHA(payload)
 		var resolveGets atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -895,17 +906,81 @@ func TestDownloadXetTransportBoundary(t *testing.T) {
 				return nil
 			}),
 		}
-		err := runXetDownload(t, srv.URL, t.TempDir(), xet)
-		if err == nil || !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("Download error = %v, want unauthorized", err)
+		out := t.TempDir()
+		if err := runXetDownload(t, srv.URL, out, xet); err != nil {
+			t.Fatalf("Download: %v", err)
 		}
 		if transfers != 0 {
-			t.Fatalf("transfer calls = %d, want 0 after an auth reject", transfers)
+			t.Fatalf("transfer calls = %d, want 0: the metadata reject establishes no Xet capability", transfers)
 		}
-		if resolveGets.Load() != 0 {
-			t.Fatalf("HTTP payload requests = %d, want 0 (no fallback)", resolveGets.Load())
+		if resolveGets.Load() == 0 {
+			t.Fatal("the ordinary payload request never ran")
+		}
+		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("downloaded file = %q, %v", got, err)
 		}
 	})
+}
+
+// A mirror may reject the optional Xet metadata probe while serving the
+// ordinary payload: the reject establishes no Xet capability, so the HTTP
+// route stays available and the payload's own authorization error is
+// authoritative. The trusted CAS auth route keeps its reject hard.
+func TestXetMetadataProbeRejectKeepsHTTP(t *testing.T) {
+	payload := []byte("mirror payload that the metadata HEAD does not describe")
+	metadata := xetMetadataHeader(payload)
+	rejectAuth := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }
+
+	tests := []struct {
+		name        string
+		headStatus  int
+		getStatus   int
+		authHandler http.HandlerFunc
+		wantErr     error
+		wantHTTP    bool
+		wantDriver  bool
+	}{
+		{"metadata HEAD 403 with a working payload completes over HTTP", http.StatusForbidden, 0, nil, nil, true, false},
+		{"metadata HEAD 403 and payload 401 surfaces the payload auth error", http.StatusForbidden, http.StatusUnauthorized, nil, ErrUnauthorized, true, false},
+		{"auth route 401 stays hard after capability", 0, 0, rejectAuth, ErrUnauthorized, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, counters := newXetDownloadHubFiles(t, []xetHubFile{{
+				path:       "model.bin",
+				payload:    payload,
+				metadata:   metadata,
+				headStatus: tt.headStatus,
+				getStatus:  tt.getStatus,
+			}}, tt.authHandler)
+			out := t.TempDir()
+			driver := &fakeXetDriver{payload: payload}
+			err := runXetDownload(t, srv.URL, out, xetTestTransport(driver))
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Download error = %v, want %v", err, tt.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			if got := counters.resolveHead.Load(); got != 1 {
+				t.Fatalf("metadata requests = %d, want exactly 1", got)
+			}
+			if got := counters.resolveGet.Load() > 0; got != tt.wantHTTP {
+				t.Fatalf("HTTP payload ran = %v, want %v", got, tt.wantHTTP)
+			}
+			if got := len(driver.requests) > 0; got != tt.wantDriver {
+				t.Fatalf("Xet driver ran = %v, want %v", got, tt.wantDriver)
+			}
+			if tt.wantHTTP && tt.getStatus == 0 {
+				got, rerr := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+				if rerr != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("downloaded file = %q, %v", got, rerr)
+				}
+			}
+		})
+	}
 }
 
 // TestDownloadDisableXet guards the explicit opt-out: its zero value keeps the

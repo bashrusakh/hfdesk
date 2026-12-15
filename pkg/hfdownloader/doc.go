@@ -92,7 +92,10 @@ effective port (host case-insensitive, default port normalized), with no
 userinfo. Hub metadata cannot redirect the Hub Authorization to another
 origin. An unsafe route is a capability miss -- the HTTP path runs unchanged
 and no request carrying the token is made -- never an auth error; a 401/403
-from the trusted route stays a hard failure.
+from the trusted route stays a hard failure. The optional metadata probe
+itself establishes capability only on success: a mirror that rejects it keeps
+the HTTP route, whose payload request reports its own authorization error, so
+a probe reject is never mistaken for a transfer verdict.
 
 `Settings.DisableXet` is the explicit opt-out. When set, the run performs no
 Xet work at all: no helper discovery or capability probe, no Xet metadata
