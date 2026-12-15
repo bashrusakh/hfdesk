@@ -50,11 +50,14 @@ case "$1" in
     printf 'needs-save=%s\nmodules=%s\n' "$needs_save" "$(modules "$mod")"
     ;;
   finalize)
-    mod=$2 build=$3 marker=$4 needs_save=$5 old_modules=$6
+    mod=$2 build=$3 marker=$4 needs_save=$5 old_modules=$6 refresh=${7:-false}
     case "$needs_save" in true|false) ;; *) exit 2 ;; esac
     save=false
     if populated "$mod" "$build"; then
-      if [[ "$needs_save" == true || "$(modules "$mod")" != "$old_modules" ]]; then
+      if [[ "$needs_save" == true || "$(modules "$mod")" != "$old_modules" ]] ||
+         { [[ "$refresh" == true && -s "$marker" ]] &&
+           [[ "$(stat -c %Y "$marker")" -le "$(( $(date +%s) - 86400 ))" ]] &&
+           [[ "$(cat "$marker")" != "$(snapshot "$mod" "$build")" ]]; }; then
         mkdir -p "$(dirname "$marker")"
         snapshot "$mod" "$build" > "$marker"
         save=true
