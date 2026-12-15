@@ -755,6 +755,121 @@ func TestXetClientHandshakeTimeoutIsBounded(t *testing.T) {
 	assertXetClientStopped(t, client)
 }
 
+// The handshake budget covers its write too: a helper that stopped reading
+// must not extend the start past HandshakeTimeout through the generic write
+// bound.
+func TestXetClientHandshakeWriteIsBoundedByItsContext(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		HandshakeTimeout: 100 * time.Millisecond,
+		WriteTimeout:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+	}
+	client.mu.Lock()
+	client.proc = process
+	client.mu.Unlock()
+	protocol := xetControlProtocolVersion
+	client.handshakeCh <- xetHelperMessage{Type: "hello", Protocol: &protocol}
+
+	start := time.Now()
+	err = client.handshake(context.Background())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handshake took %s, want it bounded by the handshake timeout", elapsed)
+	}
+	if !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("handshake error = %v, want the classified handshake timeout", err)
+	}
+}
+
+// An expiry after the handshake write was handed off must stop the helper
+// through the existing bounded kill instead of leaving a blocked writer.
+func TestXetClientHandshakeWriteExpiryStopsTheHelper(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		HandshakeTimeout: 100 * time.Millisecond,
+		WriteTimeout:     10 * time.Second,
+		KillTimeout:      time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{},
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+	}
+	released := make(chan struct{})
+	go func() {
+		req := <-process.writeCh // accepted, then never answered by the helper
+		<-process.stopWrites     // the bounded cleanup releases the write
+		req.done <- errors.New("write interrupted by the kill")
+		close(released)
+	}()
+	client.mu.Lock()
+	client.proc = process
+	client.mu.Unlock()
+	protocol := xetControlProtocolVersion
+	client.handshakeCh <- xetHelperMessage{Type: "hello", Protocol: &protocol}
+
+	start := time.Now()
+	err = client.handshake(context.Background())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handshake took %s with an expired handshake budget, want the bounded cleanup", elapsed)
+	}
+	if !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("handshake error = %v, want the classified handshake timeout", err)
+	}
+	select {
+	case <-process.stopWrites:
+	default:
+		t.Fatal("the helper was not stopped after the handshake write expired")
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handed-off write was never released")
+	}
+}
+
+// A reply that already arrived is not lost when the session fails just after
+// the handshake write completed: the write's session error surfaces only after
+// the buffered message was considered.
+func TestXetClientHandshakeCompletedWriteKeepsABufferedReply(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		HandshakeTimeout: 5 * time.Second,
+		WriteTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{},
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+	}
+	go func() {
+		req := <-process.writeCh
+		protocol := xetControlProtocolVersion
+		client.handshakeCh <- xetHelperMessage{Type: "handshake_ok", Protocol: &protocol}
+		client.failSession(newXetProtocolError("truncated helper message at end of stream"))
+		req.done <- nil // the write itself completed
+	}()
+	client.mu.Lock()
+	client.proc = process
+	client.mu.Unlock()
+	protocol := xetControlProtocolVersion
+	client.handshakeCh <- xetHelperMessage{Type: "hello", Protocol: &protocol}
+
+	if err := client.handshake(context.Background()); err != nil {
+		t.Fatalf("handshake = %v, want the buffered handshake_ok", err)
+	}
+}
+
 // ── Transfers ─────────────────────────────────────────────────────────
 
 func TestXetClientTransferSuccess(t *testing.T) {
@@ -871,6 +986,64 @@ func TestXetClientSessionDeathBeforeAssignmentIsPreStart(t *testing.T) {
 	}
 	if starts := fakeRecordedStarts(t, marker); len(starts) != 0 {
 		t.Fatalf("helper assignments = %v, want none", starts)
+	}
+}
+
+// The session can also fail after Transfer's own checks but before the
+// assignment line was handed to the writer. No worker can have started, so the
+// outcome stays the pre-start one the dispatcher may retry over HTTP - never
+// the raw session error.
+func TestXetClientPreStartWriteRejectionKeepsTheHTTPOutcome(t *testing.T) {
+	client := newBareXetClient(t)
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+		stderrSink: newXetRedactedSink(1024, nil),
+	}
+	client.proc = process // set before the client is shared with the goroutine
+	client.started = true // the start gate is not what this test exercises
+
+	req := fakeXetTransferRequest(t)
+	errs := make(chan error, 1)
+	go func() {
+		errs <- client.Transfer(context.Background(), req, func(xetUnit) error { return nil })
+	}()
+
+	// Wait for the registration: Transfer passed every session check and is
+	// about to write start_transfer. Nobody accepts from writeCh, so the
+	// failure below is observed before the handoff.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		client.mu.Lock()
+		registered := len(client.transfers) == 1
+		client.mu.Unlock()
+		if registered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the transfer was never registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	client.failSession(&xetHelperExitError{status: "exit code 7"})
+
+	select {
+	case err := <-errs:
+		if !errors.Is(err, errXetPreStart) {
+			t.Fatalf("transfer error = %v, want the pre-start outcome", err)
+		}
+		if errors.Is(err, errXetHelperReported) {
+			t.Fatalf("pre-start error = %v, must not be the started-transfer classification", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Transfer did not return after the session failure")
+	}
+	client.mu.Lock()
+	remaining := len(client.transfers)
+	client.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("transfers left registered = %d, want 0", remaining)
 	}
 }
 
@@ -1014,6 +1187,73 @@ func TestXetTransferDrainsQueuedEventsBeforeSessionFailure(t *testing.T) {
 			t.Fatalf("error = %v, want the callback error", err)
 		}
 	})
+}
+
+// A helper can finish the assignment and die before the start write returns.
+// The queued unit reports and the success are the transfer's results: the
+// registration must survive the session failure long enough to drain them.
+func TestXetClientSendStartFailureDrainsQueuedResults(t *testing.T) {
+	client := newBareXetClient(t)
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{},
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+		readerDone: make(chan struct{}),
+		stderrSink: newXetRedactedSink(1024, nil),
+	}
+	// The simulated reader below queues every event before it answers the
+	// write, so the drain has nothing left to wait for.
+	close(process.readerDone)
+	client.proc = process // set before the client is shared with the goroutine
+	client.started = true // the start gate is not what this test exercises
+
+	go func() {
+		req := <-process.writeCh // the assignment is handed off
+		client.mu.Lock()
+		var transfer *xetTransferState
+		for _, active := range client.transfers {
+			transfer = active
+		}
+		client.mu.Unlock()
+		if transfer == nil {
+			req.done <- errors.New("no registered transfer")
+			return
+		}
+		for _, unit := range transfer.units {
+			start, end := unit.Start, unit.End
+			if !client.routeCompletedUnit(xetHelperMessage{Type: "completed_unit", TransferID: transfer.id, Start: &start, End: &end}) {
+				req.done <- errors.New("completed_unit was rejected")
+				return
+			}
+		}
+		if !client.routeSuccess(xetHelperMessage{Type: "success", TransferID: transfer.id}) {
+			req.done <- errors.New("success was rejected")
+			return
+		}
+		// The helper is done with the assignment and the session ends before
+		// the client returns from the write.
+		client.failSession(&xetHelperExitError{status: "exit code 9"})
+		req.done <- nil
+	}()
+
+	req := fakeXetTransferRequest(t)
+	var reported []xetUnit
+	err := client.Transfer(context.Background(), req, func(u xetUnit) error {
+		reported = append(reported, u)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Transfer = %v, want the queued success", err)
+	}
+	if !slices.Equal(reported, req.Units) {
+		t.Fatalf("reported units = %v, want %v", reported, req.Units)
+	}
+	client.mu.Lock()
+	remaining := len(client.transfers)
+	client.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("transfers left registered = %d, want 0", remaining)
+	}
 }
 
 // A failed control write is secondary: an already-recorded session error is
@@ -1326,24 +1566,35 @@ func TestXetClientCancelTimeoutKillsAndReaps(t *testing.T) {
 }
 
 // blockXetControlWriter fills the helper's stdin pipe until one supervised
-// write times out with its write still in flight, so the client's single
-// control writer is provably blocked in the OS write. The fake helper must
-// have stopped reading stdin (the "stop_reading" mode). A completed write
-// would have returned nil; the timeout is the proof of the blocked state.
+// write is accepted by the owned writer and still pending at its deadline, so
+// the client's single control writer is provably blocked in the OS write. The
+// fake helper must have stopped reading stdin (the "stop_reading" mode): with
+// the pipe full, an accepted write can then never complete. A completed write
+// returns nil; a timeout without the handoff only means an earlier line is the
+// one in flight.
 func blockXetControlWriter(t *testing.T, process *xetHelperProcess) {
 	t.Helper()
 	line := bytes.Repeat([]byte{'a'}, xetControlMaxLineBytes)
 	for attempt := 0; attempt < 128; attempt++ {
-		err := process.writeLine(line, 50*time.Millisecond)
+		handedOff, err := process.writeLine(line, 50*time.Millisecond)
 		if err == nil {
 			continue
 		}
-		if errors.Is(err, errXetWriteTimeout) {
+		if !errors.Is(err, errXetWriteTimeout) {
+			t.Fatalf("control write %d failed before it blocked: %v", attempt, err)
+		}
+		if !handedOff {
+			continue
+		}
+		// The writer accepted this line and had not completed it at the
+		// deadline. The follow-up probe proves it is still pending: while the
+		// accepted write is in flight the single writer cannot accept another
+		// request, so the probe can only time out before its own handoff.
+		if nextHandedOff, nextErr := process.writeLine(line, 50*time.Millisecond); !nextHandedOff && errors.Is(nextErr, errXetWriteTimeout) {
 			return
 		}
-		t.Fatalf("control write %d failed before it blocked: %v", attempt, err)
 	}
-	t.Fatal("the control writer never blocked")
+	t.Fatal("the control writer never blocked on an accepted write")
 }
 
 // spawnBlockedXetWriter starts a helper that completes the handshake and then

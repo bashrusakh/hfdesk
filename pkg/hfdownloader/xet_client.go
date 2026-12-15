@@ -576,6 +576,9 @@ func validateXetHelperExecutable(path string) error {
 
 // writeLine hands one framed line to the owned control writer and waits for
 // that write no longer than timeout. A zero timeout waits without a bound.
+// handedOff reports whether the writer accepted the line: after that point the
+// helper may have received it, so a failure is ambiguous; before it, no byte
+// of the line left this process.
 //
 // LIMIT (Windows): the anonymous pipe of os.Pipe is a synchronous handle that
 // the Go runtime cannot register with its I/O completion port, so
@@ -588,31 +591,42 @@ func validateXetHelperExecutable(path string) error {
 // returns only once the peer end is gone: a grandchild that keeps the read
 // end open can keep the writer goroutine alive until the process exits (the
 // same documented limit as finish).
-func (p *xetHelperProcess) writeLine(line []byte, timeout time.Duration) error {
-	req := xetWriteRequest{line: line, done: make(chan error, 1)}
-	var deadline <-chan time.Time
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		deadline = timer.C
+func (p *xetHelperProcess) writeLine(line []byte, timeout time.Duration) (handedOff bool, err error) {
+	if timeout <= 0 {
+		return p.writeLineContext(context.Background(), line)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	handedOff, err = p.writeLineContext(ctx, line)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return handedOff, errXetWriteTimeout
+	}
+	return handedOff, err
+}
+
+// writeLineContext is writeLine bounded by ctx instead of a duration, so a
+// caller's own stage budget covers the write exactly like its reads. An expiry
+// after the handoff leaves the line in flight in the OS: the caller stops the
+// helper, which releases the blocked write.
+func (p *xetHelperProcess) writeLineContext(ctx context.Context, line []byte) (handedOff bool, err error) {
+	req := xetWriteRequest{line: line, done: make(chan error, 1)}
 	select {
 	case p.writeCh <- req:
 	case <-p.stopWrites:
-		return errXetHelperClosed
-	case <-deadline:
-		return errXetWriteTimeout
+		return false, errXetHelperClosed
+	case <-ctx.Done():
+		return false, ctx.Err()
 	}
 	select {
 	case err := <-req.done:
-		return err
-	case <-deadline:
-		// Prefer a result that arrived together with the timeout.
+		return true, err
+	case <-ctx.Done():
+		// Prefer a result that arrived together with the expiry.
 		select {
 		case err := <-req.done:
-			return err
+			return true, err
 		default:
-			return errXetWriteTimeout
+			return true, ctx.Err()
 		}
 	}
 }
@@ -908,7 +922,7 @@ func (c *xetHelperClient) handshake(parent context.Context) error {
 	c.helperVersion = helperVersion
 	c.hfXetVersion = hfXetVersion
 	c.mu.Unlock()
-	if err := c.sendMessage(xetWireHandshake{
+	if err := c.sendMessageContext(ctx, xetWireHandshake{
 		Type:          "handshake",
 		Protocol:      xetControlProtocolVersion,
 		ClientVersion: c.opts.ClientVersion,
@@ -917,12 +931,22 @@ func (c *xetHelperClient) handshake(parent context.Context) error {
 		// hide a reply the helper already sent: nextHandshakeMessage drains
 		// the buffered message first, and the failure surfaces on the next
 		// read. A write error without a recorded failure is the outcome.
+		// An expired handshake budget after the handoff stopped the helper
+		// through failSession's bounded kill, so no blocked writer is left.
 		if c.recordedSessionFailure() == nil {
 			return err
 		}
 	}
 	reply, err := c.nextHandshakeMessage(ctx)
 	if err != nil {
+		// The handshake budget classifies its own expiry: a write that
+		// recorded the secondary write-timeout failure (a session exit) must
+		// not turn the bounded handshake into a different outcome. A reply
+		// that already arrived wins above, and a protocol violation keeps its
+		// own classification.
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, errXetHelperExited) {
+			return c.handshakeError(parent, ctxErr)
+		}
 		return c.handshakeError(parent, err)
 	}
 	if reply.Protocol == nil || *reply.Protocol != xetControlProtocolVersion {
@@ -1292,57 +1316,80 @@ func (c *xetHelperClient) processExited(waitErr error) {
 // recorded failure therefore decides the result before and after the write; an
 // orderly close keeps sending its best-effort shutdown message.
 func (c *xetHelperClient) sendMessage(message any) error {
-	return c.sendMessageWithin(message, c.opts.WriteTimeout)
+	_, err := c.sendMessageWithin(message, c.opts.WriteTimeout)
+	return err
 }
 
 // sendMessageWithin is sendMessage with an explicit bound for the supervised
 // control write. Lifecycle messages pass their own stage budget so a blocked
-// write never extends it.
-func (c *xetHelperClient) sendMessageWithin(message any, timeout time.Duration) error {
+// write never extends it. handedOff reports whether the line was handed to the
+// writer: only before that point is the helper guaranteed not to have
+// received it.
+func (c *xetHelperClient) sendMessageWithin(message any, timeout time.Duration) (handedOff bool, err error) {
+	return c.sendMessageWith(message, func(p *xetHelperProcess, line []byte) (bool, error) {
+		return p.writeLine(line, timeout)
+	})
+}
+
+// sendMessageContext is sendMessage bounded by ctx instead of a duration: the
+// handshake's own budget covers its write exactly like its reads.
+func (c *xetHelperClient) sendMessageContext(ctx context.Context, message any) error {
+	_, err := c.sendMessageWith(message, func(p *xetHelperProcess, line []byte) (bool, error) {
+		return p.writeLineContext(ctx, line)
+	})
+	return err
+}
+
+// sendMessageWith frames one message and hands it to write, the supervised
+// control write. handedOff reports whether the writer accepted the line; after
+// that point a failure is ambiguous, before it the helper cannot have seen any
+// byte of the message.
+func (c *xetHelperClient) sendMessageWith(message any, write func(*xetHelperProcess, []byte) (bool, error)) (handedOff bool, err error) {
 	line, err := json.Marshal(message)
 	if err != nil {
-		return errors.New("xet helper client: could not encode a control message")
+		return false, errors.New("xet helper client: could not encode a control message")
 	}
 	if len(line) > c.opts.MaxLineBytes {
-		return newXetProtocolError("client control message exceeds the line limit")
+		return false, newXetProtocolError("client control message exceeds the line limit")
 	}
 	c.mu.Lock()
 	p := c.proc
 	closing := c.closing
 	c.mu.Unlock()
 	if p == nil {
-		return errXetHelperUnavailable
+		return false, errXetHelperUnavailable
 	}
 	if !closing {
 		if err := c.recordedSessionFailure(); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if err := p.writeLine(append(line, '\n'), timeout); err != nil {
+	handedOff, err = write(p, append(line, '\n'))
+	if err != nil {
 		if errors.Is(err, errXetHelperClosed) {
 			// The orderly close records errXetHelperClosed itself, so
 			// preferring the recorded failure keeps that outcome while a
 			// concurrent session failure is never replaced by the generic
 			// closed-writer error.
 			if serr := c.recordedSessionFailure(); serr != nil {
-				return serr
+				return handedOff, serr
 			}
-			return errXetHelperClosed
+			return handedOff, errXetHelperClosed
 		}
 		status := "control write failed"
-		if errors.Is(err, errXetWriteTimeout) {
+		if errors.Is(err, errXetWriteTimeout) || errors.Is(err, context.DeadlineExceeded) {
 			status = "control write timed out"
 		}
 		xerr := &xetHelperExitError{status: status}
 		c.failSession(xerr)
 		// A concurrent failure (a protocol violation, the helper's death) is
 		// the real cause; never mask it with the secondary write error.
-		return c.sessionFailure()
+		return handedOff, c.sessionFailure()
 	}
 	if !closing {
-		return c.recordedSessionFailure()
+		return true, c.recordedSessionFailure()
 	}
-	return nil
+	return handedOff, nil
 }
 
 // recordedSessionFailure returns the session error already recorded by the
@@ -1399,11 +1446,21 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 	if err != nil {
 		return err
 	}
-	// From here the helper may have received the assignment: a write failure
-	// is ambiguous and keeps its deterministic error instead of an HTTP retry.
-	if err := c.sendStart(t); err != nil {
+	// The write handoff decides the outcome: before it the assignment
+	// provably was not sent, so a session failure is the PRE-START outcome
+	// and the same file may retry over HTTP. After it the helper may have
+	// queued unit reports, a terminal message or a success, so the transfer
+	// stays registered while failAfterSession drains them; only the helper's
+	// own pre-start rejection can still become a pre-start outcome.
+	handedOff, err := c.sendStart(t)
+	if err != nil {
+		if !handedOff {
+			c.removeTransfer(t.id)
+			return xetPreStartOr(err)
+		}
+		drained := c.failAfterSession(t, completed)
 		c.removeTransfer(t.id)
-		return err
+		return drained
 	}
 	defer c.removeTransfer(t.id)
 
@@ -1556,14 +1613,15 @@ func (c *xetHelperClient) removeTransfer(id string) {
 }
 
 // sendStart assigns the transfer. Auth values are serialized only here, and
-// only after the stderr capture learned them.
-func (c *xetHelperClient) sendStart(t *xetTransferState) error {
+// only after the stderr capture learned them. handedOff reports whether the
+// assignment line was handed to the control writer.
+func (c *xetHelperClient) sendStart(t *xetTransferState) (handedOff bool, err error) {
 	auth := t.auth
 	if !auth.valid() {
 		auth = c.opts.Auth
 	}
 	if !auth.valid() {
-		return errors.New("xet helper client: no usable CAS session for the transfer")
+		return false, errors.New("xet helper client: no usable CAS session for the transfer")
 	}
 	c.learnAuthSecrets(auth)
 	wire := xetWireStartTransfer{
@@ -1582,7 +1640,7 @@ func (c *xetHelperClient) sendStart(t *xetTransferState) error {
 	for i, u := range t.units {
 		wire.Units[i] = xetWireUnit{Start: u.Start, End: u.End}
 	}
-	return c.sendMessage(wire)
+	return c.sendMessageWithin(wire, c.opts.WriteTimeout)
 }
 
 // learnAuthSecrets extends the stderr redaction capture with a transfer's auth
@@ -1612,7 +1670,7 @@ func (c *xetHelperClient) learnAuthSecrets(auth xetAuthDescriptor) {
 func (c *xetHelperClient) cancelTransfer(t *xetTransferState, ctx context.Context) error {
 	timer := time.NewTimer(c.opts.CancelTimeout)
 	defer timer.Stop()
-	if err := c.sendMessageWithin(xetWireCancel{Type: "cancel", TransferID: t.id}, c.opts.CancelTimeout); err != nil {
+	if _, err := c.sendMessageWithin(xetWireCancel{Type: "cancel", TransferID: t.id}, c.opts.CancelTimeout); err != nil {
 		c.escalate()
 		return ctx.Err()
 	}
@@ -1706,7 +1764,7 @@ func (c *xetHelperClient) Close(ctx context.Context) error {
 		// itself: a helper that stopped reading stdin must not postpone the
 		// kill past it.
 		deadline := time.Now().Add(c.opts.ShutdownTimeout)
-		_ = c.sendMessageWithin(xetWireShutdown{Type: "shutdown"}, c.opts.ShutdownTimeout)
+		_, _ = c.sendMessageWithin(xetWireShutdown{Type: "shutdown"}, c.opts.ShutdownTimeout)
 		p.closeStdin()
 
 		remaining := time.Until(deadline)
