@@ -553,10 +553,10 @@ func TestEmbeddedXetHelperAbsentIsACapabilityMiss(t *testing.T) {
 	}
 }
 
-// installEmbeddedFakeXetHelper embeds this test binary as the platform helper
-// payload and selects the existing fake-helper mode, so the embedded fallback
-// can be driven end to end without the Rust binary.
-func installEmbeddedFakeXetHelper(t *testing.T, mode string) (marker string) {
+// testExecutablePayload returns this test binary's bytes: the payload the
+// fake-helper fixtures embed and link, so an embedded and an adjacent helper
+// can be made the same or a different release.
+func testExecutablePayload(t *testing.T) []byte {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -566,7 +566,15 @@ func installEmbeddedFakeXetHelper(t *testing.T, mode string) (marker string) {
 	if err != nil {
 		t.Fatalf("read the test executable: %v", err)
 	}
-	withEmbeddedXetPayload(t, payload)
+	return payload
+}
+
+// installEmbeddedFakeXetHelper embeds this test binary as the platform helper
+// payload and selects the existing fake-helper mode, so the embedded fallback
+// can be driven end to end without the Rust binary.
+func installEmbeddedFakeXetHelper(t *testing.T, mode string) (marker string) {
+	t.Helper()
+	withEmbeddedXetPayload(t, testExecutablePayload(t))
 	marker = filepath.Join(t.TempDir(), "helper-marker")
 	t.Setenv(xetFakeHelperEnv, "1")
 	t.Setenv(xetFakeModeEnv, mode)
@@ -589,8 +597,8 @@ func TestInstalledXetTransportFallsBackToEmbeddedHelper(t *testing.T) {
 	waitXetMarker(t, marker, "helper-start")
 }
 
-// The installed helper is the first choice: the embedded payload is never
-// even extracted when discovery finds one.
+// Without an embedded payload the installed helper is used: no embedded
+// extraction is attempted.
 func TestInstalledXetTransportPrefersExternalHelper(t *testing.T) {
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "success")

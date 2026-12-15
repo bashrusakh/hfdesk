@@ -4,9 +4,10 @@
 package hfdownloader
 
 // The installed Xet helper boundary: discovery next to the HFDesk executable,
-// the one capability probe per run and the per-run ownership of the helper
-// process. The helper is the data-plane sidecar of the same release (issue
-// #143); an installation without it keeps the HTTP transport unchanged.
+// release-identity verification against the embedded payload, the one
+// capability probe per run and the per-run ownership of the helper process.
+// The helper is the data-plane sidecar of the same release (issue #143); an
+// installation without it keeps the HTTP transport unchanged.
 //
 // Nothing here is a public setting. The helper is looked up only in the
 // explicit directory of the running executable, never through PATH, and no
@@ -14,8 +15,10 @@ package hfdownloader
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,6 +79,33 @@ func findXetHelperExecutable(dir string) (string, error) {
 	return path, nil
 }
 
+// xetHelperFileHasDigest reports whether the file at path hashes to want. It
+// follows a symlink on purpose: findXetHelperExecutable accepted the path by
+// what launching it would reach, so verification must read those same bytes.
+// A path that stops being a regular file between the two inspections is a
+// mismatch, never an error.
+func xetHelperFileHasDigest(path string, want [sha256.Size]byte) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false, err
+	}
+	var got [sha256.Size]byte
+	copy(got[:], h.Sum(nil))
+	return got == want, nil
+}
+
 // xetHelperCapabilityName is the bounded diagnostic spelling of a capability.
 func xetHelperCapabilityName(capability xetHelperCapability) string {
 	switch capability {
@@ -116,6 +146,73 @@ func xetHelperErrorSummary(err error) string {
 	}
 }
 
+// selectXetHelperExecutable chooses the helper to start and returns "" when
+// none can be used, having logged one bounded reason. The adjacent installed
+// helper is trusted only when it is the same release as the embedded payload:
+// its SHA-256 must equal the payload's digest. A stale or unreadable adjacent
+// helper is ignored with one bounded warning (never its path) and the verified
+// embedded copy is extracted instead, so a stale helper never degrades a
+// release build to HTTP while a usable payload exists. A build without a
+// payload keeps the previous behavior - the adjacent helper is used - with one
+// bounded diagnostic that its integrity cannot be checked against a release.
+// A payload that exists but cannot be read is an extraction failure: it never
+// makes an unverified adjacent helper trusted.
+func selectXetHelperExecutable(helperDir string) string {
+	external, externalErr := findXetHelperExecutable(helperDir)
+	payload, payloadErr := readEmbeddedXetHelperPayload()
+	if payloadErr == nil && len(payload) == 0 {
+		// An empty embedded file is no payload, exactly like extraction.
+		payloadErr = errXetEmbeddedHelperAbsent
+	}
+	switch {
+	case payloadErr == nil:
+		digest := sha256.Sum256(payload)
+		if externalErr == nil {
+			matches, err := xetHelperFileHasDigest(external, digest)
+			switch {
+			case err != nil:
+				downloadLog.Warn("the installed xet helper could not be verified; using the embedded xet helper",
+					"helper", xetHelperExecutableName())
+			case matches:
+				return external
+			default:
+				downloadLog.Warn("the installed xet helper does not match the release payload; using the embedded xet helper",
+					"helper", xetHelperExecutableName())
+			}
+		}
+		embedded, err := extractXetHelperPayload(payload)
+		if err != nil {
+			downloadLog.Warn("the embedded xet helper could not be extracted; keeping the HTTP transport",
+				"helper", xetHelperExecutableName(),
+				"reason", xetEmbeddedHelperErrorSummary(err))
+			return ""
+		}
+		downloadLog.Debug("using the embedded xet helper",
+			"helper", xetHelperExecutableName())
+		return embedded
+	case errors.Is(payloadErr, errXetEmbeddedHelperAbsent):
+		if externalErr == nil {
+			downloadLog.Info("helper integrity not verified against a release payload",
+				"helper", xetHelperExecutableName())
+			return external
+		}
+		level := downloadLog.Warn
+		if errors.Is(externalErr, os.ErrNotExist) {
+			// A build without the helper is a supported configuration: HTTP.
+			level = downloadLog.Debug
+		}
+		level("xet helper is not usable; keeping the HTTP transport",
+			"helper", xetHelperExecutableName(),
+			"reason", xetHelperErrorSummary(externalErr))
+		return ""
+	default:
+		downloadLog.Warn("the embedded xet helper could not be extracted; keeping the HTTP transport",
+			"helper", xetHelperExecutableName(),
+			"reason", xetEmbeddedHelperErrorSummary(payloadErr))
+		return ""
+	}
+}
+
 // newInstalledXetTransport builds the per-run transport for the helper
 // installed in helperDir, or returns nil when no usable helper is installed.
 //
@@ -141,34 +238,12 @@ func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *Prox
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// The explicitly installed helper is the first choice. Only when discovery
-	// finds nothing does a build that carries the helper inside its own
-	// executable extract that copy and use it instead. A build without a
-	// payload keeps the previous behavior exactly.
-	exe, err := findXetHelperExecutable(helperDir)
-	if err != nil {
-		embedded, embedErr := extractEmbeddedXetHelper()
-		switch {
-		case embedErr == nil:
-			downloadLog.Debug("using the embedded xet helper",
-				"helper", xetHelperExecutableName())
-			exe = embedded
-		case errors.Is(embedErr, errXetEmbeddedHelperAbsent):
-			level := downloadLog.Warn
-			if errors.Is(err, os.ErrNotExist) {
-				// A build without the helper is a supported configuration: HTTP.
-				level = downloadLog.Debug
-			}
-			level("xet helper is not usable; keeping the HTTP transport",
-				"helper", xetHelperExecutableName(),
-				"reason", xetHelperErrorSummary(err))
-			return nil
-		default:
-			downloadLog.Warn("the embedded xet helper could not be extracted; keeping the HTTP transport",
-				"helper", xetHelperExecutableName(),
-				"reason", xetEmbeddedHelperErrorSummary(embedErr))
-			return nil
-		}
+	// The adjacent installed helper is used only when it is the same release
+	// as the embedded payload; otherwise the verified embedded copy is used.
+	// A build without a payload keeps the adjacent helper unverified.
+	exe := selectXetHelperExecutable(helperDir)
+	if exe == "" {
+		return nil
 	}
 	// The helper is a separate process: the proxy policy reaches it through
 	// its private environment only. An unrepresentable policy keeps the HTTP

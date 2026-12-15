@@ -113,12 +113,17 @@ capability miss: the file keeps the HTTP transport and one bounded warning
 names the limitation, never a silent direct connection.
 
 A build can also carry the helper inside the HFDesk executable. The installed
-helper next to the executable stays the first choice; only when discovery finds
-nothing is the embedded copy extracted to a private, content-addressed file
+helper next to the executable is used only when it is the same release: its
+SHA-256 must equal the embedded payload's digest. A stale or mismatched
+adjacent helper is ignored with one bounded warning (its file name, never its
+path) and the embedded copy is extracted to a private, content-addressed file
 under the user cache directory and used instead. The extracted file is verified
-by SHA-256 before use, a matching file is reused, and any extraction failure is
-a capability miss: the HTTP path is unchanged, and `Settings.DisableXet` still
-disables the embedded helper too.
+by SHA-256 before use and a matching file is reused. A build without an embedded
+payload keeps using an adjacent helper as before, with one bounded diagnostic
+that its integrity cannot be verified against a release payload; a development
+build is never blocked. Any extraction failure is a capability miss: the HTTP
+path is unchanged, and `Settings.DisableXet` still disables the embedded helper
+too.
 
 # Progress Events
 
