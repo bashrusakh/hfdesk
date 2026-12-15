@@ -111,7 +111,40 @@ func TestXetRealHelperProtocolInterop(t *testing.T) {
 	if testing.Short() {
 		t.Skip("real-helper interop test is skipped in short mode")
 	}
-	helper := realXetHelperPath(t)
+	runXetRealHelperProtocolInterop(t, realXetHelperPath(t))
+}
+
+// TestXetEmbeddedHelperProtocolInterop proves the embedded payload is the real
+// helper: it extracts the payload of this build and drives the same interop
+// path. Copy the release helper into xetbin/binaries before building.
+func TestXetEmbeddedHelperProtocolInterop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real-helper interop test is skipped in short mode")
+	}
+	start := time.Now()
+	helper, err := extractEmbeddedXetHelper()
+	extraction := time.Since(start)
+	if errors.Is(err, errXetEmbeddedHelperAbsent) {
+		t.Skip("this build carries no embedded xet helper")
+	}
+	if err != nil {
+		t.Fatalf("extract the embedded helper: %v", err)
+	}
+	t.Logf("extracted the embedded helper in %s", extraction)
+
+	start = time.Now()
+	again, err := extractEmbeddedXetHelper()
+	reuse := time.Since(start)
+	if err != nil || again != helper {
+		t.Fatalf("second extraction = %q, %v; want the reused path %q", again, err, helper)
+	}
+	t.Logf("reused the verified embedded helper in %s", reuse)
+
+	runXetRealHelperProtocolInterop(t, helper)
+}
+
+func runXetRealHelperProtocolInterop(t *testing.T, helper string) {
+	t.Helper()
 
 	testExecutable, err := os.Executable()
 	if err != nil {

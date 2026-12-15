@@ -135,17 +135,34 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The explicitly installed helper is the first choice. Only when discovery
+	// finds nothing does a build that carries the helper inside its own
+	// executable extract that copy and use it instead. A build without a
+	// payload keeps the previous behavior exactly.
 	exe, err := findXetHelperExecutable(helperDir)
 	if err != nil {
-		level := downloadLog.Warn
-		if errors.Is(err, os.ErrNotExist) {
-			// A build without the helper is a supported configuration: HTTP.
-			level = downloadLog.Debug
+		embedded, embedErr := extractEmbeddedXetHelper()
+		switch {
+		case embedErr == nil:
+			downloadLog.Debug("using the embedded xet helper",
+				"helper", xetHelperExecutableName())
+			exe = embedded
+		case errors.Is(embedErr, errXetEmbeddedHelperAbsent):
+			level := downloadLog.Warn
+			if errors.Is(err, os.ErrNotExist) {
+				// A build without the helper is a supported configuration: HTTP.
+				level = downloadLog.Debug
+			}
+			level("xet helper is not usable; keeping the HTTP transport",
+				"helper", xetHelperExecutableName(),
+				"reason", xetHelperErrorSummary(err))
+			return nil
+		default:
+			downloadLog.Warn("the embedded xet helper could not be extracted; keeping the HTTP transport",
+				"helper", xetHelperExecutableName(),
+				"reason", xetEmbeddedHelperErrorSummary(embedErr))
+			return nil
 		}
-		level("xet helper is not usable; keeping the HTTP transport",
-			"helper", xetHelperExecutableName(),
-			"reason", xetHelperErrorSummary(err))
-		return nil
 	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
 		Executable: exe,
