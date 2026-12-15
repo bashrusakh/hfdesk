@@ -8,7 +8,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/yuin/goldmark/v2 v2.1.17
+	github.com/yuin/goldmark/v2 v2.2.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
