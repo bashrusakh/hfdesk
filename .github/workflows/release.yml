@@ -130,10 +130,12 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # Only Linux amd64 has a verified native Xet chain (Hub -> CAS ->
-  # publication) and a safe staging open. Do not cross-compile the helper for
-  # arm64, macOS or Windows here: Windows reports the safe open as unsupported,
-  # and macOS/arm64 are untested, so those artifacts stay HTTP-only.
+  # The Linux amd64 helper is the one the RPM packages. The helper's staging
+  # open is native on Unix and Windows, and the three-OS CI proves the Rust
+  # suite and the Go <-> real-Rust interop on each. macOS arm64 and Windows
+  # amd64 are built by the matrix job below; darwin amd64 and linux arm64 have
+  # no native runner/toolchain here, so their Go assets stay HTTP-only instead
+  # of being cross-compiled blindly.
   build-xet-helper:
     name: Build Xet helper linux-amd64
     needs: release-input
@@ -186,6 +188,116 @@ jobs:
         with:
           name: hfdesk-xet-helper-linux-amd64
           path: dist/hfdesk-xet_linux_amd64_${{ steps.version.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # The helper for the other platforms with an established native runner:
+  # macos-latest is Apple silicon and windows-latest is amd64. The asset name
+  # states the target, so the runner architecture is checked, not assumed.
+  # The Windows helper is a .exe; installed beside hfdesk as hfdesk-xet.exe it
+  # is the only name HFDesk discovers.
+  build-xet-helper-macos-windows:
+    name: Build Xet helper ${{ matrix.os }}-${{ matrix.arch }}
+    needs: release-input
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+            ext: ""
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+            ext: ".exe"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get version
+        id: version
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          case "$RUNNER_ARCH:${{ matrix.arch }}" in
+            ARM64:arm64|X64:amd64) ;;
+            *)
+              echo "runner architecture $RUNNER_ARCH does not match ${{ matrix.arch }}" >&2
+              exit 1
+              ;;
+          esac
+
+      # Exact compiler pin in the repository's toolchain style; the runner
+      # image ships rustup, so no extra action is needed. Bash is explicit
+      # because the Windows default shell is pwsh.
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      - name: Build helper
+        shell: bash
+        working-directory: cmd/hfdesk-xet
+        run: cargo build --release --locked
+
+      # The helper prints its hello line first and exits cleanly on EOF.
+      # `timeout` is not portable here (macOS ships gtimeout at best, and
+      # Windows' timeout.exe is an unrelated cmd utility), so a watchdog
+      # enforces the same 30 second bound.
+      - name: Smoke-test helper
+        shell: bash
+        working-directory: cmd/hfdesk-xet
+        run: |
+          bin=target/release/hfdesk-xet
+          if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
+          printf '' | "./$bin" &
+          pid=$!
+          ( sleep 30; kill "$pid" 2>/dev/null ) &
+          watchdog=$!
+          status=0
+          wait "$pid" || status=$?
+          kill "$watchdog" 2>/dev/null || true
+          wait "$watchdog" 2>/dev/null || true
+          exit "$status"
+
+      - name: Stage release asset
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          OS: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -eu
+          bin=cmd/hfdesk-xet/target/release/hfdesk-xet
+          if [ "$RUNNER_OS" = "Windows" ]; then bin="$bin.exe"; fi
+          asset="hfdesk-xet_${OS}_${ARCH}_${TAG}${EXT}"
+          mkdir -p dist
+          cp "$bin" "dist/$asset"
+          # `file` is not guaranteed on the Windows runner.
+          if command -v file >/dev/null 2>&1; then file "dist/$asset"; fi
+          ls -l dist/
+
+      # The gated publication job collects this artifact; no build job
+      # publishes to the GitHub release directly.
+      - name: Upload helper release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: hfdesk-xet-helper-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/hfdesk-xet_${{ matrix.os }}_${{ matrix.arch }}_${{ steps.version.outputs.tag }}${{ matrix.ext }}
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -259,7 +371,7 @@ jobs:
 
   publish-release:
     name: Publish complete GitHub release
-    needs: [release-input, source-checks, build, linux-desktop, docker, build-xet-helper]
+    needs: [release-input, source-checks, build, linux-desktop, docker, build-xet-helper, build-xet-helper-macos-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

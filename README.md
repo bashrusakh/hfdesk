@@ -89,7 +89,7 @@ Parallel connections, resumable partial files, retries, verification, speed limi
 
 ### Native Xet downloads
 
-For Xet-backed files, HFDesk can reconstruct the download through the optional `hfdesk-xet` helper, a local sidecar built on the official hf-xet Rust stack. The helper must be a platform-matched executable installed next to the running HFDesk executable; HFDesk does not search `PATH`. Linux amd64 release artifacts include a matched helper (`hfdesk-xet_linux_amd64_<tag>`, installed beside the binary as `hfdesk-xet`), and the Linux RPM packages it next to `hfdesk`; other release assets ship only the Go binary and stay HTTP-only, as does the Docker image. When the helper is absent or incompatible, or the endpoint serves no Xet metadata, the download continues over HTTP, so Xet support is never required, and no Python, pip, Git or git-xet installation is involved. File payloads are written directly to the download's staging file and never cross the helper's IPC channel, and the Xet stack keeps its own chunk cache, separate from the Hugging Face model cache HFDesk manages.
+For Xet-backed files, HFDesk can reconstruct the download through the optional `hfdesk-xet` helper, a local sidecar built on the official hf-xet Rust stack. The helper must be a platform-matched executable installed next to the running HFDesk executable as `hfdesk-xet` (`hfdesk-xet.exe` on Windows); HFDesk does not search `PATH`. Release assets provide it for Linux amd64 (`hfdesk-xet_linux_amd64_<tag>`), macOS arm64 (`hfdesk-xet_darwin_arm64_<tag>`), and Windows amd64 (`hfdesk-xet_windows_amd64_<tag>.exe`), and the Linux RPM installs the Linux helper next to `hfdesk`. macOS amd64 and Linux arm64 release assets have no helper and stay HTTP-only, as does the Docker image. When the helper is absent or incompatible, or the endpoint serves no Xet metadata, the download continues over HTTP, so Xet support is never required, and no Python, pip, Git or git-xet installation is involved. File payloads are written directly to the download's staging file and never cross the helper's IPC channel, and the Xet stack keeps its own chunk cache, separate from the Hugging Face model cache HFDesk manages.
 
 ### Manage local storage
 
@@ -161,6 +161,10 @@ Configuration may contain credentials in plaintext. On Unix, HFDesk creates its 
 The desktop build is intended for everyday Windows use; the console build is used for
 terminals, scripts, and service commands. Keep the two executables from the **same release**
 beside each other when using the desktop app's service installation flow.
+
+The optional native Xet helper (`hfdesk-xet.exe`) is discovered only beside the running
+executable: install it next to `hfdesk-desktop.exe` for desktop downloads and next to
+`hfdesk.exe` for the Windows service.
 
 The desktop app lives in the system tray. A left click opens the **Logs** window; the tray
 menu includes **Open HFDesk**, **Install service…**, service actions, and **Quit HFDesk**.
