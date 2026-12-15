@@ -678,6 +678,28 @@ func TestXetClientProtocolViolationsAreClassified(t *testing.T) {
 	})
 }
 
+// A fully received handshake message is queued before the reader can classify
+// a later stream failure. The buffered message must not be lost to the
+// concurrent session error, and the failure must still surface on the next
+// read: a truncated stream is never a successful session.
+func TestXetClientBufferedHandshakeMessageWinsOverSessionFailure(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	protocol := xetControlProtocolVersion
+	client.handshakeCh <- xetHelperMessage{Type: "handshake_ok", Protocol: &protocol}
+	client.failSession(newXetProtocolError("truncated helper message at end of stream"))
+
+	msg, err := client.nextHandshakeMessage(context.Background())
+	if err != nil || msg.Type != "handshake_ok" {
+		t.Fatalf("first read = %+v, %v; want the buffered handshake_ok", msg, err)
+	}
+	if _, err := client.nextHandshakeMessage(context.Background()); !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("second read = %v, want the classified session failure", err)
+	}
+}
+
 func TestXetClientHandshakeTimeoutIsBounded(t *testing.T) {
 	client, _ := newFakeXetClient(t, "silent", func(o *xetHelperClientOptions) {
 		o.HandshakeTimeout = 200 * time.Millisecond

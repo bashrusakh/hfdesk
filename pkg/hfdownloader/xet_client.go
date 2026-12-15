@@ -913,7 +913,13 @@ func (c *xetHelperClient) handshake(parent context.Context) error {
 		Protocol:      xetControlProtocolVersion,
 		ClientVersion: c.opts.ClientVersion,
 	}); err != nil {
-		return err
+		// A session failure recorded concurrently with the write must not
+		// hide a reply the helper already sent: nextHandshakeMessage drains
+		// the buffered message first, and the failure surfaces on the next
+		// read. A write error without a recorded failure is the outcome.
+		if c.recordedSessionFailure() == nil {
+			return err
+		}
 	}
 	reply, err := c.nextHandshakeMessage(ctx)
 	if err != nil {
@@ -951,6 +957,20 @@ func (c *xetHelperClient) nextHandshakeMessage(ctx context.Context) (xetHelperMe
 	case msg := <-c.handshakeCh:
 		return msg, nil
 	case <-c.sessionDone:
+		// Already-buffered handshake messages win over a concurrently
+		// signalled session failure, mirroring the queued-events rule of the
+		// transfer loop. The reader queues a fully received message before it
+		// records a later stream failure, so a message that preceded the
+		// failure is guaranteed visible once the failure is observed;
+		// re-checking closes the window in which select could pick the
+		// failure between the two events. The failure itself is never
+		// dropped: it surfaces on the next read (or at the transfer's session
+		// check), so a truncated stream is never a successful session.
+		select {
+		case msg := <-c.handshakeCh:
+			return msg, nil
+		default:
+		}
 		return xetHelperMessage{}, c.sessionFailure()
 	case <-ctx.Done():
 		return xetHelperMessage{}, ctx.Err()
