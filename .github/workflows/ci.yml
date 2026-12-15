@@ -457,12 +457,12 @@ jobs:
   # interop test against it. It needs no Hub and no network: the test uses a
   # local:// CAS seam, and the build only fetches crates.
   #
-  # The Rust checks run on every supported desktop OS. The helper carries
+  # Both checks run on every supported desktop OS. The helper carries
   # platform-specific staging-open code (Unix opens with O_NOFOLLOW, Windows
   # with FILE_FLAG_OPEN_REPARSE_POINT), and a Unix host cannot even compile
   # the Windows branch, so windows-latest and macos-latest are the only way
-  # to prove it. The Go interop stays on Linux: its local:// CAS paths and
-  # the Go helper discovery are only proven there.
+  # to prove it. The Go interop runs on the same matrix, so the wire
+  # agreement is proven on every OS the helper is tested on.
   xet-helper:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
@@ -476,10 +476,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # Go is only needed by the Linux-only interop test below; the Rust
-      # checks do not use it.
+      # Go is only needed by the interop test below; the Rust checks do not
+      # use it.
       - name: Set up Go
-        if: ${{ runner.os == 'Linux' }}
         uses: actions/setup-go@v7
         with:
           go-version: "1.27.5"
@@ -516,13 +515,23 @@ jobs:
         run: cargo build --release --locked
 
       # The helper is named by an absolute path so the test does not depend
-      # on the step's working directory. Linux only: see the job comment.
+      # on the step's working directory. The Go test is a native process on
+      # every runner: on Windows it needs the native path and the .exe name,
+      # while Git Bash's $PWD is POSIX there, so cygpath converts it. Every
+      # expansion is quoted: the workspace path may contain spaces.
       - name: Test Go client against the real helper
-        if: ${{ runner.os == 'Linux' }}
+        shell: bash
         env:
-          HF_XET_HELPER_REAL: ${{ github.workspace }}/cmd/hfdesk-xet/target/release/hfdesk-xet
           GOTOOLCHAIN: go1.27.5
-        run: go test -tags xet_helper -run '^TestXetRealHelperProtocolInterop$' ./pkg/hfdownloader -count=1 -v
+        run: |
+          set -eu
+          helper="$PWD/cmd/hfdesk-xet/target/release/hfdesk-xet"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            helper="$helper.exe"
+            helper="$(cygpath -w "$helper")"
+          fi
+          export HF_XET_HELPER_REAL="$helper"
+          go test -tags xet_helper -run '^TestXetRealHelperProtocolInterop$' ./pkg/hfdownloader -count=1 -v
 
   beta-rpm:
     needs: changes
