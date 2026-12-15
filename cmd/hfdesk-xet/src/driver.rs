@@ -545,14 +545,24 @@ mod tests {
     fn start_line(transfer_id: &str, size: i64, staging: &Path, units: &[(i64, i64)]) -> Vec<u8> {
         let units = units
             .iter()
-            .map(|(start, end)| format!("{{\"start\":{start},\"end\":{end}}}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "{{\"type\":\"start_transfer\",\"transfer_id\":\"{transfer_id}\",\"xet_file_id\":\"{id}\",\"size\":{size},\"units\":[{units}],\"staging_path\":\"{staging}\",\"auth\":{{\"cas_url\":\"https://cas.example.test/xet\",\"access_token\":\"synthetic-token\",\"expires_at\":1700000000}}}}",
-            id = "a".repeat(64),
-            staging = staging.display(),
-        )
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect::<Vec<_>>();
+        // Built with serde_json rather than format! so a Windows staging path
+        // (with backslashes) stays one valid JSON string.
+        serde_json::json!({
+            "type": "start_transfer",
+            "transfer_id": transfer_id,
+            "xet_file_id": "a".repeat(64),
+            "size": size,
+            "units": units,
+            "staging_path": staging.to_string_lossy(),
+            "auth": {
+                "cas_url": "https://cas.example.test/xet",
+                "access_token": "synthetic-token",
+                "expires_at": 1700000000u64,
+            },
+        })
+        .to_string()
         .into_bytes()
     }
 
