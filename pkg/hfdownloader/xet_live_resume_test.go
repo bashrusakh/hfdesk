@@ -40,10 +40,6 @@ const (
 	// durable unit checkpoint. The record is replaced atomically, so a poll
 	// reads either a complete predecessor or a complete successor.
 	liveResumePollInterval = 2 * time.Millisecond
-
-	// liveResumeHelperReapWait bounds the proof that no helper process
-	// survived a Download return.
-	liveResumeHelperReapWait = 10 * time.Second
 )
 
 // liveXetRecordUnits reads the typed Xet record without failing: a missing or
@@ -65,24 +61,6 @@ func liveXetRecordUnits(metaPath string) (done, total int, ok bool) {
 		}
 	}
 	return done, total, true
-}
-
-// waitNoLiveHelper fails when a helper process of the installation is still
-// alive after a bounded wait; the per-run owner must have shut it down and
-// reaped it.
-func waitNoLiveHelper(t *testing.T, helper string) {
-	t.Helper()
-	deadline := time.Now().Add(liveResumeHelperReapWait)
-	for {
-		pids := liveHelperPIDs(t, helper)
-		if len(pids) == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("helper processes survived Download: %v", pids)
-		}
-		time.Sleep(liveResumePollInterval)
-	}
 }
 
 // assignedUnitsDriver records the units each transfer requests. It wraps the
@@ -201,6 +179,10 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 		}
 	}()
 
+	marker := newLiveHelperMarker(t)
+	t.Setenv(liveHelperMarkerEnv, marker)
+	firstTracker := startLiveHelperTracker(marker)
+
 	firstErr := Download(runCtx, job, cfg, progress)
 	stopPoll()
 	<-pollDone
@@ -245,7 +227,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 
 	// The per-run owner must have shut the helper down and reaped it before a
 	// second run could even start one.
-	waitNoLiveHelper(t, helper)
+	firstTracker.assertReaped(t)
 
 	// Second run: the same scratch cache must resume the durable pair through
 	// the real helper and publish exact bytes.
@@ -256,6 +238,11 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 
 	secondCtx, cancelSecond := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancelSecond()
+	// A new marker and tracker scope the reap check to this run's helper; the
+	// transport's capability probe starts it before Download does.
+	marker = newLiveHelperMarker(t)
+	t.Setenv(liveHelperMarkerEnv, marker)
+	secondTracker := startLiveHelperTracker(marker)
 	// The existing injection seam lets the real installed-helper driver be
 	// wrapped for observation without a product change.
 	transport := newInstalledXetTransport(secondCtx, helperDir, nil)
@@ -317,7 +304,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 		}
 	}
 
-	waitNoLiveHelper(t, helper)
+	secondTracker.assertReaped(t)
 
 	// The durable record's missing units are the work contract the resumed run
 	// must request: every requested unit must be part of that complement, and

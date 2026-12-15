@@ -31,10 +31,12 @@ If you build an image that includes the helper, place the platform-matched
 executable next to the `hfdesk` binary (in this image, `/usr/local/bin/`).
 HFDesk prefers that installed helper and never searches `PATH`; a binary built
 with an embedded payload extracts the helper into the user cache under `/data`
-when no installed helper is found. The helper's Xet chunk cache is separate
+when no installed helper is found. The helper's Xet cache root is separate
 from the Hub model cache; hf-xet derives it from `HF_XET_CACHE`, then
 `HF_HOME`, then `XDG_CACHE_HOME`, so with the image's `HF_HOME` it stays under
 the `/data` volume, and `HF_XET_CACHE` can point it at another writable path.
+hf-xet keeps no on-disk chunk cache for downloads, so the directory retains no
+reusable downloaded chunks.
 
 ## Identity
 

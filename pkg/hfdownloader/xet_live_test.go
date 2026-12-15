@@ -16,10 +16,12 @@
 package hfdownloader
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -101,33 +103,177 @@ func installLiveHelper(t *testing.T, dir, helper string) {
 	}
 }
 
-// liveHelperPIDs returns the PIDs of live processes whose executable is the
-// real helper, so a successful run can prove the per-run owner reaped it.
-func liveHelperPIDs(t *testing.T, helper string) []int {
+// liveHelperMarkerEnv is inherited by every helper process a live test starts.
+// The marker names one run, so the reap check follows a copied helper that an
+// executable-path match would miss and never attributes another run's helper.
+const liveHelperMarkerEnv = "HFDESK_XET_LIVE_HELPER_MARKER"
+
+const (
+	// liveHelperPollInterval bounds how soon a started helper is observed.
+	// The scan reads /proc, so it is coarser than the record poll.
+	liveHelperPollInterval = 25 * time.Millisecond
+	// liveHelperReapWait bounds the proof that an observed helper was reaped.
+	liveHelperReapWait = 10 * time.Second
+)
+
+// newLiveHelperMarker returns a marker value unique to one run.
+func newLiveHelperMarker(t *testing.T) string {
 	t.Helper()
+	return fmt.Sprintf("%s-%d-%d", t.Name(), os.Getpid(), time.Now().UnixNano())
+}
+
+// liveHelperProcess identifies one helper process by PID and /proc start time,
+// so a reused PID is never mistaken for the original process.
+type liveHelperProcess struct {
+	pid   int
+	start uint64
+}
+
+// procStartTime reads field 22 (starttime) of /proc/<pid>/stat.
+func procStartTime(pid int) (uint64, bool) {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	// The comm field may contain spaces and parentheses; fields resume after
+	// the last ')' with field 3 (state).
+	end := bytes.LastIndexByte(raw, ')')
+	if end < 0 {
+		return 0, false
+	}
+	fields := strings.Fields(string(raw[end+1:]))
+	if len(fields) < 20 {
+		return 0, false
+	}
+	start, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return start, true
+}
+
+// markedHelperProcesses returns the identities of live processes that
+// inherited marker. observable is false where /proc cannot be inspected
+// (non-Linux). The scanning test process carries the marker itself and is
+// excluded; an entry that vanished or cannot be read is not this run's helper.
+func markedHelperProcesses(marker string) (procs []liveHelperProcess, observable bool) {
 	if runtime.GOOS != "linux" {
-		t.Logf("helper process residue check is not implemented on %s", runtime.GOOS)
-		return nil
+		return nil, false
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		t.Fatalf("read /proc: %v", err)
+		return nil, false
 	}
-	var pids []int
+	want := []byte(liveHelperMarkerEnv + "=" + marker)
+	self := os.Getpid()
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == self {
+			continue
+		}
+		environ, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
 		if err != nil {
 			continue
 		}
-		exe, err := os.Readlink(filepath.Join("/proc", entry.Name(), "exe"))
-		if err != nil {
+		marked := false
+		for _, kv := range bytes.Split(environ, []byte{0}) {
+			if bytes.Equal(kv, want) {
+				marked = true
+				break
+			}
+		}
+		if !marked {
 			continue
 		}
-		if strings.TrimSuffix(exe, " (deleted)") == helper {
-			pids = append(pids, pid)
+		if start, ok := procStartTime(pid); ok {
+			procs = append(procs, liveHelperProcess{pid: pid, start: start})
 		}
 	}
-	return pids
+	return procs, true
+}
+
+// liveHelperTracker polls for this run's helper while it runs. Recording the
+// identity during the run is what lets the post-run check prove that process
+// was reaped, not merely that no process matches a path afterwards.
+type liveHelperTracker struct {
+	marker string
+	stop   chan struct{}
+	done   chan struct{}
+
+	mu         sync.Mutex
+	seen       map[liveHelperProcess]bool
+	observable bool
+}
+
+// startLiveHelperTracker begins observing the helper processes of one run. The
+// caller must call assertReaped after that run's Download returns.
+func startLiveHelperTracker(marker string) *liveHelperTracker {
+	tr := &liveHelperTracker{
+		marker: marker,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
+		seen:   make(map[liveHelperProcess]bool),
+	}
+	go func() {
+		defer close(tr.done)
+		tick := time.NewTicker(liveHelperPollInterval)
+		defer tick.Stop()
+		for {
+			tr.scan()
+			select {
+			case <-tr.stop:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return tr
+}
+
+func (tr *liveHelperTracker) scan() {
+	procs, observable := markedHelperProcesses(tr.marker)
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.observable = tr.observable || observable
+	for _, p := range procs {
+		tr.seen[p] = true
+	}
+}
+
+// assertReaped stops the tracker and verifies every helper process it observed
+// exited and was reaped. Without /proc, or when a run was never observed, the
+// check is reported as unavailable instead of asserting a weaker path match.
+func (tr *liveHelperTracker) assertReaped(t *testing.T) {
+	t.Helper()
+	close(tr.stop)
+	<-tr.done
+	tr.mu.Lock()
+	observable := tr.observable
+	seen := make([]liveHelperProcess, 0, len(tr.seen))
+	for p := range tr.seen {
+		seen = append(seen, p)
+	}
+	tr.mu.Unlock()
+	if !observable {
+		t.Logf("helper reap check unavailable on %s: /proc cannot be inspected", runtime.GOOS)
+		return
+	}
+	deadline := time.Now().Add(liveHelperReapWait)
+	for _, p := range seen {
+		for {
+			start, alive := procStartTime(p.pid)
+			if !alive || start != p.start {
+				break // exited and reaped, or the PID now belongs to another process
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("helper process %d (starttime %d) survived Download: not reaped", p.pid, p.start)
+			}
+			time.Sleep(liveHelperPollInterval)
+		}
+	}
+	if len(seen) == 0 {
+		t.Logf("helper reap check unavailable: no helper process was observed during the run")
+	}
 }
 
 // assertLiveFile proves one reachable path carries exactly the expected bytes.
@@ -240,6 +386,10 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 		}
 	}
 
+	marker := newLiveHelperMarker(t)
+	t.Setenv(liveHelperMarkerEnv, marker)
+	tracker := startLiveHelperTracker(marker)
+
 	if err := Download(ctx, job, cfg, progress); err != nil {
 		t.Fatalf("live Xet Download: %v (log: %s)", err, rawLog.String())
 	}
@@ -304,9 +454,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	}
 
 	// The per-run owner must have shut the helper down and reaped it.
-	if pids := liveHelperPIDs(t, helper); len(pids) > 0 {
-		t.Fatalf("helper processes survived Download: %v", pids)
-	}
+	tracker.assertReaped(t)
 
 	t.Logf("live Xet download verified: %s size=%d sha256=%s", liveXetFile, item.Size, item.SHA256)
 }
