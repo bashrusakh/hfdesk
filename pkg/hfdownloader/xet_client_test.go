@@ -37,6 +37,10 @@ const (
 	// xetFakeEchoAuthEnv makes the fake write each received CAS session to
 	// stderr, so a test can prove the redaction capture already knows it.
 	xetFakeEchoAuthEnv = "HFDESK_XET_FAKE_ECHO_AUTH"
+	// xetFakeCrashStderrEnv makes the partial_crash fake emit a diagnostic
+	// line carrying the CAS session to stderr before it dies, so a test can
+	// check the redacted failure diagnostic.
+	xetFakeCrashStderrEnv = "HFDESK_XET_FAKE_CRASH_STDERR"
 
 	fakeXetToken  = "hf_synthetic_TOKEN_do_not_leak_0123456789"
 	fakeXetCASURL = "https://cas.example.test/xet"
@@ -134,6 +138,9 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 		u := msg.Units[0]
 		fakeWriteUnit(msg.StagingPath, u)
 		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+		if os.Getenv(xetFakeCrashStderrEnv) != "" {
+			_, _ = fmt.Fprintf(os.Stderr, "helper diagnostic: token=%s url=%s\n", msg.Auth.AccessToken, msg.Auth.CASURL)
+		}
 		return 7, true
 	case "duplicate_unit":
 		u := msg.Units[0]
@@ -719,6 +726,37 @@ func TestXetClientHelperCrashFailsTheActiveTransfer(t *testing.T) {
 		t.Fatalf("reported units = %v, want the first unit", reported)
 	}
 	assertFakeUnitBytes(t, req.Staging, req.Units[:1])
+}
+
+// A terminal session failure (the shared helper died) is a capability miss for
+// NEW selections: the next file keeps HTTP. The transfer that was already
+// using the helper keeps its deterministic error.
+func TestXetClientProbeIsACapabilityMissAfterSessionFailure(t *testing.T) {
+	client, _ := newFakeXetClient(t, "partial_crash", nil)
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	if !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("transfer error = %v, want errXetHelperExited", err)
+	}
+	capability, probeErr := client.probe(context.Background())
+	if probeErr != nil || capability != xetHelperUnavailable {
+		t.Fatalf("probe after the session failure = %v, %v; want a capability miss without error", capability, probeErr)
+	}
+
+	var heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			heads.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	backend, desc, err := chooseXetBackend(context.Background(), server.Client(), "", server.URL+"/resolve", xetTestCommit, 64, client.probe)
+	if err != nil || backend != transferBackendHTTP || desc != nil {
+		t.Fatalf("chooseXetBackend = %v, %+v, %v; want the HTTP fallback", backend, desc, err)
+	}
+	if heads.Load() != 0 {
+		t.Fatalf("metadata requests = %d, want 0 after the session failure", heads.Load())
+	}
 }
 
 func TestXetClientHelperDeathFailsAllActiveTransfers(t *testing.T) {
@@ -1526,5 +1564,112 @@ func TestDownloadWithXetClientCrashSurvives(t *testing.T) {
 		if _, statErr := os.Stat(path); statErr != nil {
 			t.Errorf("staging artifact %s was not preserved: %v", filepath.Base(path), statErr)
 		}
+	}
+}
+
+// After the shared helper dies during one file, a file that has not started
+// yet is a capability miss and completes over HTTP. The failed file keeps its
+// deterministic error and staging pair, the run owner closes the transport
+// exactly once, the bounded redacted stderr diagnostic is surfaced once, and a
+// later Download with a healthy helper selects Xet again.
+func TestDownloadXetHelperCrashFallsBackToHTTPForLaterFiles(t *testing.T) {
+	rawLog := installRawLogger(t)
+	aPayload := []byte("xet crashed file payload")
+	bPayload := []byte("http fallback file payload")
+	server, counters := newXetDownloadHubFiles(t, []xetHubFile{
+		{path: "a.bin", payload: aPayload, metadata: xetMetadataHeader(aPayload)},
+		{path: "b.bin", payload: bPayload, metadata: xetMetadataHeader(bPayload)},
+	}, nil)
+
+	out := t.TempDir()
+	client, marker := newFakeXetClient(t, "partial_crash", func(o *xetHelperClientOptions) {
+		o.Env = append(o.Env, xetFakeCrashStderrEnv+"=1")
+	})
+	var closeCalls atomic.Int32
+	transport := &xetTransport{
+		probe:  client.probe,
+		driver: client,
+		close: func() error {
+			closeCalls.Add(1)
+			return client.Close(context.Background())
+		},
+	}
+
+	err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+		OutputDir:          out,
+		OwnershipDir:       t.TempDir(),
+		Endpoint:           server.URL,
+		Verify:             "size",
+		Concurrency:        2,
+		MaxActiveDownloads: 1,
+		Retries:            0,
+		StallTimeout:       "0",
+		xet:                transport,
+	}, nil)
+	if err == nil || !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("Download error = %v, want the helper exit classification", err)
+	}
+
+	// The crashed file failed deterministically and kept its Xet pair.
+	aFinal := filepath.Join(out, "owner", "repo", "a.bin")
+	assertXetPairPresent(t, aFinal+".incomplete")
+	if _, statErr := os.Stat(aFinal); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("a.bin was published after the helper crash, stat err = %v", statErr)
+	}
+	// The file that had not started completed over HTTP with its own bytes.
+	assertExactFile(t, filepath.Join(out, "owner", "repo", "b.bin"), bPayload)
+	if got := counters.resolveGet.Load(); got == 0 {
+		t.Fatal("b.bin was never fetched over HTTP")
+	}
+	// Only the crashed file reached the Xet driver.
+	if starts := fakeRecordedStarts(t, marker); len(starts) != 1 {
+		t.Fatalf("helper assignments = %d, want only the crashed file's", len(starts))
+	}
+	if got := closeCalls.Load(); got != 1 {
+		t.Fatalf("close calls = %d, want exactly 1", got)
+	}
+
+	// One bounded diagnostic with the versions and the redacted stderr.
+	logText := rawLog.String()
+	if got := strings.Count(logText, "helper diagnostic"); got != 1 {
+		t.Fatalf("stderr diagnostics = %d, want exactly 1:\n%s", got, logText)
+	}
+	diagnostic := ""
+	for _, line := range strings.Split(logText, "\n") {
+		if strings.Contains(line, "xet helper session failed") {
+			diagnostic = line
+		}
+	}
+	if !strings.Contains(diagnostic, "helper_version=fake-0.1") || !strings.Contains(diagnostic, "hf_xet_version=0.0.1-fake") {
+		t.Fatalf("the failure diagnostic does not carry the helper versions: %s", diagnostic)
+	}
+	for _, secret := range []string{fakeXetSeedToken, fakeXetSeedCASURL} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("the log carries the CAS value %q:\n%s", secret, logText)
+		}
+	}
+
+	// A later Download with a healthy helper still selects Xet: the miss is
+	// per-run and per-session, never a permanent downgrade.
+	headBefore := counters.resolveHead.Load()
+	getBefore := counters.resolveGet.Load()
+	secondClient, _ := newFakeXetClient(t, "success", nil)
+	if err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+		OutputDir:    t.TempDir(),
+		OwnershipDir: t.TempDir(),
+		Endpoint:     server.URL,
+		Verify:       "size",
+		Concurrency:  2,
+		Retries:      0,
+		StallTimeout: "0",
+		xet:          &xetTransport{probe: secondClient.probe, driver: secondClient},
+	}, nil); err != nil {
+		t.Fatalf("second Download: %v", err)
+	}
+	if got := counters.resolveHead.Load() - headBefore; got != 2 {
+		t.Fatalf("second run metadata requests = %d, want 2 (both files through Xet)", got)
+	}
+	if got := counters.resolveGet.Load(); got != getBefore {
+		t.Fatalf("second run HTTP payload requests = %d, want the first run's %d unchanged", got, getBefore)
 	}
 }

@@ -184,7 +184,12 @@ func newInstalledXetTransport(ctx context.Context, helperDir string) *xetTranspo
 		return nil
 	}
 	return &xetTransport{
-		probe:  func(context.Context) (xetHelperCapability, error) { return xetHelperCompatible, nil },
+		// The probe follows the helper's session: once it failed terminally,
+		// a file that has not started yet is a capability miss and keeps the
+		// independent HTTP transport. The helper is never restarted here.
+		probe: func(context.Context) (xetHelperCapability, error) {
+			return client.capability(), nil
+		},
 		driver: client,
 		close:  func() error { return client.Close(context.Background()) },
 	}

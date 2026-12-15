@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // withXetHelperSearchDir points installed-helper discovery at dir.
@@ -274,6 +275,32 @@ func TestInstalledXetHelperIsNotStartedForCacheHit(t *testing.T) {
 	}
 	if !xetMarkerMissing(t, marker) {
 		t.Fatal("the helper was started for a cache hit")
+	}
+}
+
+// The installed transport's probe follows the helper's session: after the
+// shared helper dies, a new selection is a capability miss (HTTP), never the
+// sticky session error. The run owner still closes the helper exactly once.
+func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
+	dir := t.TempDir()
+	installFakeXetHelper(t, dir, "partial_crash")
+	tr := newInstalledXetTransport(context.Background(), dir)
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	if capability, err := tr.probe(context.Background()); err != nil || capability != xetHelperCompatible {
+		t.Fatalf("probe = %v, %v; want compatible", capability, err)
+	}
+	req := fakeXetTransferRequest(t)
+	req.Auth = xetAuthDescriptor{casURL: fakeXetCASURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()}
+	if err := tr.driver.Transfer(context.Background(), req, func(xetUnit) error { return nil }); !errors.Is(err, errXetHelperExited) {
+		t.Fatalf("transfer error = %v, want errXetHelperExited", err)
+	}
+	if capability, err := tr.probe(context.Background()); err != nil || capability != xetHelperUnavailable {
+		t.Fatalf("probe after the helper died = %v, %v; want a capability miss without error", capability, err)
+	}
+	if err := tr.close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
 

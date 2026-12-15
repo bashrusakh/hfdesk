@@ -654,14 +654,31 @@ func newXetHelperClient(opts xetHelperClientOptions) (*xetHelperClient, error) {
 	}, nil
 }
 
+// capability reports the session state for a selection that needs no start.
+// A terminal session failure - the shared per-run helper died - is a
+// capability miss, so a file that has not started yet keeps the independent
+// HTTP backend instead of inheriting the sticky session error. Transfers
+// already using the helper keep their own deterministic error and checkpoint;
+// this decides NEW selections only, and it never restarts the helper: a fresh
+// Download or job retry resolves a new one.
+func (c *xetHelperClient) capability() xetHelperCapability {
+	select {
+	case <-c.sessionDone:
+		return xetHelperUnavailable
+	default:
+		return xetHelperCompatible
+	}
+}
+
 // probe reports the helper capability for the existing selection rule. An
-// incompatible or missing protocol is a capability miss with no error; every
-// other failure stays an error and is never masked by an HTTP fallback.
+// incompatible or missing protocol is a capability miss with no error, and so
+// is a terminal session failure of an already-started helper; every other
+// failure stays an error and is never masked by an HTTP fallback.
 func (c *xetHelperClient) probe(ctx context.Context) (xetHelperCapability, error) {
 	err := c.start(ctx)
 	switch {
 	case err == nil:
-		return xetHelperCompatible, nil
+		return c.capability(), nil
 	case errors.Is(err, errXetHelperIncompatible):
 		return xetHelperIncompatible, nil
 	case errors.Is(err, errXetHelperUnavailable), errors.Is(err, os.ErrNotExist):
@@ -1483,8 +1500,33 @@ func (c *xetHelperClient) Close(ctx context.Context) error {
 		if !p.finish(c.opts.KillTimeout) {
 			c.closeErr = fmt.Errorf("%w: the helper process was not reaped within %s after kill", errXetHelperExited, c.opts.KillTimeout)
 		}
+		// finish joined the stderr reader, so the bounded redacted capture is
+		// complete here. A terminal session failure - not this orderly close -
+		// is surfaced once with the versions the handshake already retained,
+		// instead of being discarded.
+		c.mu.Lock()
+		sessionErr := c.sessionErr
+		c.mu.Unlock()
+		if sessionErr != nil && !errors.Is(sessionErr, errXetHelperClosed) {
+			c.reportSessionFailure(sessionErr)
+		}
 	})
 	return c.closeErr
+}
+
+// reportSessionFailure emits the one diagnostic of a terminal session
+// failure: the bounded, redacted helper stderr and the sanitized versions the
+// handshake already retained. The stderr capture never stores an auth value,
+// and the session error is a classified error of this file, so neither the
+// CAS URL nor a token can reach the record.
+func (c *xetHelperClient) reportSessionFailure(sessionErr error) {
+	helperVersion, hfXetVersion := c.helperVersions()
+	downloadLog.Warn("xet helper session failed; new files keep the HTTP transport",
+		"error", sessionErr,
+		"helper_version", helperVersion,
+		"hf_xet_version", hfXetVersion,
+		"stderr", c.stderrText(),
+	)
 }
 
 // stderrText returns the bounded, redacted helper stderr for diagnostics. It
