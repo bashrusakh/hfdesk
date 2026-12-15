@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -78,28 +79,55 @@ func liveXetHelperPath(t *testing.T) string {
 
 // installLiveHelper places the real helper under its installed file name in
 // dir, so the existing installed-helper seam discovers exactly that binary.
+//
+// The embedded payload seam is emptied first: otherwise a build that carries a
+// release helper could select the embedded copy instead of the helper named by
+// HF_XET_HELPER (selection prefers the adjacent file only when its digest
+// matches the payload), and the live test would silently exercise a different
+// binary than the one it was pointed at. The selection is asserted both by
+// path and by file identity.
 func installLiveHelper(t *testing.T, dir, helper string) {
 	t.Helper()
 	link := filepath.Join(dir, xetHelperExecutableName())
-	if err := os.Symlink(helper, link); err == nil {
-		return
+	if err := os.Symlink(helper, link); err != nil {
+		// Platforms without symlink support copy the helper instead.
+		in, err := os.Open(helper)
+		if err != nil {
+			t.Fatalf("open HF_XET_HELPER: %v", err)
+		}
+		defer in.Close()
+		out, err := os.OpenFile(link, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			t.Fatalf("create the installed helper: %v", err)
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			t.Fatalf("copy the installed helper: %v", err)
+		}
+		if err := out.Close(); err != nil {
+			t.Fatalf("close the installed helper: %v", err)
+		}
 	}
-	// Platforms without symlink support copy the helper instead.
-	in, err := os.Open(helper)
+
+	previous := xetEmbeddedHelperFS
+	xetEmbeddedHelperFS = fstest.MapFS{}
+	t.Cleanup(func() { xetEmbeddedHelperFS = previous })
+
+	selected := selectXetHelperExecutable(dir)
+	want := filepath.Join(dir, xetHelperExecutableName())
+	if selected != want {
+		t.Fatalf("helper selection = %q, want the installed helper at %q", selected, want)
+	}
+	selectedInfo, err := os.Stat(selected)
 	if err != nil {
-		t.Fatalf("open HF_XET_HELPER: %v", err)
+		t.Fatalf("stat the selected helper: %v", err)
 	}
-	defer in.Close()
-	out, err := os.OpenFile(link, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	helperInfo, err := os.Stat(helper)
 	if err != nil {
-		t.Fatalf("create the installed helper: %v", err)
+		t.Fatalf("stat HF_XET_HELPER: %v", err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		t.Fatalf("copy the installed helper: %v", err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("close the installed helper: %v", err)
+	if !os.SameFile(selectedInfo, helperInfo) {
+		t.Fatalf("the selected helper is not HF_XET_HELPER %q", helper)
 	}
 }
 

@@ -44,14 +44,104 @@ func xetProxyParent() []string {
 	}
 }
 
-func TestXetHelperProxyEnvNoProxyConfigured(t *testing.T) {
+// The ambient environment is translated into the policy Go's own client
+// derives from it: only the canonical uppercase HTTP(S)_PROXY survive (Go
+// ignores ALL_PROXY), and NO_PROXY carries the translated list plus Go's
+// unconditional loopback bypass.
+func TestXetHelperProxyEnvAmbientPolicy(t *testing.T) {
 	parent := xetProxyParent()
 	env, limitation, err := xetHelperProxyEnv(nil, parent)
 	if err != nil || limitation != "" {
 		t.Fatalf("xetHelperProxyEnv(nil) = %q, %v; want no limitation and no error", limitation, err)
 	}
-	if !slices.Equal(env, parent) {
-		t.Fatalf("env = %q, want the parent environment unchanged %q", env, parent)
+	want := map[string]string{
+		"HTTP_PROXY":  "http://ambient-http.example:1111",
+		"HTTPS_PROXY": "http://ambient-https.example:2222",
+		"NO_PROXY":    "ambient-bypass.example," + xetHelperLoopbackNoProxy,
+	}
+	for name, value := range want {
+		if got := envValue(env, name); got != value {
+			t.Errorf("%s = %q, want %q", name, got, value)
+		}
+	}
+	for _, name := range []string{"ALL_PROXY", "all_proxy", "http_proxy", "https_proxy", "no_proxy"} {
+		if hasExactEnv(env, name) {
+			t.Errorf("the ambient %s survived; only Go's effective policy may reach the helper", name)
+		}
+	}
+	if got := envValue(env, "KEEP"); got != "1" {
+		t.Errorf("KEEP = %q, want the unrelated variable preserved", got)
+	}
+	if got := envValue(env, "PATH"); got != "/usr/bin" {
+		t.Errorf("PATH = %q, want the unrelated variable preserved", got)
+	}
+}
+
+// ALL_PROXY alone routes nothing in Go's client, so it must not reach the
+// helper either: hyper-util would use it for both schemes.
+func TestXetHelperProxyEnvAmbientALLProxyIsNotForwarded(t *testing.T) {
+	for _, allProxy := range []string{"ALL_PROXY", "all_proxy"} {
+		parent := []string{"PATH=/usr/bin", allProxy + "=socks5://ambient-all.example:1080"}
+		env, limitation, err := xetHelperProxyEnv(nil, parent)
+		if err != nil || limitation != "" {
+			t.Fatalf("%s: limitation = %q, err = %v; want a representable policy", allProxy, limitation, err)
+		}
+		for _, name := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
+			if hasExactEnv(env, name) {
+				t.Errorf("%s: %s reached the helper, want %q", allProxy, name, envValue(env, name))
+			}
+		}
+		if got := envValue(env, "PATH"); got != "/usr/bin" {
+			t.Errorf("%s: PATH = %q, want the unrelated variable preserved", allProxy, got)
+		}
+	}
+}
+
+// A scheme-specific proxy overrides ALL_PROXY in both clients: the explicit
+// HTTPS_PROXY is kept (canonicalized) and ALL_PROXY is not forwarded.
+func TestXetHelperProxyEnvAmbientSchemeProxyWins(t *testing.T) {
+	parent := []string{
+		"https_proxy=http://ambient-https.example:2222",
+		"ALL_PROXY=http://ambient-all.example:3333",
+	}
+	env, limitation, err := xetHelperProxyEnv(nil, parent)
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	if got := envValue(env, "HTTPS_PROXY"); got != "http://ambient-https.example:2222" {
+		t.Errorf("HTTPS_PROXY = %q, want the lowercase ambient value canonicalized", got)
+	}
+	if hasEnv(env, "ALL_PROXY") || hasEnv(env, "HTTP_PROXY") {
+		t.Errorf("ALL_PROXY or HTTP_PROXY reached the helper: %q", env)
+	}
+}
+
+// Go's NO_PROXY treats a leading-dot entry as a subdomain match, hyper-util
+// also matches the apex, so the ambient policy cannot be forwarded.
+func TestXetHelperProxyEnvAmbientNoProxyMismatch(t *testing.T) {
+	for _, noProxy := range []string{".internal.example", "*.internal.example", "example.com:8080"} {
+		parent := []string{"HTTPS_PROXY=http://ambient-https.example:2222", "NO_PROXY=" + noProxy}
+		env, limitation, err := xetHelperProxyEnv(nil, parent)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", noProxy, err)
+		}
+		if env != nil || limitation != xetProxyLimitationNoProxy {
+			t.Errorf("%s: env = %q limitation = %q; want the no-proxy capability miss", noProxy, env, limitation)
+		}
+	}
+}
+
+// A wildcard bypass matches every host in Go, IP literals included; the helper's
+// "*" only matches domain hosts, so the translation adds the networks.
+func TestXetHelperProxyEnvAmbientNoProxyWildcard(t *testing.T) {
+	parent := []string{"HTTPS_PROXY=http://ambient-https.example:2222", "NO_PROXY=*"}
+	env, limitation, err := xetHelperProxyEnv(nil, parent)
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	want := xetHelperDirectNoProxy + "," + xetHelperLoopbackNoProxy
+	if got := envValue(env, "NO_PROXY"); got != want {
+		t.Errorf("NO_PROXY = %q, want %q", got, want)
 	}
 }
 
@@ -91,36 +181,46 @@ func TestXetHelperProxyEnvExplicitHTTPProxy(t *testing.T) {
 		t.Errorf("KEEP = %q, want the unrelated variable preserved", got)
 	}
 
-	// NoEnvProxy also drops the ambient bypass list.
+	// NoEnvProxy also drops the ambient bypass list; the never-matching
+	// placeholder keeps the OS bypass list out of the helper's matcher.
 	proxy.NoEnvProxy = true
 	env, limitation, err = xetHelperProxyEnv(proxy, xetProxyParent())
 	if err != nil || limitation != "" {
 		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
 	}
-	if hasEnv(env, "NO_PROXY") {
-		t.Errorf("NO_PROXY survived with NoEnvProxy: %q", envValue(env, "NO_PROXY"))
+	if got := envValue(env, "NO_PROXY"); got != xetHelperNoBypassNoProxy {
+		t.Errorf("NO_PROXY = %q with NoEnvProxy, want %q", got, xetHelperNoBypassNoProxy)
 	}
 }
 
 // The pinned helper build enables reqwest's socks feature and hyper-util
 // parses socks5/socks5h proxy URLs from the environment, so a SOCKS5 policy is
-// representable (unlike a reqwest build without that feature).
+// representable (unlike a reqwest build without that feature). HFDesk resolves
+// the destination through the proxy for both spellings, while reqwest resolves
+// locally for socks5:// only, so a socks5:// policy is written as socks5h://.
 func TestXetHelperProxyEnvSocks5Representable(t *testing.T) {
-	for _, proxyURL := range []string{
-		"socks5://proxy.example:1080",
-		"socks5h://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:1080",
-	} {
-		env, limitation, err := xetHelperProxyEnv(&ProxyConfig{URL: proxyURL, NoEnvProxy: true}, xetProxyParent())
+	cases := []struct {
+		proxyURL string
+		want     string
+	}{
+		{"socks5://proxy.example:1080", "socks5h://proxy.example:1080"},
+		{"socks5h://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:1080", "socks5h://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:1080"},
+	}
+	for _, tc := range cases {
+		env, limitation, err := xetHelperProxyEnv(&ProxyConfig{URL: tc.proxyURL, NoEnvProxy: true}, xetProxyParent())
 		if err != nil || limitation != "" {
-			t.Fatalf("%s: limitation = %q, err = %v; want a representable SOCKS5 policy", proxyURL, limitation, err)
+			t.Fatalf("%s: limitation = %q, err = %v; want a representable SOCKS5 policy", tc.proxyURL, limitation, err)
 		}
 		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
-			if got := envValue(env, name); got != proxyURL {
-				t.Errorf("%s: %s = %q, want %q", proxyURL, name, got, proxyURL)
+			if got := envValue(env, name); got != tc.want {
+				t.Errorf("%s: %s = %q, want %q", tc.proxyURL, name, got, tc.want)
 			}
 		}
-		if hasEnv(env, "ALL_PROXY") || hasEnv(env, "NO_PROXY") {
-			t.Errorf("%s: ambient proxy variables survived NoEnvProxy", proxyURL)
+		if hasEnv(env, "ALL_PROXY") {
+			t.Errorf("%s: ambient ALL_PROXY survived NoEnvProxy", tc.proxyURL)
+		}
+		if got := envValue(env, "NO_PROXY"); got != xetHelperNoBypassNoProxy {
+			t.Errorf("%s: NO_PROXY = %q, want the never-matching list %q", tc.proxyURL, got, xetHelperNoBypassNoProxy)
 		}
 	}
 }
@@ -174,7 +274,7 @@ func TestXetHelperProxyEnvInsecureSkipVerifyIsALimitation(t *testing.T) {
 
 // hyper-util ignores every proxy variable when REQUEST_METHOD marks a CGI
 // process; the helper would connect directly, so the policy is not
-// representable there.
+// representable there. Go's client still uses HTTPS_PROXY in that process.
 func TestXetHelperProxyEnvCGIContextIsALimitation(t *testing.T) {
 	proxy := &ProxyConfig{URL: "http://proxy.example:8080"}
 	for _, requestMethod := range []string{"REQUEST_METHOD=GET", "REQUEST_METHOD="} {
@@ -186,10 +286,69 @@ func TestXetHelperProxyEnvCGIContextIsALimitation(t *testing.T) {
 		if env != nil || limitation != xetProxyLimitationCGI {
 			t.Errorf("%s: env = %q limitation = %q; want the CGI capability miss", requestMethod, env, limitation)
 		}
+
+		ambient := []string{"HTTPS_PROXY=http://ambient-https.example:2222", requestMethod}
+		if env, limitation, err = xetHelperProxyEnv(nil, ambient); err != nil {
+			t.Fatalf("%s: unexpected ambient error: %v", requestMethod, err)
+		}
+		if env != nil || limitation != xetProxyLimitationCGI {
+			t.Errorf("%s: ambient env = %q limitation = %q; want the CGI capability miss", requestMethod, env, limitation)
+		}
 	}
 	// Without the CGI marker the same policy is representable.
 	if _, limitation, _ := xetHelperProxyEnv(proxy, xetProxyParent()); limitation != "" {
 		t.Fatalf("limitation = %q without REQUEST_METHOD, want none", limitation)
+	}
+	// ALL_PROXY is not a proxy in Go's client, so a CGI process has nothing
+	// to lose and the helper's direct connection is the same route.
+	if _, limitation, _ := xetHelperProxyEnv(nil, []string{"ALL_PROXY=http://ambient-all.example:3333", "REQUEST_METHOD=GET"}); limitation != "" {
+		t.Fatalf("limitation = %q for an ALL_PROXY-only ambient policy, want none", limitation)
+	}
+}
+
+// A NO_PROXY entry that HFDesk matches differently than hyper-util keeps the
+// HTTP transport: a leading-dot entry matches subdomains only in HFDesk, while
+// the helper would also bypass the apex.
+func TestXetHelperProxyEnvExplicitNoProxyMismatch(t *testing.T) {
+	for _, noProxy := range []string{".internal.example", "::1"} {
+		env, limitation, err := xetHelperProxyEnv(&ProxyConfig{
+			URL:        "http://proxy.example:8080",
+			NoProxy:    noProxy,
+			NoEnvProxy: true,
+		}, xetProxyParent())
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", noProxy, err)
+		}
+		if env != nil || limitation != xetProxyLimitationNoProxy {
+			t.Errorf("%s: env = %q limitation = %q; want the no-proxy capability miss", noProxy, env, limitation)
+		}
+	}
+
+	// The ambient NO_PROXY fallback is interpreted by HFDesk's matcher too,
+	// so the same mismatch applies when NoProxy is empty.
+	env, limitation, err := xetHelperProxyEnv(&ProxyConfig{URL: "http://proxy.example:8080"},
+		[]string{"NO_PROXY=.internal.example"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if env != nil || limitation != xetProxyLimitationNoProxy {
+		t.Errorf("fallback: env = %q limitation = %q; want the no-proxy capability miss", env, limitation)
+	}
+}
+
+// HFDesk's "*" bypasses every host, IP literals included; the helper's "*"
+// only matches domain hosts, so the translation adds the networks.
+func TestXetHelperProxyEnvExplicitNoProxyWildcard(t *testing.T) {
+	env, limitation, err := xetHelperProxyEnv(&ProxyConfig{
+		URL:        "http://proxy.example:8080",
+		NoProxy:    "*",
+		NoEnvProxy: true,
+	}, xetProxyParent())
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	if got := envValue(env, "NO_PROXY"); got != xetHelperDirectNoProxy {
+		t.Errorf("NO_PROXY = %q, want %q", got, xetHelperDirectNoProxy)
 	}
 }
 
@@ -223,14 +382,18 @@ func TestXetHelperProxyEnvNoProxyPassthrough(t *testing.T) {
 			wantFor: true,
 		},
 		{
-			name:   "NoEnvProxy drops the fallback",
-			proxy:  &ProxyConfig{URL: "http://proxy.example:8080", NoEnvProxy: true},
-			parent: []string{"NO_PROXY=fallback.example"},
+			name:    "NoEnvProxy drops the fallback",
+			proxy:   &ProxyConfig{URL: "http://proxy.example:8080", NoEnvProxy: true},
+			parent:  []string{"NO_PROXY=fallback.example"},
+			want:    xetHelperNoBypassNoProxy,
+			wantFor: true,
 		},
 		{
-			name:   "no bypass list configured",
-			proxy:  &ProxyConfig{URL: "http://proxy.example:8080"},
-			parent: []string{"PATH=/usr/bin"},
+			name:    "no bypass list configured",
+			proxy:   &ProxyConfig{URL: "http://proxy.example:8080"},
+			parent:  []string{"PATH=/usr/bin"},
+			want:    xetHelperNoBypassNoProxy,
+			wantFor: true,
 		},
 	}
 	for _, tc := range cases {
@@ -250,8 +413,10 @@ func TestXetHelperProxyEnvNoProxyPassthrough(t *testing.T) {
 	}
 }
 
-// NoEnvProxy without a proxy URL is an explicit direct connection; without it
-// the ambient variables are kept, like http.ProxyFromEnvironment.
+// NoEnvProxy without a proxy URL is an explicit direct connection: every
+// ambient proxy variable is removed and NO_PROXY is set to a list that matches
+// every destination, so an OS-configured proxy cannot be used either. Without
+// NoEnvProxy the ambient policy is translated, like http.ProxyFromEnvironment.
 func TestXetHelperProxyEnvNoEnvProxy(t *testing.T) {
 	parent := xetProxyParent()
 
@@ -259,21 +424,27 @@ func TestXetHelperProxyEnvNoEnvProxy(t *testing.T) {
 	if err != nil || limitation != "" {
 		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
 	}
-	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "no_proxy"} {
-		if hasEnv(env, name) {
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "ALL_PROXY", "no_proxy"} {
+		if hasExactEnv(env, name) {
 			t.Errorf("%s survived an explicit direct connection", name)
 		}
+	}
+	if got := envValue(env, "NO_PROXY"); got != xetHelperDirectNoProxy {
+		t.Errorf("NO_PROXY = %q, want the every-destination list %q", got, xetHelperDirectNoProxy)
 	}
 	if got := envValue(env, "KEEP"); got != "1" {
 		t.Errorf("KEEP = %q, want the unrelated variable preserved", got)
 	}
 
+	// An empty ProxyConfig has no URL and no NoEnvProxy: it follows the
+	// ambient policy, exactly like a nil one.
+	want, wantLimitation, wantErr := xetHelperProxyEnv(nil, parent)
 	env, limitation, err = xetHelperProxyEnv(&ProxyConfig{}, parent)
-	if err != nil || limitation != "" {
-		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	if err != nil || limitation != wantLimitation || wantErr != nil {
+		t.Fatalf("limitation = %q, err = %v; want the ambient policy %q, %v", limitation, err, wantLimitation, wantErr)
 	}
-	if !slices.Equal(env, parent) {
-		t.Errorf("env = %q, want the ambient environment kept %q", env, parent)
+	if !slices.Equal(env, want) {
+		t.Errorf("env = %q, want the ambient translation %q", env, want)
 	}
 }
 
@@ -421,5 +592,65 @@ func TestInstalledXetTransportProxyLimitationKeepsHTTP(t *testing.T) {
 		if strings.Contains(logged, secret) {
 			t.Errorf("the proxy credential %q reached the log: %s", secret, logged)
 		}
+	}
+}
+
+// An untranslatable NO_PROXY entry keeps the HTTP transport as well, and the
+// warning carries the fixed no-proxy phrase, never the entry.
+func TestInstalledXetTransportNoProxyLimitationKeepsHTTP(t *testing.T) {
+	rawLog := installRawLogger(t)
+	dir := t.TempDir()
+	_, marker := installFakeXetHelper(t, dir, "success")
+
+	tr := newInstalledXetTransport(context.Background(), dir, &ProxyConfig{
+		URL:        "http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:8080",
+		NoProxy:    ".internal.example",
+		NoEnvProxy: true,
+	})
+	if tr != nil {
+		_ = tr.close()
+		t.Fatalf("transport = %+v, want nil for an unrepresentable bypass list", tr)
+	}
+	if !xetMarkerMissing(t, marker) {
+		t.Fatal("the helper was started despite the unrepresentable bypass list")
+	}
+	logged := rawLog.String()
+	if !strings.Contains(logged, "cannot honor the configured proxy") ||
+		!strings.Contains(logged, xetProxyLimitationNoProxy) {
+		t.Fatalf("the no-proxy capability miss was not logged: %s", logged)
+	}
+	if strings.Contains(logged, ".internal.example") {
+		t.Errorf("the bypass list reached the log: %s", logged)
+	}
+	for _, secret := range []string{proxyFixtureUser, proxyFixturePass} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the proxy credential %q reached the log: %s", secret, logged)
+		}
+	}
+}
+
+// A direct policy reaches the helper as a forced direct connection: the child
+// environment carries no proxy URL and a NO_PROXY list matching every host.
+func TestInstalledXetTransportDirectPolicyCarriesTheDirectNoProxy(t *testing.T) {
+	dir := t.TempDir()
+	installFakeXetHelper(t, dir, "success")
+
+	tr := newInstalledXetTransport(context.Background(), dir, &ProxyConfig{NoEnvProxy: true})
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	client, ok := tr.driver.(*xetHelperClient)
+	if !ok {
+		_ = tr.close()
+		t.Fatalf("driver = %T, want the helper client", tr.driver)
+	}
+	if got := envValue(client.opts.Env, "NO_PROXY"); got != xetHelperDirectNoProxy {
+		t.Errorf("NO_PROXY = %q, want %q", got, xetHelperDirectNoProxy)
+	}
+	if hasEnv(client.opts.Env, "HTTP_PROXY") || hasEnv(client.opts.Env, "HTTPS_PROXY") || hasEnv(client.opts.Env, "ALL_PROXY") {
+		t.Error("a proxy variable survived the direct policy")
+	}
+	if err := tr.close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }

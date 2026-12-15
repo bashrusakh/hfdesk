@@ -113,7 +113,11 @@ func TestDownloadXetLiveTraversesConfiguredProxy(t *testing.T) {
 		StrictFiles: true,
 		Filters:     []string{liveXetFile},
 	}
-	plan, err := PlanRepo(ctx, job, Settings{})
+	// The Go side must not inherit an ambient proxy: the local CONNECT proxy
+	// is the helper's explicit policy only, so every tunnel it records was
+	// opened by the helper process.
+	directProxy := &ProxyConfig{NoEnvProxy: true}
+	plan, err := PlanRepo(ctx, job, Settings{Proxy: directProxy})
 	if err != nil {
 		t.Fatalf("plan %s@%s: %v", liveXetRepo, liveXetCommit, err)
 	}
@@ -148,9 +152,10 @@ func TestDownloadXetLiveTraversesConfiguredProxy(t *testing.T) {
 		BackoffMax:         "10s",
 		StallTimeout:       "60s",
 		// The helper carries the proxy policy of its environment; the Go
-		// HTTP client stays direct (Settings.Proxy is nil), so every
-		// CONNECT the proxy saw came from the helper process.
-		xet: transport,
+		// HTTP client stays direct (NoEnvProxy), so every CONNECT the proxy
+		// saw came from the helper process.
+		Proxy: directProxy,
+		xet:   transport,
 	}
 	if err := Download(ctx, job, cfg, nil); err != nil {
 		t.Fatalf("live Xet Download through the proxy: %v (log: %s)", err, rawLog.String())
