@@ -259,6 +259,14 @@ func runXetFakeHelper() int {
 		return 0
 	}
 	h.send(map[string]any{"type": "handshake_ok", "protocol": xetControlProtocolVersion})
+	if h.mode == "stop_reading" {
+		// Keep the process (and its stdin read end) alive without reading,
+		// so the client's control pipe fills and its next write blocks.
+		h.record("stop-reading")
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
 	if h.mode == "malformed" {
 		_, _ = fmt.Fprint(os.Stdout, "{oops\n")
 		fakeDrain(in)
@@ -462,7 +470,11 @@ func assertXetClientStopped(t *testing.T, client *xetHelperClient) {
 		"process": process.waitDone,
 		"reader":  process.readerDone,
 		"stderr":  process.stderrDone,
+		"writer":  process.writerDone,
 	} {
+		if done == nil {
+			continue
+		}
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
@@ -1238,6 +1250,109 @@ func TestXetClientCancelTimeoutKillsAndReaps(t *testing.T) {
 	assertXetClientStopped(t, client)
 }
 
+// blockXetControlWriter fills the helper's stdin pipe until one supervised
+// write times out with its write still in flight, so the client's single
+// control writer is provably blocked in the OS write. The fake helper must
+// have stopped reading stdin (the "stop_reading" mode). A completed write
+// would have returned nil; the timeout is the proof of the blocked state.
+func blockXetControlWriter(t *testing.T, process *xetHelperProcess) {
+	t.Helper()
+	line := bytes.Repeat([]byte{'a'}, xetControlMaxLineBytes)
+	for attempt := 0; attempt < 128; attempt++ {
+		err := process.writeLine(line, 50*time.Millisecond)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errXetWriteTimeout) {
+			return
+		}
+		t.Fatalf("control write %d failed before it blocked: %v", attempt, err)
+	}
+	t.Fatal("the control writer never blocked")
+}
+
+// spawnBlockedXetWriter starts a helper that completes the handshake and then
+// stops reading, leaving the control writer blocked in an OS write.
+func spawnBlockedXetWriter(t *testing.T, mutate func(*xetHelperClientOptions)) (*xetHelperClient, *xetHelperProcess) {
+	t.Helper()
+	client, marker := newFakeXetClient(t, "stop_reading", mutate)
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	waitXetMarker(t, marker, "stop-reading")
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	if process == nil {
+		t.Fatal("the helper was never spawned")
+	}
+	blockXetControlWriter(t, process)
+	return client, process
+}
+
+// A helper that stopped reading stdin fills the control pipe, so the cancel
+// write cannot complete. Cancellation must still return within its bound and
+// kill+reap the helper instead of waiting for the write.
+func TestXetClientCancelIsBoundedWithABlockedControlWrite(t *testing.T) {
+	client, process := spawnBlockedXetWriter(t, func(o *xetHelperClientOptions) {
+		o.CancelTimeout = 100 * time.Millisecond
+		o.KillTimeout = 2 * time.Second
+	})
+	transfer := &xetTransferState{id: "t-blocked", events: make(chan xetTransferEvent, 2)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	err := client.cancelTransfer(transfer, ctx)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cancelTransfer took %s with a blocked control write", elapsed)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelTransfer = %v, want context.Canceled", err)
+	}
+	select {
+	case <-process.waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the helper was not killed and reaped after the blocked cancel")
+	}
+	assertXetClientStopped(t, client)
+}
+
+// Close sends its orderly shutdown line with the shutdown budget itself: a
+// blocked control write must not postpone the kill past that budget.
+func TestXetClientCloseIsBoundedWithABlockedControlWrite(t *testing.T) {
+	client, _ := spawnBlockedXetWriter(t, func(o *xetHelperClientOptions) {
+		o.ShutdownTimeout = 100 * time.Millisecond
+		o.KillTimeout = 2 * time.Second
+	})
+	start := time.Now()
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Close took %s with a blocked control write", elapsed)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// Escalation never waits for the control writer: it signals the writer, kills
+// the helper and reaps it within its own bound.
+func TestXetClientEscalationIsNotBlockedByAControlWrite(t *testing.T) {
+	client, process := spawnBlockedXetWriter(t, func(o *xetHelperClientOptions) {
+		o.KillTimeout = 2 * time.Second
+	})
+	start := time.Now()
+	client.escalate()
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("escalate took %s with a blocked control write", elapsed)
+	}
+	select {
+	case <-process.waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("escalation did not reap the helper")
+	}
+	assertXetClientStopped(t, client)
+}
+
 func TestXetClientCloseFallsBackToEOF(t *testing.T) {
 	client, marker := newFakeXetClient(t, "ignore_shutdown", nil)
 	if _, err := client.probe(context.Background()); err != nil {
@@ -1248,6 +1363,15 @@ func TestXetClientCloseFallsBackToEOF(t *testing.T) {
 	}
 	waitXetMarker(t, marker, "shutdown-ignored")
 	waitXetMarker(t, marker, "eof")
+	// The orderly shutdown message is delivered before EOF: the helper that
+	// reads must see it in order, not lose it to the stdin close.
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read the marker: %v", err)
+	}
+	if shutdown, eof := strings.Index(string(data), "shutdown-ignored"), strings.Index(string(data), "eof"); shutdown < 0 || eof < 0 || shutdown > eof {
+		t.Fatalf("shutdown message was not delivered before EOF: %s", data)
+	}
 	assertXetClientStopped(t, client)
 }
 

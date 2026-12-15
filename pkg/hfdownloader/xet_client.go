@@ -249,6 +249,12 @@ var (
 
 	// errXetHelperClosed means the client was closed.
 	errXetHelperClosed = errors.New("xet helper client is closed")
+
+	// errXetWriteTimeout is one control line the owned writer could not
+	// complete within its bound. It is a write failure like any other: the
+	// session is failed and the lifecycle proceeds to kill. The line may
+	// still be in flight in the OS.
+	errXetWriteTimeout = errors.New("xet control write timed out")
 )
 
 // xetProtocolError is one classified violation. Its detail is a fixed
@@ -435,17 +441,34 @@ type xetTransferState struct {
 	events    chan xetTransferEvent
 }
 
+// xetWriteRequest is one framed control line handed to the owned writer
+// goroutine. done is buffered so a caller that already timed out never blocks
+// the writer.
+type xetWriteRequest struct {
+	line []byte
+	done chan error
+}
+
 // xetHelperProcess owns one helper process and its three pipes. The wait
 // goroutine is the only reaper; readerDone/stderrDone are closed by the two
-// pipe goroutines started around it.
+// pipe goroutines started around it and writerDone by the single control
+// writer.
 type xetHelperProcess struct {
 	cmd    *exec.Cmd
 	stdin  *os.File
 	stdout *os.File
 	stderr *os.File
 
-	writeMu     sync.Mutex
-	closedStdin bool
+	// Control writes are serialized by one owned goroutine instead of a mutex
+	// held across the OS write. writeCh is unbuffered; stopWrites is closed
+	// exactly once (stopOnce) and makes the writer close stdin after the line
+	// in flight. A caller waits for its own request with a timer, so a write
+	// stuck in the OS can never hold up cancel, escalation or shutdown: none
+	// of them needs the writer to make progress.
+	writeCh    chan xetWriteRequest
+	stopWrites chan struct{}
+	stopOnce   sync.Once
+	writerDone chan struct{}
 
 	waitDone   chan struct{}
 	waitErr    error // written before waitDone is closed
@@ -512,6 +535,7 @@ func spawnXetHelper(executable string, env []string, stderrLimit int, secrets []
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
+	p.startWriter()
 	go func() {
 		waitErr := cmd.Wait()
 		p.waitErr = waitErr
@@ -550,32 +574,94 @@ func validateXetHelperExecutable(path string) error {
 	return nil
 }
 
-// writeLine writes one framed line under the write lock, with a bounded write
-// deadline where the platform supports one.
+// writeLine hands one framed line to the owned control writer and waits for
+// that write no longer than timeout. A zero timeout waits without a bound.
+//
+// LIMIT (Windows): the anonymous pipe of os.Pipe is a synchronous handle that
+// the Go runtime cannot register with its I/O completion port, so
+// SetWriteDeadline is not supported there and Write blocks inside the OS once
+// the pipe buffer is full. No write deadline is therefore relied on: the
+// caller's timer is the portable bound. After a timeout the lifecycle
+// proceeds to kill (or to close stdin); the kill closes the helper's read
+// end, which releases the blocked Write. Closing the write end from another
+// goroutine also releases it on Unix, but a synchronous Windows pipe write
+// returns only once the peer end is gone: a grandchild that keeps the read
+// end open can keep the writer goroutine alive until the process exits (the
+// same documented limit as finish).
 func (p *xetHelperProcess) writeLine(line []byte, timeout time.Duration) error {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	if p.closedStdin {
-		return errXetHelperClosed
-	}
+	req := xetWriteRequest{line: line, done: make(chan error, 1)}
+	var deadline <-chan time.Time
 	if timeout > 0 {
-		_ = p.stdin.SetWriteDeadline(time.Now().Add(timeout))
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		deadline = timer.C
 	}
-	_, err := p.stdin.Write(line)
-	_ = p.stdin.SetWriteDeadline(time.Time{})
-	return err
+	select {
+	case p.writeCh <- req:
+	case <-p.stopWrites:
+		return errXetHelperClosed
+	case <-deadline:
+		return errXetWriteTimeout
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-deadline:
+		// Prefer a result that arrived together with the timeout.
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return errXetWriteTimeout
+		}
+	}
 }
 
-// closeStdin closes the helper's input exactly once. Closing it is also a
-// shutdown request: the helper treats EOF like an explicit shutdown.
-func (p *xetHelperProcess) closeStdin() {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	if p.closedStdin {
-		return
+// startWriter starts the single goroutine that owns every write to the
+// helper's stdin. It is called once, after the process started.
+func (p *xetHelperProcess) startWriter() {
+	p.writeCh = make(chan xetWriteRequest)
+	p.stopWrites = make(chan struct{})
+	p.writerDone = make(chan struct{})
+	go p.writeLoop()
+}
+
+// writeLoop serializes the framed lines and closes stdin when it ends. A stop
+// request is honored between lines, after the line in flight, so a message
+// that was fully written (the orderly shutdown) is never lost before EOF.
+func (p *xetHelperProcess) writeLoop() {
+	defer close(p.writerDone)
+	for {
+		select {
+		case <-p.stopWrites:
+			_ = p.stdin.Close()
+			return
+		default:
+		}
+		select {
+		case req := <-p.writeCh:
+			_, err := p.stdin.Write(req.line)
+			req.done <- err
+		case <-p.stopWrites:
+			_ = p.stdin.Close()
+			return
+		}
 	}
-	p.closedStdin = true
-	_ = p.stdin.Close()
+}
+
+// closeStdin asks the writer to stop and close the helper's input exactly
+// once. It never waits for a blocked write: the writer observes the request
+// after the line in flight, and the kill of the teardown releases that write.
+func (p *xetHelperProcess) closeStdin() {
+	p.stopOnce.Do(func() {
+		if p.stopWrites == nil {
+			if p.stdin != nil {
+				_ = p.stdin.Close()
+			}
+			return
+		}
+		close(p.stopWrites)
+	})
 }
 
 func (p *xetHelperProcess) kill() {
@@ -584,14 +670,19 @@ func (p *xetHelperProcess) kill() {
 	}
 }
 
-// finish joins the reaper and the two pipe goroutines, killing the helper and
-// closing the read ends if a peer or a grandchild keeps them open. Every wait
-// is bounded and it reports whether the process was actually reaped.
+// finish joins the reaper, the two pipe goroutines and the control writer,
+// killing the helper and closing the read ends if a peer or a grandchild keeps
+// them open. Every wait is bounded and it reports whether the process was
+// actually reaped.
 //
 // LIMIT: a process stuck in uninterruptible I/O cannot be reaped by any
 // timeout. The single wait goroutine may then stay blocked inside the OS until
 // the kernel releases it; no second goroutine is started for it, and the
-// caller returns with this documented bound instead of blocking forever.
+// caller returns with this documented bound instead of blocking forever. The
+// same limit applies to a control write blocked on a Windows anonymous pipe
+// whose read end a grandchild keeps open: closing the write end cannot cancel
+// a synchronous pipe write there, so the writer goroutine is left to the
+// process exit after the bounded join.
 func (p *xetHelperProcess) finish(timeout time.Duration) (reaped bool) {
 	wait := func(ch chan struct{}) bool {
 		timer := time.NewTimer(timeout)
@@ -615,6 +706,18 @@ func (p *xetHelperProcess) finish(timeout time.Duration) (reaped bool) {
 	if !wait(p.stderrDone) {
 		_ = p.stderr.Close()
 		wait(p.stderrDone)
+	}
+	p.closeStdin()
+	if p.writerDone != nil {
+		if !wait(p.writerDone) {
+			// Closing the write end interrupts the blocked write where the
+			// platform supports it (Unix pollable pipes); on Windows the
+			// kill above is what releases a synchronous pipe write.
+			if p.stdin != nil {
+				_ = p.stdin.Close()
+			}
+			wait(p.writerDone)
+		}
 	}
 	_ = p.stdout.Close()
 	_ = p.stderr.Close()
@@ -1116,6 +1219,10 @@ func (c *xetHelperClient) failSession(err error) {
 		c.mu.Unlock()
 		close(c.sessionDone)
 		if p != nil {
+			// The session is over: stop the control writer and kill the
+			// helper. closeStdin never waits for a blocked write, and the
+			// kill releases it.
+			p.closeStdin()
 			p.kill()
 		}
 	})
@@ -1155,8 +1262,9 @@ func (c *xetHelperClient) processExited(waitErr error) {
 	c.failSession(&xetHelperExitError{status: xetExitStatus(waitErr)})
 }
 
-// sendMessage frames and writes one client message. Encoding failures and
-// line-bound violations are classified; the caller's values are never quoted.
+// sendMessage frames and writes one client message with the generic write
+// bound. Encoding failures and line-bound violations are classified; the
+// caller's values are never quoted.
 //
 // A successful pipe write is not evidence that the session is healthy: while
 // the helper exits, its stdin read end can outlive the control-stream failure
@@ -1164,6 +1272,13 @@ func (c *xetHelperClient) processExited(waitErr error) {
 // recorded failure therefore decides the result before and after the write; an
 // orderly close keeps sending its best-effort shutdown message.
 func (c *xetHelperClient) sendMessage(message any) error {
+	return c.sendMessageWithin(message, c.opts.WriteTimeout)
+}
+
+// sendMessageWithin is sendMessage with an explicit bound for the supervised
+// control write. Lifecycle messages pass their own stage budget so a blocked
+// write never extends it.
+func (c *xetHelperClient) sendMessageWithin(message any, timeout time.Duration) error {
 	line, err := json.Marshal(message)
 	if err != nil {
 		return errors.New("xet helper client: could not encode a control message")
@@ -1183,11 +1298,15 @@ func (c *xetHelperClient) sendMessage(message any) error {
 			return err
 		}
 	}
-	if err := p.writeLine(append(line, '\n'), c.opts.WriteTimeout); err != nil {
+	if err := p.writeLine(append(line, '\n'), timeout); err != nil {
 		if errors.Is(err, errXetHelperClosed) {
 			return errXetHelperClosed
 		}
-		xerr := &xetHelperExitError{status: "control write failed"}
+		status := "control write failed"
+		if errors.Is(err, errXetWriteTimeout) {
+			status = "control write timed out"
+		}
+		xerr := &xetHelperExitError{status: status}
 		c.failSession(xerr)
 		// A concurrent failure (a protocol violation, the helper's death) is
 		// the real cause; never mask it with the secondary write error.
@@ -1454,18 +1573,22 @@ func (c *xetHelperClient) learnAuthSecrets(auth xetAuthDescriptor) {
 // terminal acknowledgement and escalates to kill+reap on timeout. It returns
 // the caller's cancellation error either way.
 //
+// One budget covers the cancel line and the acknowledgement wait: the timer
+// starts before the supervised write, so a helper that stopped reading stdin
+// cannot extend the cancellation past CancelTimeout.
+//
 // Blast radius: the transfers of one client share one helper process. If the
 // cancelled transfer does not acknowledge within CancelTimeout, escalation
 // ends that process, so sibling transfers fail deterministically with the
 // session error; every checkpoint preserves its staging pair for a later
 // resume instead of publishing anything unproven.
 func (c *xetHelperClient) cancelTransfer(t *xetTransferState, ctx context.Context) error {
-	if err := c.sendMessage(xetWireCancel{Type: "cancel", TransferID: t.id}); err != nil {
+	timer := time.NewTimer(c.opts.CancelTimeout)
+	defer timer.Stop()
+	if err := c.sendMessageWithin(xetWireCancel{Type: "cancel", TransferID: t.id}, c.opts.CancelTimeout); err != nil {
 		c.escalate()
 		return ctx.Err()
 	}
-	timer := time.NewTimer(c.opts.CancelTimeout)
-	defer timer.Stop()
 	for {
 		select {
 		case ev := <-t.events:
@@ -1492,9 +1615,11 @@ func (c *xetHelperClient) cancelTransferQuiet(t *xetTransferState) {
 	_ = c.cancelTransfer(t, ctx)
 }
 
-// escalate closes the helper's input, kills it and waits a bounded time for
-// the reaper. The wait goroutine remains the only reaper. It ends the whole
-// shared helper, so siblings fail deterministically (see cancelTransfer).
+// escalate asks the control writer to close the helper's input, kills it and
+// waits a bounded time for the reaper. Neither step waits for a blocked
+// control write: the stop request is a signal and the kill releases the write.
+// The wait goroutine remains the only reaper. It ends the whole shared helper,
+// so siblings fail deterministically (see cancelTransfer).
 func (c *xetHelperClient) escalate() {
 	c.mu.Lock()
 	p := c.proc
@@ -1522,8 +1647,10 @@ func (c *xetHelperClient) stopProcess(p *xetHelperProcess) {
 }
 
 // Close performs an orderly shutdown: wake every transfer, fence with an
-// in-flight start, send shutdown, close stdin (EOF is an equivalent stop
-// request), wait bounded, kill if needed and always reap. It is idempotent.
+// in-flight start, send shutdown within the shutdown budget, close stdin (EOF
+// is an equivalent stop request), wait the rest of that budget, kill if needed
+// and always reap. A blocked control write consumes the same budget instead of
+// extending it. It is idempotent.
 func (c *xetHelperClient) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1547,18 +1674,28 @@ func (c *xetHelperClient) Close(ctx context.Context) error {
 		if p == nil {
 			return
 		}
-		_ = c.sendMessage(xetWireShutdown{Type: "shutdown"})
+		// One shutdown budget covers both the orderly line and the wait for
+		// the helper to exit. The write is supervised with that budget
+		// itself: a helper that stopped reading stdin must not postpone the
+		// kill past it.
+		deadline := time.Now().Add(c.opts.ShutdownTimeout)
+		_ = c.sendMessageWithin(xetWireShutdown{Type: "shutdown"}, c.opts.ShutdownTimeout)
 		p.closeStdin()
 
-		timer := time.NewTimer(c.opts.ShutdownTimeout)
-		select {
-		case <-p.waitDone:
-			timer.Stop()
-		case <-ctx.Done():
-			timer.Stop()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			p.kill()
-		case <-timer.C:
-			p.kill()
+		} else {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-p.waitDone:
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+				p.kill()
+			case <-timer.C:
+				p.kill()
+			}
 		}
 		if !p.finish(c.opts.KillTimeout) {
 			c.closeErr = fmt.Errorf("%w: the helper process was not reaped within %s after kill", errXetHelperExited, c.opts.KillTimeout)
