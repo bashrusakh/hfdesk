@@ -1320,6 +1320,13 @@ func (c *xetHelperClient) sendMessageWithin(message any, timeout time.Duration) 
 	}
 	if err := p.writeLine(append(line, '\n'), timeout); err != nil {
 		if errors.Is(err, errXetHelperClosed) {
+			// The orderly close records errXetHelperClosed itself, so
+			// preferring the recorded failure keeps that outcome while a
+			// concurrent session failure is never replaced by the generic
+			// closed-writer error.
+			if serr := c.recordedSessionFailure(); serr != nil {
+				return serr
+			}
 			return errXetHelperClosed
 		}
 		status := "control write failed"

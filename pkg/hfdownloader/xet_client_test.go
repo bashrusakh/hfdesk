@@ -700,6 +700,33 @@ func TestXetClientBufferedHandshakeMessageWinsOverSessionFailure(t *testing.T) {
 	}
 }
 
+// The control writer is closed by a session failure while a line is in
+// flight. The generic closed-writer error must not replace the classified
+// cause that closed it.
+func TestXetClientClosedWriterKeepsRecordedSessionFailure(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+	}
+	client.proc = process // set before the client is shared with the goroutine
+	protocolErr := newXetProtocolError("helper message is not valid JSON")
+	go func() {
+		req := <-process.writeCh
+		// The session fails after the line was handed to the writer; the
+		// writer reports the closed stdin for it.
+		client.failSession(protocolErr)
+		req.done <- errXetHelperClosed
+	}()
+	if err := client.sendMessage(xetWireShutdown{Type: "shutdown"}); !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("send error = %v, want the recorded protocol failure", err)
+	}
+}
+
 func TestXetClientHandshakeTimeoutIsBounded(t *testing.T) {
 	client, _ := newFakeXetClient(t, "silent", func(o *xetHelperClientOptions) {
 		o.HandshakeTimeout = 200 * time.Millisecond
