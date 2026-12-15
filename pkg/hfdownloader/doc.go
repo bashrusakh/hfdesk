@@ -621,6 +621,24 @@ failure is never masked for work in flight, and the helper is never restarted
 within the run. The terminal failure is reported once, with the bounded
 redacted helper stderr and the versions the handshake retained.
 
+A fresh Xet record partitions the file into `Concurrency` units, and a unit is
+checkpointed only when it is fully reconstructed. The largest unit is therefore
+the worst-case work lost when a transfer is cancelled: at the default
+concurrency of 8, one eighth of the file. Finer units trade that loss bound for
+per-unit stream setup, and that trade was measured against the offline
+`local://` CAS on a 256 MiB fixture (the opt-in
+`cmd/hfdesk-xet/tests/xet_resume_granularity.rs`): 8 units reconstructed at
+about 226 MiB/s, 64 units at about 100 MiB/s, 512 units at about 19 MiB/s and
+1024 units at about 11 MiB/s, while every layout reconstructed the payload
+byte-exactly. Per-unit setup cost is roughly constant (about 3.2 thousand read
+syscalls and 24 ms per unit; CAS bytes read grew from 257 MiB to 388 MiB), so
+the slowdown is repeated per-unit metadata work, not extra payload transfer.
+On a remote CAS each unit adds its own request latency on top. A finer default
+layout (a unit-size cap or a larger fixed count) is therefore not justified;
+the fresh layout stays `Concurrency` units. This changes nothing for persisted
+records, which keep their units exactly, nor for the helper's internal adaptive
+range concurrency.
+
 A rejection the helper issues before any worker starts - staging open, backend
 construction or worker creation - is a distinct PRE-START outcome, as is a
 helper session that ends before `start_transfer` is written. It is carried by
