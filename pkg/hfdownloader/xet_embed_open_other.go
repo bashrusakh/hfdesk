@@ -1,21 +1,26 @@
 // Copyright 2026
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !unix
+//go:build !unix && !windows
 
 package hfdownloader
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
-// openXetHelperFile opens path read-only. Windows has no O_NOFOLLOW equivalent
-// in os, so a final reparse point is followed there; the handle's content
-// digest is still the acceptance criterion.
+// openXetHelperFile fails closed on a platform with neither a no-follow open
+// (Unix) nor a final-object handle (Windows): a link at the cache path could
+// otherwise be verified instead of the private extracted copy. Extraction
+// reports the failure and the caller keeps the HTTP transport.
 func openXetHelperFile(path string) (*os.File, error) {
-	return os.Open(path)
+	return nil, &os.PathError{Op: "open", Path: path, Err: errors.ErrUnsupported}
 }
 
-// isXetHelperSymlinkError is always false without a no-follow open: the
-// platform cannot distinguish a refused link from any other open result.
+// isXetHelperSymlinkError is always false when the platform cannot open the
+// final object: the refusal is an extraction failure, not a replaceable
+// mismatch.
 func isXetHelperSymlinkError(error) bool {
 	return false
 }

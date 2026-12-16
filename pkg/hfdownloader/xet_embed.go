@@ -35,7 +35,10 @@ package hfdownloader
 // Integrity is decided from the opened handle, not from path identity: the
 // handle's type, mode and SHA-256 are inspected together, so a concurrent
 // atomic publication of the same content-addressed bytes between an earlier
-// path observation and the open is accepted. Publication itself is no-replace
+// path observation and the open is accepted. The handle is opened on the final
+// object itself where the platform can express that (Unix O_NOFOLLOW, Windows
+// FILE_FLAG_OPEN_REPARSE_POINT), so a link at the cache path is never verified
+// in place of the private extracted copy. Publication itself is no-replace
 // (a hard link) where the filesystem supports it, so a concurrent extractor
 // never replaces a file that already carries the payload. The cache is
 // per-user: another process of the same user can still replace the verified
@@ -368,8 +371,9 @@ func removeXetHelperVersionDir(path string) error {
 
 // xetHelperOpenFile opens the helper for content verification. It is a package
 // variable so tests can force a replacement immediately before the open. The
-// platform default never follows a final symlink where the OS can express that
-// (Unix O_NOFOLLOW); Windows has no equivalent open flag.
+// platform default opens the final object itself: Unix O_NOFOLLOW, Windows
+// FILE_FLAG_OPEN_REPARSE_POINT with the opened handle's attributes refused when
+// they are a reparse point. A platform with neither refuses the open.
 var xetHelperOpenFile = openXetHelperFile
 
 // xetHelperFileMatches reports whether target is a regular file (never a
@@ -381,9 +385,9 @@ var xetHelperOpenFile = openXetHelperFile
 // handle's type, mode and content are inspected after the open. A concurrent
 // extractor may atomically publish the same content-addressed bytes between an
 // earlier path observation and this open; that replacement is accepted because
-// the bytes actually opened are the verified ones. On Windows a final reparse
-// point is followed (no O_NOFOLLOW) and the content digest remains the
-// acceptance criterion.
+// the bytes actually opened are the verified ones. On Windows the handle is
+// opened on the final object and a reparse point is refused, so the content
+// digest is always taken from the cache entry itself.
 func xetHelperFileMatches(target string, want [sha256.Size]byte) (bool, error) {
 	f, err := xetHelperOpenFile(target)
 	if err != nil {

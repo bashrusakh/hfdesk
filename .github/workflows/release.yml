@@ -500,10 +500,8 @@ jobs:
             mkdir -p "$dir"
             cp "release-assets/hfdesk_${os}_${arch}_${TAG}${ext}" "${dir}/hfdesk${ext}"
             helper="helper-assets/hfdesk-xet-helper-${os}-${arch}/hfdesk-xet${ext}"
-            xet_note="This platform has no native Xet helper: Xet downloads stay on HTTP."
             if [ -f "$helper" ]; then
               cp "$helper" "${dir}/hfdesk-xet${ext}"
-              xet_note="hfdesk also embeds this helper; the hfdesk-xet file beside it is used first."
             fi
             if [ "$os" = windows ] && [ "$arch" = amd64 ]; then
               cp "release-assets/hfdesk-desktop_windows_amd64_${TAG}.exe" "${dir}/hfdesk-desktop.exe"
@@ -519,7 +517,14 @@ jobs:
               echo "The helper is optional: without it, or when it is incompatible,"
               echo "downloads continue over HTTP. Xet support also needs an endpoint"
               echo "that serves Xet metadata."
-              echo "$xet_note"
+              if [ -f "$helper" ]; then
+                echo "hfdesk embeds this helper and always runs its verified extracted"
+                echo "copy, never the hfdesk-xet file beside it: an adjacent helper is"
+                echo "used only by builds without an embedded payload. If extraction or"
+                echo "helper startup fails, downloads continue over HTTP."
+              else
+                echo "This platform has no native Xet helper: Xet downloads stay on HTTP."
+              fi
               echo
               if [ "$os" = windows ]; then
                 echo "Run hfdesk.exe from this directory; no install step is required."
