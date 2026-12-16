@@ -120,18 +120,17 @@ is built only for a helper that is actually used; HFDesk's own process
 environment is never changed, and the helper never receives a proxy URL or its
 credentials.
 
-A build can also carry the helper inside the HFDesk executable. The installed
-helper next to the executable is used only when it is the same release: its
-SHA-256 must equal the embedded payload's digest. A stale or mismatched
-adjacent helper is ignored with one bounded warning (its file name, never its
-path) and the embedded copy is extracted to a private, content-addressed file
-under the user cache directory and used instead. The extracted file is verified
-by SHA-256 before use and a matching file is reused. A build without an embedded
-payload keeps using an adjacent helper as before, with one bounded diagnostic
-that its integrity cannot be verified against a release payload; a development
-build is never blocked. Any extraction failure is a capability miss: the HTTP
-path is unchanged, and `Settings.DisableXet` still disables the embedded helper
-too.
+A build can also carry the helper inside the HFDesk executable. A build with an
+embedded payload launches only the verified embedded copy: the adjacent
+installed helper is never inspected or launched, even when it is the same
+release, so a stale adjacent helper cannot degrade the release build to HTTP.
+The embedded copy is extracted to a private, content-addressed file under the
+user cache directory, verified by SHA-256 before use, and a matching file is
+reused. A build without an embedded payload uses an adjacent helper as before,
+with one bounded diagnostic that its integrity cannot be verified against a
+release payload; a development build is never blocked. Any extraction or
+startup failure is a capability miss: the HTTP path is unchanged, and
+`Settings.DisableXet` still disables the embedded helper too.
 
 # Progress Events
 
