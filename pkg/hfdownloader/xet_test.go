@@ -1068,3 +1068,169 @@ func TestDownloadDisableXet(t *testing.T) {
 		})
 	}
 }
+
+// TestDownloadXetNotSelectedWhileSpeedLimited guards the speed-limit gate: an
+// active MaxSpeed keeps a new Xet selection on HTTP - no helper probe, no Xet
+// metadata or auth request, no driver transfer - while the established
+// unlimited spellings ("" and "0") keep the capability-gated selection.
+func TestDownloadXetNotSelectedWhileSpeedLimited(t *testing.T) {
+	payload := []byte("xet speed limit payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+
+	tests := []struct {
+		name         string
+		maxSpeed     string
+		disable      bool
+		wantProbe    int
+		wantMetadata int32
+		wantTransfer int
+		wantWarning  int
+	}{
+		{name: "active limit keeps HTTP", maxSpeed: "2MB", wantWarning: 1},
+		{name: "zero is unlimited", maxSpeed: "0", wantProbe: 1, wantMetadata: 1, wantTransfer: 1},
+		{name: "empty is unlimited", maxSpeed: "", wantProbe: 1, wantMetadata: 1, wantTransfer: 1},
+		// A run that disabled Xet already performs no Xet work: the speed
+		// limit must not add its own warning on top.
+		{name: "disabled run stays silent about the speed limit", maxSpeed: "2MB", disable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, counters := newXetDownloadHub(t, payload, metadata)
+			out := t.TempDir()
+			var probeCalls int
+			driver := &fakeXetDriver{payload: payload}
+			xet := &xetTransport{
+				probe: func(context.Context) (xetHelperCapability, error) {
+					probeCalls++
+					return xetHelperCompatible, nil
+				},
+				driver: driver,
+			}
+			var (
+				mu       sync.Mutex
+				warnings []string
+			)
+			err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+				OutputDir:    out,
+				OwnershipDir: t.TempDir(),
+				Endpoint:     srv.URL,
+				Verify:       "size",
+				MaxSpeed:     tt.maxSpeed,
+				DisableXet:   tt.disable,
+				xet:          xet,
+			}, func(ev ProgressEvent) {
+				if ev.Event == "warning" {
+					mu.Lock()
+					warnings = append(warnings, ev.Message)
+					mu.Unlock()
+				}
+			})
+			if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			if probeCalls != tt.wantProbe {
+				t.Errorf("probe calls = %d, want %d", probeCalls, tt.wantProbe)
+			}
+			if got := counters.resolveHead.Load(); got != tt.wantMetadata {
+				t.Errorf("metadata requests = %d, want %d", got, tt.wantMetadata)
+			}
+			if got := counters.authCalls.Load(); got != tt.wantMetadata {
+				t.Errorf("auth requests = %d, want %d", got, tt.wantMetadata)
+			}
+			if got := len(driver.requests); got != tt.wantTransfer {
+				t.Errorf("driver calls = %d, want %d", got, tt.wantTransfer)
+			}
+			if tt.wantTransfer > 0 {
+				if got := counters.resolveGet.Load(); got != 0 {
+					t.Errorf("HTTP payload requests = %d, want 0 when the Xet driver ran", got)
+				}
+			} else if counters.resolveGet.Load() == 0 {
+				t.Error("HTTP payload was never requested while the speed limit kept Xet off")
+			}
+			mu.Lock()
+			if len(warnings) != tt.wantWarning {
+				t.Errorf("warning events = %d (%q), want %d", len(warnings), warnings, tt.wantWarning)
+			} else if tt.wantWarning == 1 && warnings[0] != formatXetSpeedLimitNotice() {
+				t.Errorf("warning = %q, want %q", warnings[0], formatXetSpeedLimitNotice())
+			}
+			mu.Unlock()
+			got, err := os.ReadFile(filepath.Join(out, "owner", "repo", "model.bin"))
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("downloaded file = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// TestDownloadXetSpeedLimitWarnsOnce pins the bound of the speed-limit gate's
+// diagnostic: several Xet-eligible files under an active limit produce exactly
+// ONE warning for the run (not one per file), no helper probe and no Xet
+// metadata request, and every file still completes over HTTP.
+func TestDownloadXetSpeedLimitWarnsOnce(t *testing.T) {
+	payload := []byte("xet speed limit payload")
+	names := []string{"a.bin", "b.bin", "c.bin"}
+	files := make([]xetHubFile, 0, len(names))
+	for _, name := range names {
+		metadata := http.Header{}
+		setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+		files = append(files, xetHubFile{path: name, payload: payload, metadata: metadata})
+	}
+	srv, counters := newXetDownloadHubFiles(t, files, nil)
+	out := t.TempDir()
+	var probeCalls int
+	xet := &xetTransport{
+		probe: func(context.Context) (xetHelperCapability, error) {
+			probeCalls++
+			return xetHelperCompatible, nil
+		},
+		driver: &fakeXetDriver{payload: payload},
+	}
+	var (
+		mu       sync.Mutex
+		warnings []string
+	)
+	err := Download(context.Background(), Job{Repo: "owner/repo", Revision: "main"}, Settings{
+		OutputDir:    out,
+		OwnershipDir: t.TempDir(),
+		Endpoint:     srv.URL,
+		Verify:       "size",
+		MaxSpeed:     "2MB",
+		xet:          xet,
+	}, func(ev ProgressEvent) {
+		if ev.Event == "warning" {
+			mu.Lock()
+			warnings = append(warnings, ev.Message)
+			mu.Unlock()
+		}
+	})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if probeCalls != 0 {
+		t.Errorf("probe calls = %d, want 0 while a speed limit is active", probeCalls)
+	}
+	if got := counters.resolveHead.Load(); got != 0 {
+		t.Errorf("metadata requests = %d, want 0 while a speed limit is active", got)
+	}
+	if got := counters.authCalls.Load(); got != 0 {
+		t.Errorf("auth requests = %d, want 0 while a speed limit is active", got)
+	}
+	if got := counters.resolveGet.Load(); got == 0 {
+		t.Error("HTTP payload was never requested")
+	}
+	mu.Lock()
+	if len(warnings) != 1 {
+		t.Fatalf("warning events = %d (%q), want exactly one for the run", len(warnings), warnings)
+	}
+	if want := formatXetSpeedLimitNotice(); warnings[0] != want {
+		t.Errorf("warning = %q, want %q", warnings[0], want)
+	}
+	mu.Unlock()
+	for _, name := range names {
+		got, err := os.ReadFile(filepath.Join(out, "owner", "repo", name))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("%s = %q, %v; want the HTTP payload", name, got, err)
+		}
+	}
+}

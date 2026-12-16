@@ -119,6 +119,14 @@ request and no helper process. Every file then runs the unchanged HTTP path.
 Its zero value keeps the capability-gated selection; the helper's presence,
 not this setting, decides whether Xet can run.
 
+A run with an active speed limit does not activate a new Xet selection either:
+`MaxSpeed` paces only HFDesk's own HTTP transfers and cannot bound the
+helper's, so an eligible file stays on the HTTP path and one bounded warning
+per run explains it. `"0"` and empty mean unlimited, the established API
+meaning of `MaxSpeed`, so both keep the capability-gated selection. The gate
+is evaluated before the helper is probed or any Xet metadata request is made;
+a transfer that already started is never interrupted.
+
 The helper is a separate process and its HTTP stack resolves proxies
 differently from HFDesk's own client (an ambient `ALL_PROXY` fallback Go does
 not have, and the OS proxy configuration on Windows and macOS); its data-plane

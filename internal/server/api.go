@@ -625,7 +625,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// quantization; an explicit 0 clears the budget.
 		AvailableRAMBytes *int64 `json:"availableRamBytes,omitempty"`
 		// XetEnabled is the native Xet transport switch; omitted preserves
-		// the current value, false opts out explicitly.
+		// the current value, true enables and false disables it.
 		XetEnabled *bool `json:"xetEnabled,omitempty"`
 		// Proxy settings
 		ProxyRevision *string `json:"proxyRevision,omitempty"`

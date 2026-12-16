@@ -315,7 +315,8 @@ type Settings struct {
 	// DisableXet turns the native Xet transport off for this run. The zero
 	// value keeps the capability-gated selection: when the hfdesk-xet helper
 	// is installed next to the executable, an eligible file may transfer
-	// through it; otherwise every file keeps the HTTP path.
+	// through it; otherwise every file keeps the HTTP path. A run with an
+	// active speed limit (MaxSpeed) also keeps new files on HTTP; see MaxSpeed.
 	//
 	// When set, the run performs no Xet work at all: no helper discovery or
 	// capability probe, no Xet metadata request and no helper process. Every
@@ -350,6 +351,11 @@ type Settings struct {
 	// means unlimited. The cap is global across every file and connection in
 	// the download, so concurrent transfers share the budget instead of each
 	// getting the full rate.
+	//
+	// While a positive cap is active, a new Xet selection is not activated:
+	// the cap cannot bound the Xet helper's transfer, so the file stays on
+	// the paced HTTP path and one bounded warning per run explains it. A
+	// transfer that already started is never interrupted. See doc.go.
 	MaxSpeed string
 
 	// SpeedLimiter, when non-nil, is the shared token-bucket used to pace

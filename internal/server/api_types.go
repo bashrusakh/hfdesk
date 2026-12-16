@@ -137,7 +137,7 @@ type SettingsResponse struct {
 	// recommended GGUF quantization; 0 means unset.
 	AvailableRAMBytes int64 `json:"availableRamBytes"`
 	// XetEnabled reports whether the native Xet transport may be used.
-	// It is enabled by default; false is the explicit opt-out.
+	// It is opt-in: false is the default and true enables it.
 	XetEnabled bool `json:"xetEnabled"`
 	// Proxy settings
 	Proxy         *ProxySettingsResponse `json:"proxy,omitempty"`

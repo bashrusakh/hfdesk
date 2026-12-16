@@ -125,6 +125,14 @@ func formatRangelessResumeNotice(paths []string) string {
 		n, noun, noun, strings.Join(shown, ", "), more)
 }
 
+// formatXetSpeedLimitNotice renders the one per-download warning for a run
+// whose active speed limit keeps new Xet selections on the HTTP transport. The
+// helper's transfer is not bounded by MaxSpeed (see doc.go), so the limit and
+// the Xet transport cannot both apply to one transfer.
+func formatXetSpeedLimitNotice() string {
+	return "speed limit is active; keeping new transfers on HTTP because the native Xet transport is not bounded by the speed limit"
+}
+
 // Download scans and downloads repository files into the HF cache by default.
 // OutputDir selects flat mode only when CacheDir is unset. Requests honor ctx.
 func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc) (err error) {
@@ -190,6 +198,18 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 			cfg.SpeedLimiter = NewRateLimiter(bps)
 		}
 	}
+
+	// A speed limit paces only HFDesk's own HTTP transfers; the Xet helper's
+	// transfer is not bounded by it (see doc.go). A new Xet selection is
+	// therefore not activated while a limit is active: the file stays on the
+	// paced HTTP path and one bounded warning per run explains it. MaxSpeed
+	// keeps its established API meaning: empty or "0" (or any value parsing to
+	// zero) is unlimited. A run that already disabled Xet performs no Xet work
+	// at all, so the gate and its warning apply only when Xet is otherwise
+	// enabled. The gate is evaluated before a transport is chosen for a file,
+	// so it never interrupts a transfer that already started.
+	xetBlockedBySpeedLimit := !cfg.DisableXet && ParseSize(cfg.MaxSpeed) > 0
+	var xetSpeedLimitWarning sync.Once
 
 	// The installed Xet helper is resolved lazily, at the first file that
 	// actually reaches Xet selection: planning, a dry run, a cache hit and an
@@ -763,7 +783,11 @@ LOOP:
 					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
 					// for that file; never switch transports and destroy
 					// committed progress.
-					if xet := resolveXet(fileCtx); xet != nil {
+					if xetBlockedBySpeedLimit {
+						xetSpeedLimitWarning.Do(func() {
+							emit(ProgressEvent{Level: "warn", Event: "warning", Message: formatXetSpeedLimitNotice()})
+						})
+					} else if xet := resolveXet(fileCtx); xet != nil {
 						backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, xet.probe)
 						switch {
 						case xerr != nil:

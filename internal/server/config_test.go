@@ -126,7 +126,7 @@ func TestApplyConfigToServer_RejectsNegativeAvailableRAM(t *testing.T) {
 }
 
 // TestXetEnabledConfigRoundTrip guards the persistent native-Xet switch:
-// absence means the enabled default, an explicit true stays enabled, and an
+// absence means the disabled opt-in default, an explicit true enables, and an
 // explicit false survives a save/load cycle and reaches the server config.
 func TestXetEnabledConfigRoundTrip(t *testing.T) {
 	boolPtr := func(v bool) *bool { return &v }
@@ -135,8 +135,8 @@ func TestXetEnabledConfigRoundTrip(t *testing.T) {
 		file *bool
 		want bool
 	}{
-		{name: "absent defaults to enabled", file: nil, want: true},
-		{name: "explicit true keeps enabled", file: boolPtr(true), want: true},
+		{name: "absent defaults to disabled", file: nil, want: false},
+		{name: "explicit true enables", file: boolPtr(true), want: true},
 		{name: "explicit false disables", file: boolPtr(false), want: false},
 	}
 	for _, tt := range tests {
