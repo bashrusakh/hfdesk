@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -89,6 +90,9 @@ func (f xetRenewFixture) download(ctx context.Context) error {
 func newXetRenewFixture(t *testing.T, payload []byte, authHandler http.HandlerFunc, mode string) xetRenewFixture {
 	t.Helper()
 	clearXetProxyEnv(t)
+	// No embedded payload: a packed checkout must still launch the adjacent
+	// fake helper, not its own embedded copy.
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	srv, counters := newXetDownloadHubAuth(t, payload, xetMetadataHeader(payload), authHandler)
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, mode)

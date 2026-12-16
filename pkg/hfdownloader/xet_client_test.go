@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,9 +73,11 @@ type fakeXetHelper struct {
 	active int
 	// batchUnits and batchTotal accumulate one batched assignment in the
 	// batch_success mode; the transfer is completed only when every declared
-	// unit arrived.
+	// unit arrived. staging is the path carried by the first message: later
+	// continue_transfer batches do not repeat it.
 	batchUnits []xetWireUnit
 	batchTotal int
+	staging    string
 }
 
 // send writes one framed helper message.
@@ -126,13 +129,16 @@ func (h *fakeXetHelper) succeed(msg *fakeXetClientMessage) {
 func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool) {
 	units, _ := json.Marshal(msg.Units)
 	h.record("start:%s", units)
+	// The first message of an assignment carries the staging path; the
+	// continuation batches of the same transfer do not.
+	h.staging = msg.StagingPath
 	if os.Getenv(xetFakeEchoAuthEnv) != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "auth:%s|%s\n", msg.Auth.AccessToken, msg.Auth.CASURL)
 	}
 	switch h.mode {
 	case "batch_success":
 		h.batchTotal = msg.UnitTotal
-		h.completeBatch(msg)
+		return h.completeBatch(msg)
 	case "record_auth":
 		// Record the framed CAS session so a test can assert it arrived over
 		// the control pipe, then complete the transfer like success.
@@ -257,7 +263,7 @@ func (h *fakeXetHelper) cont(msg *fakeXetClientMessage) (int, bool) {
 	units, _ := json.Marshal(msg.Units)
 	h.record("continue:%s", units)
 	if h.mode == "batch_success" {
-		h.completeBatch(msg)
+		return h.completeBatch(msg)
 	}
 	return 0, false
 }
@@ -267,25 +273,49 @@ func (h *fakeXetHelper) cont(msg *fakeXetClientMessage) (int, bool) {
 // reports a unit the client did not assign. The payload is written once at the
 // end (one open, one sync): this scenario proves the framing and ordering of a
 // batched assignment, not per-unit durability, which the checkpoint tests own.
-func (h *fakeXetHelper) completeBatch(msg *fakeXetClientMessage) {
+// An I/O failure stops the helper with a nonzero exit instead of reporting
+// units it did not write.
+func (h *fakeXetHelper) completeBatch(msg *fakeXetClientMessage) (int, bool) {
 	h.batchUnits = append(h.batchUnits, msg.Units...)
 	h.record("batch:%d/%d", len(h.batchUnits), h.batchTotal)
 	if len(h.batchUnits) != h.batchTotal {
-		return
+		return 0, false
 	}
-	if f, err := os.OpenFile(msg.StagingPath, os.O_RDWR, 0o644); err == nil {
-		for _, u := range h.batchUnits {
-			if u.End >= u.Start {
-				_, _ = f.WriteAt(bytes.Repeat([]byte{0x5A}, int(u.End-u.Start+1)), u.Start)
-			}
+	// Only the first message carries the staging path; the batch that
+	// completes the assignment is often a continue_transfer.
+	staging := msg.StagingPath
+	if staging == "" {
+		staging = h.staging
+	}
+	f, err := os.OpenFile(staging, os.O_RDWR, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fake helper: open the staging payload: %v\n", err)
+		return 3, true
+	}
+	for _, u := range h.batchUnits {
+		if u.End < u.Start {
+			continue
 		}
-		_ = f.Sync()
+		if _, err := f.WriteAt(bytes.Repeat([]byte{0x5A}, int(u.End-u.Start+1)), u.Start); err != nil {
+			_ = f.Close()
+			fmt.Fprintf(os.Stderr, "fake helper: write the staged unit: %v\n", err)
+			return 3, true
+		}
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		fmt.Fprintf(os.Stderr, "fake helper: sync the staging payload: %v\n", err)
+		return 3, true
+	}
+	if err := f.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "fake helper: close the staging payload: %v\n", err)
+		return 3, true
 	}
 	for _, u := range h.batchUnits {
 		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
 	}
 	h.send(map[string]any{"type": "success", "transfer_id": msg.TransferID})
+	return 0, false
 }
 
 // cancel reacts to one cancel message.
@@ -994,24 +1024,24 @@ func TestXetClientHandshakeDeadlineDoesNotAcceptABufferedReply(t *testing.T) {
 		t.Fatalf("new client: %v", err)
 	}
 	process := &xetHelperProcess{
-		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
-		writeCh:    make(chan xetWriteRequest),
+		cmd: &exec.Cmd{}, // no Process: kill is a no-op
+		// Buffered so the handshake line is always handed off; the fake
+		// writer keeps it pending past the deadline.
+		writeCh:    make(chan xetWriteRequest, 1),
 		stopWrites: make(chan struct{}),
 	}
+	queued := make(chan struct{})
+	release := make(chan struct{})
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
-		var req xetWriteRequest
-		select {
-		case req = <-process.writeCh:
-		case <-process.stopWrites:
-			return
-		}
-		// The helper accepted the handshake, but the write itself never
-		// completes before the handshake deadline.
+		// The helper read the handshake and queued handshake_ok; the write
+		// itself never completes before the handshake deadline.
 		protocol := xetControlProtocolVersion
 		client.handshakeCh <- xetHelperMessage{Type: "handshake_ok", Protocol: &protocol}
-		<-process.stopWrites
+		close(queued)
+		req := <-process.writeCh
+		<-release
 		req.done <- nil
 	}()
 	client.mu.Lock()
@@ -1019,11 +1049,20 @@ func TestXetClientHandshakeDeadlineDoesNotAcceptABufferedReply(t *testing.T) {
 	client.mu.Unlock()
 	protocol := xetControlProtocolVersion
 	client.handshakeCh <- xetHelperMessage{Type: "hello", Protocol: &protocol}
+	<-queued // the reply is buffered before the write deadline can expire
 
 	err = client.handshake(context.Background())
 	if !errors.Is(err, errXetHelperProtocol) {
 		t.Fatalf("handshake error = %v, want the classified handshake timeout", err)
 	}
+	// The deadline ended the wait, not a completed write: the fake writer is
+	// still holding it.
+	select {
+	case <-released:
+		t.Fatal("the fake writer completed the write before teardown")
+	default:
+	}
+	close(release)
 	select {
 	case <-released:
 	case <-time.After(10 * time.Second):
@@ -1100,6 +1139,21 @@ func TestXetClientDeliversAHugeAssignmentInBoundedBatches(t *testing.T) {
 	}
 	if !slices.Equal(reported, req.Units) {
 		t.Fatalf("reported %d units, want the exact %d-unit assignment", len(reported), count)
+	}
+	// Every reported unit was actually written into the staging payload: the
+	// success above is not a zeroed staging file.
+	staged, err := os.ReadFile(req.Staging)
+	if err != nil {
+		t.Fatalf("read the staging payload: %v", err)
+	}
+	if want := bytes.Repeat([]byte{0x5A}, count); !bytes.Equal(staged, want) {
+		written := 0
+		for _, b := range staged {
+			if b == 0x5A {
+				written++
+			}
+		}
+		t.Fatalf("staged payload holds %d of %d written units", written, count)
 	}
 	data, err := os.ReadFile(marker)
 	if err != nil {
@@ -1556,30 +1610,38 @@ func TestXetClientStartWriteCancelAfterHandoff(t *testing.T) {
 		waitDone:   reaped,
 		stderrSink: newXetRedactedSink(1024, nil),
 	}
-	accepted := make(chan struct{})
+	routed := make(chan bool, 1)
+	release := make(chan struct{})
+	releaseWrite := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseWrite)
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
 		var req xetWriteRequest
 		select {
 		case req = <-process.writeCh:
-			close(accepted)
 		case <-process.stopWrites:
 			return
 		}
 		// The assignment is running: one unit is reported before the cancel.
+		// The signal follows a successful routing, so the cancel cannot
+		// finish cleanup before the unit reached the transfer's queue.
 		client.mu.Lock()
 		var transfer *xetTransferState
 		for _, active := range client.transfers {
 			transfer = active
 		}
 		client.mu.Unlock()
-		if transfer != nil {
+		if transfer == nil {
+			routed <- false
+		} else {
 			u := transfer.units[0]
 			start, end := u.Start, u.End
-			client.routeCompletedUnit(xetHelperMessage{Type: "completed_unit", TransferID: transfer.id, Start: &start, End: &end})
+			routed <- client.routeCompletedUnit(xetHelperMessage{Type: "completed_unit", TransferID: transfer.id, Start: &start, End: &end})
 		}
-		<-process.stopWrites
+		// Keep the write pending: the cancel is what stops it, never a
+		// completed write.
+		<-release
 		req.done <- errors.New("write interrupted by the kill")
 	}()
 	client.proc = process // set before the client is shared with the goroutine
@@ -1596,9 +1658,12 @@ func TestXetClientStartWriteCancelAfterHandoff(t *testing.T) {
 		})
 	}()
 	select {
-	case <-accepted:
+	case ok := <-routed:
+		if !ok {
+			t.Fatal("the fake helper could not route the completed unit")
+		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the fake writer never accepted the assignment")
+		t.Fatal("the fake writer never accepted and routed the assignment")
 	}
 	cancel()
 
@@ -1622,6 +1687,7 @@ func TestXetClientStartWriteCancelAfterHandoff(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("transfers left registered = %d, want 0", remaining)
 	}
+	releaseWrite()
 	select {
 	case <-released:
 	case <-time.After(10 * time.Second):

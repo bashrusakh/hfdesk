@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -555,6 +556,9 @@ func TestDownloadXetAuthCarriesHubAuthorization(t *testing.T) {
 // seed appears in no log record.
 func TestInstalledXetHelperReceivesTheCASSeed(t *testing.T) {
 	clearXetProxyEnv(t)
+	// No embedded payload: a packed checkout must still launch the adjacent
+	// fake helper, not its own embedded copy.
+	withEmbeddedXetFiles(t, fstest.MapFS{})
 	rawLog := installRawLogger(t)
 	payload := []byte("installed helper seed payload")
 	server, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))

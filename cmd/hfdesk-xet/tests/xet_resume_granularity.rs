@@ -522,19 +522,30 @@ fn resume_unit_granularity_measurement() {
             .map(|(start, end)| end - start + 1)
             .max()
             .expect("non-empty layout");
-        let io = median_run.io.expect("same platform for every run");
+        // The process counters are a Linux-only probe: when they are
+        // unavailable the timing, throughput and unit results stay, and the
+        // counter columns say N/A instead of a made-up zero.
+        let io = median_run.io;
+        let mib = |value: Option<u64>| match value {
+            Some(bytes) => format!("{:.1}", human_mib(bytes)),
+            None => "N/A".to_string(),
+        };
+        let count = |value: Option<u64>| match value {
+            Some(value) => value.to_string(),
+            None => "N/A".to_string(),
+        };
         println!(
-            "{:>6}  {:>5}  {:>19.1}  {:>9.1}  {:>6.1}  {:>5.1}  {:>9.1}  {:>5}  {:>8.1}  {:>8.1}",
+            "{:>6}  {:>5}  {:>19.1}  {:>9.1}  {:>6.1}  {:>5.1}  {:>9}  {:>5}  {:>8}  {:>8}",
             LAYOUTS[index],
             median_run.units,
             max_unit as f64 / (1024.0 * 1024.0),
             med.as_secs_f64() * 1000.0,
             min.as_secs_f64() * 1000.0,
             FIXTURE_SIZE as f64 / (1024.0 * 1024.0) / med.as_secs_f64(),
-            human_mib(io.rchar),
-            io.syscr,
-            human_mib(io.read_bytes),
-            human_mib(io.wchar),
+            mib(io.map(|io| io.rchar)),
+            count(io.map(|io| io.syscr)),
+            mib(io.map(|io| io.read_bytes)),
+            mib(io.map(|io| io.wchar)),
         );
         for run in runs {
             println!(
