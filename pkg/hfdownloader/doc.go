@@ -98,9 +98,11 @@ bounded cancel-then-escalate path as any Xet cancellation (a helper that does
 not acknowledge is killed, which also ends its sibling transfers
 deterministically) and the file is finished over HTTP. The heartbeat carries no
 payload and never advances durable coverage - the resume record keeps only
-units the checkpoint committed - so it cannot fabricate network speed or ETA.
-`"0"` disables the watchdog; `MaxSpeed` still does not bound the helper's
-transfer.
+units the checkpoint committed - and it is surfaced as reconstructed byte
+activity, never as network traffic: `ReadBytes` counts reconstructed bytes and
+`Downloaded` may include the active unit's heartbeat-reported bytes, while the
+durable coverage of the record stays whole units. `"0"` disables the watchdog;
+`MaxSpeed` still does not bound the helper's transfer.
 
 The auth route named by the pinned resolve metadata is used only when it is
 same-origin with the resolve request that produced it: same scheme, host and
@@ -194,16 +196,26 @@ progress bar. A writing file with no sibling still transferring from the
 network also raises the job-level `writing` phase; speed and ETA keep their
 byte-rate meaning and are hidden by the UI while the phase is shown.
 
-The Xet transport reports `file_progress` from durable checkpoints rather than
-from network reads: after a unit is durably committed, `Downloaded` is the
-cumulative whole-unit coverage and `Total` the expected size, rate-bounded so a
-layout of tiny units cannot flood the channel and always carrying the latest
-value. These events never set `ReadBytes`, `LastReadAt` or `LastLocalWriteAt`,
-so they cannot imply network speed or ETA, and a unit the driver wrote without
-a durable checkpoint is never reported. The last event before success always
-carries full coverage. `MaxSpeed` does not bound the helper's transfer;
-`StallTimeout` bounds it through the helper's own progress heartbeats (see
-"Native Xet transport"), never through these checkpoint-derived events.
+The Xet transport reports `file_progress` from durable checkpoints and from the
+helper's advisory write heartbeats rather than from Go-side network reads:
+`Downloaded` is durable whole-unit coverage plus at most the bytes the helper
+reported writing in the active unit, so for the Xet transport it may include
+heartbeat-reported bytes of the active unit while the record's durable coverage
+remains whole units. It never exceeds `Total` and never decreases across a unit
+completion. `Total` is the expected size. `ReadBytes` is the cumulative
+reconstructed byte activity of the run (monotonic, never reset by a completion
+or a renewed attempt) and `LastReadAt` the instant of its latest heartbeat:
+they describe reconstruction, not network traffic, and only the server's
+existing derivation may read them as a rate. Events are rate-bounded so a
+layout of tiny units or a fast heartbeat stream cannot flood the channel, and
+the latest value is never lost. `LocalWorkInFlight` and `LastLocalWriteAt` are
+never set by the Xet transport. A heartbeat never advances durable coverage or
+a checkpoint, and a unit the driver wrote without a durable checkpoint is never
+counted as durable coverage; the preallocated staging size is never proof of
+any byte. The last event before success always carries full coverage, and no
+progress is emitted after the transfer returns or is cancelled. `MaxSpeed` does
+not bound the helper's transfer; `StallTimeout` bounds it through the helper's
+own progress heartbeats (see "Native Xet transport").
 
 # Filter Matching
 

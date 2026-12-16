@@ -685,6 +685,55 @@ func TestXetProgressEmitterFlushesPendingOnFailure(t *testing.T) {
 	}
 }
 
+// A heartbeat sample carries reconstructed byte activity into the event:
+// ReadBytes and LastReadAt advance with it, Downloaded stays monotonic and
+// bounded by the total, older values never move a coalesced event back, and
+// the durable-only form keeps the last read fields.
+func TestXetProgressEmitterHeartbeatSamples(t *testing.T) {
+	clock := time.Unix(0, 0)
+	var got []ProgressEvent
+	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev) })
+	p.now = func() time.Time { return clock }
+
+	p.sample(100, 40) // the first sample is reported immediately
+	clock = clock.Add(10 * time.Millisecond)
+	p.sample(150, 80) // coalesced
+	p.sample(120, 60) // older values never move the pending maximum back
+	clock = clock.Add(xetProgressInterval)
+	p.committed(160) // a durable value keeps the latest read fields
+	clock = clock.Add(xetProgressInterval)
+	p.sample(2000, 120)
+
+	if len(got) != 3 {
+		t.Fatalf("events = %d, want the immediate sample, the coalesced one and the durable one", len(got))
+	}
+	wantDownloaded := []int64{100, 160, 1000}
+	wantRead := []int64{40, 80, 120}
+	for i, ev := range got {
+		if ev.Event != "file_progress" || ev.Path != "model.bin" || ev.Total != 1000 {
+			t.Errorf("event %d = %+v, want a complete file_progress envelope", i, ev)
+		}
+		if ev.Downloaded != wantDownloaded[i] {
+			t.Errorf("event %d downloaded = %d, want %d", i, ev.Downloaded, wantDownloaded[i])
+		}
+		if ev.ReadBytes != wantRead[i] {
+			t.Errorf("event %d read bytes = %d, want %d", i, ev.ReadBytes, wantRead[i])
+		}
+		if ev.LastReadAt.IsZero() {
+			t.Errorf("event %d lost the heartbeat instant", i)
+		}
+		if ev.LastLocalWriteAt != (time.Time{}) || ev.LocalWorkInFlight {
+			t.Errorf("event %d invented local activity: %+v", i, ev)
+		}
+	}
+	if !got[0].LastReadAt.Before(got[1].LastReadAt) {
+		t.Errorf("read instants did not advance: %v then %v", got[0].LastReadAt, got[1].LastReadAt)
+	}
+	if got[2].LastReadAt.Before(got[1].LastReadAt) {
+		t.Errorf("read instants moved backwards: %v then %v", got[1].LastReadAt, got[2].LastReadAt)
+	}
+}
+
 // xetProgressOf returns the file_progress events for path between file_start
 // and file_finalizing.
 func xetProgressOf(t *testing.T, events []ProgressEvent, path string) []ProgressEvent {
@@ -754,6 +803,66 @@ func TestDownloadXetProgressReportsDurableUnits(t *testing.T) {
 	}
 	if last != int64(len(payload)) {
 		t.Fatalf("last progress = %d, want full coverage %d before file_finalizing", last, len(payload))
+	}
+}
+
+// Heartbeat-reported bytes reach the job model: events carry reconstructed
+// ReadBytes and a read instant without ever exceeding the published total,
+// stay monotonic, and the final event is exact.
+func TestDownloadXetProgressCarriesReconstructedActivity(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+	cacheDir := t.TempDir()
+	ownershipContractRepo(t, cacheDir)
+	cfg := xetCacheSettings(cacheDir, srv.URL)
+	driver := &fakeXetDriver{payload: payload, beats: map[xetUnit][]int64{
+		{Start: 0, End: 1023}:    {400},
+		{Start: 1024, End: 2047}: {1300},
+		{Start: 2048, End: 3071}: {2100},
+		{Start: 3072, End: 4095}: {3300},
+	}}
+	cfg.xet = xetTestTransport(driver)
+
+	var progress []ProgressEvent
+	err := Download(context.Background(), Job{Repo: "owner/model", Revision: "main"}, cfg, func(ev ProgressEvent) {
+		if ev.Event == "file_progress" {
+			progress = append(progress, ev)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if len(progress) < 2 {
+		t.Fatalf("progress events = %d, want heartbeat activity and final coverage", len(progress))
+	}
+	var lastDownloaded, lastRead int64
+	sawActivity := false
+	for _, ev := range progress {
+		if ev.Total != int64(len(payload)) {
+			t.Errorf("event total = %d, want %d", ev.Total, len(payload))
+		}
+		if ev.Downloaded < lastDownloaded || ev.ReadBytes < lastRead {
+			t.Errorf("event %+v moved backwards after %d/%d", ev, lastDownloaded, lastRead)
+		}
+		if ev.Downloaded > ev.Total {
+			t.Errorf("event downloaded = %d exceeds the total %d", ev.Downloaded, ev.Total)
+		}
+		if ev.LocalWorkInFlight || !ev.LastLocalWriteAt.IsZero() {
+			t.Errorf("event %+v invented local work", ev)
+		}
+		if ev.ReadBytes > 0 && !ev.LastReadAt.IsZero() {
+			sawActivity = true
+		}
+		lastDownloaded, lastRead = ev.Downloaded, ev.ReadBytes
+	}
+	if !sawActivity {
+		t.Fatal("no event carried reconstructed byte activity")
+	}
+	if lastDownloaded != int64(len(payload)) {
+		t.Fatalf("last progress = %d, want the exact full coverage %d", lastDownloaded, len(payload))
 	}
 }
 

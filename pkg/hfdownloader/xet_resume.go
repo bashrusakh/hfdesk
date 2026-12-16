@@ -291,6 +291,12 @@ type xetTransferRequest struct {
 	Size       int64
 	Units      []xetUnit
 	Auth       xetAuthDescriptor
+	// OnProgress, when non-nil, receives the helper's accepted progress
+	// heartbeats of this transfer: cumulative bytes written, strictly
+	// increasing and at most Size. It is advisory observability only: it
+	// never reports a unit and never advances durable coverage. The driver
+	// calls it from its Transfer goroutine and never after Transfer returned.
+	OnProgress func(bytes int64)
 }
 
 // xetTransferDriver reconstructs the assigned units into the assigned staging
@@ -331,12 +337,15 @@ type xetCheckpointOpts struct {
 	// granted; the classified auth error is then returned unchanged. A nil
 	// callback disables renewal.
 	RenewAuth func(ctx context.Context) (seed xetAuthDescriptor, ok bool, err error)
-	// OnCommit, when non-nil, is called after a unit's checkpoint was durably
-	// recorded, with the cumulative durable committed bytes of the layout. It
-	// runs outside the checkpoint lock and never affects the transfer: it is
-	// observability for whole units the record durably orders, never for a
-	// written-but-uncommitted prefix.
-	OnCommit func(committed int64)
+	// OnProgress, when non-nil, receives monotonic observability samples of
+	// this file's Xet transfer: Downloaded is durable whole-unit coverage plus
+	// at most the active unit's heartbeat-reported bytes (never above the
+	// expected size), ReadBytes is the cumulative reconstructed byte activity
+	// of this run (heartbeats; never reset by a unit completion or a renewed
+	// attempt). A unit that was written without a durable checkpoint never
+	// raises Downloaded, and a heartbeat never raises durable coverage. It
+	// runs outside the checkpoint lock and never affects the transfer.
+	OnProgress func(downloaded, readBytes int64)
 }
 
 // xetCheckpoint owns one assigned Xet staging pair. It is the Go-side
@@ -358,6 +367,25 @@ type xetCheckpoint struct {
 	startedAt    time.Time
 	proofPending bool
 	closed       bool
+
+	// Progress observability: durable unit commits and the helper's advisory
+	// heartbeats compose into monotonic samples for opts.OnProgress. It never
+	// touches the layout or the record. progressGen fences the callbacks of one
+	// driver attempt (runAttempt bumps it before and after Transfer), so a late
+	// heartbeat of a returned attempt is dropped even if a driver reports from
+	// another goroutine; progressAttemptAt is the durable baseline of the
+	// current attempt, which keeps the in-unit derivation meaningful on a
+	// resumed file.
+	progressMu         sync.Mutex
+	progressGen        uint64
+	progressClosed     bool
+	progressDurable    int64
+	progressNext       int64
+	progressAttemptAt  int64
+	progressBase       int64
+	progressSeen       int64
+	progressRead       int64
+	progressDownloaded int64
 }
 
 // openXetCheckpoint validates or creates the typed resume record under the
@@ -616,6 +644,9 @@ func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc 
 	if driver == nil {
 		return errXetDriverUnavailable
 	}
+	// Samples fence here: once run returns, a late driver heartbeat can never
+	// produce an event after the caller's final flush or full-coverage event.
+	defer c.progressClose()
 	renewals := 0
 	committedAtRenewal := int64(-1) // no renewal yet: the first needs no progress
 	committedAtStart := c.committed()
@@ -702,28 +733,35 @@ func (c *xetCheckpoint) runAttempt(ctx context.Context, driver xetTransferDriver
 		assigned[u] = true
 	}
 	done := make(map[xetUnit]bool, len(missing))
+	durable := c.committedLocked()
 	c.mu.Unlock()
 	if len(missing) == 0 {
 		// A resumed pair may already be complete; the same success gate still
 		// applies before this counts as a transfer success.
 		return c.finish()
 	}
+	next := missing[0].length()
+	gen := c.progressBeginAttempt(durable, next)
 
 	req := xetTransferRequest{Descriptor: desc, Staging: c.opts.Staging, Size: c.it.Size, Units: missing, Auth: c.opts.Auth}
+	if c.opts.OnProgress != nil {
+		req.OnProgress = func(bytes int64) { c.progressHeartbeat(gen, bytes) }
+	}
 	report := func(u xetUnit) error {
-		committed, err := c.commitUnit(u, assigned, done)
+		committed, next, err := c.commitUnit(u, assigned, done)
 		if err != nil {
 			return err
 		}
-		if c.opts.OnCommit != nil {
-			// Outside c.mu: the observer is a caller callback and must never
-			// delay another unit's validation or checkpoint.
-			c.opts.OnCommit(committed)
-		}
+		// Outside c.mu: the observer is a caller callback and must never
+		// delay another unit's validation or checkpoint.
+		c.progressCommitted(committed, next)
 		return nil
 	}
 
 	derr := driver.Transfer(ctx, req, report)
+
+	// Fence this attempt's callbacks before the outcome is decided.
+	c.progressEndAttempt()
 
 	c.mu.Lock()
 	c.closed = true
@@ -752,26 +790,27 @@ func (c *xetCheckpoint) runAttempt(ctx context.Context, driver xetTransferDriver
 
 // commitUnit validates one driver report and commits it with the #140
 // ordering: payload sync, in-memory layout, durable record replacement, claim
-// recheck. It returns the cumulative durable committed bytes only after the
-// record accepted the unit; a failed checkpoint rolls the live layout back.
-func (c *xetCheckpoint) commitUnit(u xetUnit, assigned, done map[xetUnit]bool) (int64, error) {
+// recheck. It returns the cumulative durable committed bytes and the length of
+// the first still-missing unit only after the record accepted the unit; a
+// failed checkpoint rolls the live layout back.
+func (c *xetCheckpoint) commitUnit(u xetUnit, assigned, done map[xetUnit]bool) (committed, next int64, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.out == nil {
-		return 0, fmt.Errorf("%w: unit %d-%d reported after the driver returned", errXetUnitReport, u.Start, u.End)
+		return 0, 0, fmt.Errorf("%w: unit %d-%d reported after the driver returned", errXetUnitReport, u.Start, u.End)
 	}
 	if !u.validWithin(c.it.Size) || !assigned[u] {
-		return 0, fmt.Errorf("%w: unit %d-%d is not one of the assigned missing units", errXetUnitReport, u.Start, u.End)
+		return 0, 0, fmt.Errorf("%w: unit %d-%d is not one of the assigned missing units", errXetUnitReport, u.Start, u.End)
 	}
 	if done[u] {
-		return 0, fmt.Errorf("%w: unit %d-%d was reported twice", errXetUnitReport, u.Start, u.End)
+		return 0, 0, fmt.Errorf("%w: unit %d-%d was reported twice", errXetUnitReport, u.Start, u.End)
 	}
 	idx := c.layout.index(u)
 	if idx < 0 {
-		return 0, fmt.Errorf("%w: unit %d-%d is absent from the layout", errXetUnitReport, u.Start, u.End)
+		return 0, 0, fmt.Errorf("%w: unit %d-%d is absent from the layout", errXetUnitReport, u.Start, u.End)
 	}
 	if err := syncStagingPayload(c.out); err != nil {
-		return 0, fmt.Errorf("sync Xet staging payload of %s before committing unit %d-%d: %w", c.it.RelativePath, u.Start, u.End, err)
+		return 0, 0, fmt.Errorf("sync Xet staging payload of %s before committing unit %d-%d: %w", c.it.RelativePath, u.Start, u.End, err)
 	}
 	c.layout.units[idx].Done = true
 	c.layout.units[idx].Committed = u.length()
@@ -783,10 +822,16 @@ func (c *xetCheckpoint) commitUnit(u xetUnit, assigned, done map[xetUnit]bool) (
 		// honest so a later check cannot treat it as claimed.
 		c.layout.units[idx].Done = false
 		c.layout.units[idx].Committed = 0
-		return 0, err
+		return 0, 0, err
 	}
 	done[u] = true
-	return c.committedLocked(), nil
+	for _, v := range c.layout.units {
+		if !v.Done {
+			next = v.End - v.Start + 1
+			break
+		}
+	}
+	return c.committedLocked(), next, nil
 }
 
 // committed returns the layout's current durable coverage. It is the progress
@@ -806,6 +851,105 @@ func (c *xetCheckpoint) committedLocked() int64 {
 		committed += u.Committed
 	}
 	return committed
+}
+
+// progressBeginAttempt starts the observability samples of one driver attempt.
+// The heartbeat maximum of the previous attempt is folded into the
+// reconstructed total so ReadBytes never resets across a renewed attempt, and
+// the durable baseline of this attempt keeps the in-unit derivation meaningful
+// on a resumed file. It returns the generation that fences this attempt's
+// callbacks.
+func (c *xetCheckpoint) progressBeginAttempt(durable, next int64) uint64 {
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	if durable > c.progressDurable {
+		c.progressDurable = durable
+	}
+	c.progressNext = next
+	c.progressBase += c.progressSeen
+	c.progressSeen = 0
+	c.progressAttemptAt = c.progressDurable
+	c.progressGen++
+	return c.progressGen
+}
+
+// progressEndAttempt fences the callbacks of the attempt that just returned:
+// a late heartbeat of it can never become an event after the attempt's own
+// reports.
+func (c *xetCheckpoint) progressEndAttempt() {
+	c.progressMu.Lock()
+	c.progressGen++
+	c.progressMu.Unlock()
+}
+
+// progressHeartbeat folds one accepted helper heartbeat of attempt gen into the
+// samples. It is advisory only: it never touches the layout, the record or a
+// checkpoint, and a heartbeat of a returned attempt or a cancelled run is
+// dropped.
+func (c *xetCheckpoint) progressHeartbeat(gen uint64, bytes int64) {
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	if c.progressClosed || gen != c.progressGen {
+		return
+	}
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return
+	}
+	if bytes > c.progressSeen {
+		c.progressSeen = bytes
+	}
+	c.emitProgressLocked()
+}
+
+// progressCommitted folds one durable unit commit into the samples.
+func (c *xetCheckpoint) progressCommitted(committed, next int64) {
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	if c.progressClosed {
+		return
+	}
+	c.progressDurable = committed
+	c.progressNext = next
+	c.emitProgressLocked()
+}
+
+// progressClose stops every later sample: after the run returned, only the
+// caller's final flush or full-coverage event may be emitted.
+func (c *xetCheckpoint) progressClose() {
+	c.progressMu.Lock()
+	c.progressClosed = true
+	c.progressMu.Unlock()
+}
+
+// emitProgressLocked composes and reports one monotonic sample. Downloaded is
+// durable coverage plus at most the active unit's heartbeat-reported bytes
+// (never above the expected size); ReadBytes is the cumulative reconstructed
+// activity of the run. The caller holds progressMu.
+func (c *xetCheckpoint) emitProgressLocked() {
+	if c.opts.OnProgress == nil {
+		return
+	}
+	inUnit := c.progressSeen - (c.progressDurable - c.progressAttemptAt)
+	if inUnit < 0 {
+		inUnit = 0
+	}
+	if c.progressNext > 0 && inUnit > c.progressNext {
+		inUnit = c.progressNext
+	}
+	downloaded := c.progressDurable + inUnit
+	if downloaded > c.it.Size {
+		downloaded = c.it.Size
+	}
+	if downloaded < c.progressDownloaded {
+		downloaded = c.progressDownloaded
+	}
+	c.progressDownloaded = downloaded
+	read := c.progressBase + c.progressSeen
+	if read < c.progressRead {
+		read = c.progressRead
+	}
+	c.progressRead = read
+	c.opts.OnProgress(downloaded, read)
 }
 
 // finish requires exact live coverage, the expected payload size, the still-held

@@ -644,6 +644,11 @@ type xetTransferState struct {
 	finished  bool
 	events    chan xetTransferEvent
 
+	// onProgress is the assignment's observability callback for accepted
+	// heartbeats. It runs on the Transfer goroutine, never on the reader, and
+	// never after Transfer returns.
+	onProgress func(int64)
+
 	// lastProgress is the last accepted cumulative byte count of the helper's
 	// progress heartbeat. lastActivity is its UnixNano timestamp (also set at
 	// transfer start), read by the stall watchdog without the client mutex.
@@ -1367,9 +1372,10 @@ func (c *xetHelperClient) routeHelperMessage(msg xetHelperMessage) bool {
 }
 
 // routeProgress validates one helper progress heartbeat and turns it into
-// activity for its transfer. It is advisory only: it never reports a unit,
-// never advances durable coverage, and never feeds network speed or ETA (the
-// checkpoint's OnCommit events remain the only progress source). A report for a
+// activity for its transfer. It is advisory only: it never reports a unit and
+// never advances durable coverage. The byte count feeds the stall watchdog and,
+// through the assignment's OnProgress callback, the checkpoint's progress
+// samples (reconstructed byte activity, never network traffic). A report for a
 // transfer that already returned is late and ignored, like a stale error; a
 // malformed one - missing fields, a negative or over-size count, or a value that
 // does not strictly advance - is a protocol violation.
@@ -1674,7 +1680,9 @@ func (c *xetHelperClient) recordedSessionFailure() error {
 // While the assignment runs, the helper's progress heartbeat feeds a stall
 // watchdog when a stall timeout is configured: a helper that stays alive but
 // stops writing is bounded-cancelled and reported as a network-eligible stall,
-// never as a cancellation.
+// never as a cancellation. Accepted heartbeats are also handed to the
+// assignment's OnProgress callback on this goroutine, so observability can
+// never outlive the transfer.
 func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
 	if completed == nil {
 		return errors.New("xet helper client: no completed callback")
@@ -1773,6 +1781,20 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 			stallTimer.Reset(stall)
 		}
 	}
+	// deliverProgress feeds the watchdog and hands the latest accepted
+	// heartbeat to the assignment's observability callback. It runs on this
+	// goroutine, so the callback can never outlive Transfer; coalesced
+	// heartbeats deliver only their newest value.
+	deliverProgress := func() {
+		resetStall()
+		c.mu.Lock()
+		bytes := t.lastProgress
+		onProgress := t.onProgress
+		c.mu.Unlock()
+		if onProgress != nil && bytes > 0 {
+			onProgress(bytes)
+		}
+	}
 
 	for {
 		// Already-buffered protocol events win over a concurrently signalled
@@ -1781,7 +1803,7 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		// instead, failAfterSession drains the same queue before failing.
 		select {
 		case <-t.progress:
-			resetStall()
+			deliverProgress()
 		default:
 		}
 		select {
@@ -1794,7 +1816,7 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		}
 		select {
 		case <-t.progress:
-			resetStall()
+			deliverProgress()
 		case <-stallC:
 			// The helper may have advanced while this loop was in the
 			// checkpoint callback, or its wake-up may still be queued: only
@@ -1924,14 +1946,15 @@ func (c *xetHelperClient) newTransfer(req xetTransferRequest) (*xetTransferState
 	}
 	id := fmt.Sprintf("t-%d-%d", os.Getpid(), c.nextTransferID.Add(1))
 	t := &xetTransferState{
-		id:        id,
-		fileID:    req.Descriptor.fileID,
-		staging:   req.Staging,
-		size:      req.Size,
-		units:     append([]xetUnit(nil), req.Units...),
-		auth:      req.Auth,
-		assigned:  make(map[xetUnit]bool, len(req.Units)),
-		completed: make(map[xetUnit]bool, len(req.Units)),
+		id:         id,
+		fileID:     req.Descriptor.fileID,
+		staging:    req.Staging,
+		size:       req.Size,
+		units:      append([]xetUnit(nil), req.Units...),
+		auth:       req.Auth,
+		onProgress: req.OnProgress,
+		assigned:   make(map[xetUnit]bool, len(req.Units)),
+		completed:  make(map[xetUnit]bool, len(req.Units)),
 		// One unit report per assigned unit plus one terminal message always
 		// fits; the reader rejects anything beyond the assignment first.
 		events: make(chan xetTransferEvent, len(req.Units)+2),

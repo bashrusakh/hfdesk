@@ -38,6 +38,9 @@ type fakeXetDriver struct {
 	crashAfterWrite map[xetUnit]bool
 	beforeReport    func(xetUnit)
 	writes          map[xetUnit]func(*xetUnitWriter) error
+	// beats are heartbeat byte counts sent through the assignment's
+	// OnProgress before the unit they name is written.
+	beats map[xetUnit][]int64
 
 	requests [][]xetUnit
 	descs    []xetFileDescriptor
@@ -66,6 +69,11 @@ func (d *fakeXetDriver) Transfer(ctx context.Context, req xetTransferRequest, co
 			return err
 		}
 		u := req.Units[idx]
+		for _, b := range d.beats[u] {
+			if req.OnProgress != nil {
+				req.OnProgress(b)
+			}
+		}
 		w := &xetUnitWriter{f: f, u: u}
 		if custom := d.writes[u]; custom != nil {
 			if err := custom(w); err != nil {
@@ -132,6 +140,13 @@ func newXetCheckpointTestPair(t *testing.T) (staging string) {
 // cached per test, so a reopen in the same test reuses the held scope.
 func openTestXetCheckpoint(t *testing.T, staging string, it PlanItem, concurrency int) *xetCheckpoint {
 	t.Helper()
+	return openTestXetCheckpointProgress(t, staging, it, concurrency, nil)
+}
+
+// openTestXetCheckpointProgress is openTestXetCheckpoint with the progress
+// observer wired before any driver runs.
+func openTestXetCheckpointProgress(t *testing.T, staging string, it PlanItem, concurrency int, onProgress func(downloaded, readBytes int64)) *xetCheckpoint {
+	t.Helper()
 	domain := acquireTestDomain(t, strings.TrimSuffix(staging, ".incomplete"))
 	c, err := openXetCheckpoint(context.Background(), it, Job{Repo: "owner/repo"}, xetCheckpointOpts{
 		Staging:      staging,
@@ -140,6 +155,7 @@ func openTestXetCheckpoint(t *testing.T, staging string, it PlanItem, concurrenc
 		CommitPinned: true,
 		Concurrency:  concurrency,
 		Domain:       domain,
+		OnProgress:   onProgress,
 	})
 	if err != nil {
 		t.Fatalf("open Xet checkpoint: %v", err)
@@ -777,5 +793,158 @@ func TestHTTPClaimPreservesXetResumePair(t *testing.T) {
 	afterPayload, _ := os.ReadFile(staging)
 	if !bytes.Equal(beforeMeta, afterMeta) || !bytes.Equal(beforePayload, afterPayload) {
 		t.Fatal("the Xet resume pair was mutated by the HTTP claim")
+	}
+}
+
+// heartbeatXetDriver writes and reports its units in order and scripts
+// heartbeats around the reports through the assignment's OnProgress, so the
+// checkpoint's progress composition is exercised without a helper.
+type heartbeatXetDriver struct {
+	payload []byte
+	// before[i] is sent before unit i is written.
+	before map[int][]int64
+	// after is sent after every unit was reported.
+	after []int64
+	// late captures OnProgress so a test can prove a post-return call is
+	// fenced.
+	late func(int64)
+}
+
+func (d *heartbeatXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	d.late = req.OnProgress
+	f, err := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for i, u := range req.Units {
+		for _, b := range d.before[i] {
+			if req.OnProgress != nil {
+				req.OnProgress(b)
+			}
+		}
+		if d.payload != nil {
+			if _, err := (&xetUnitWriter{f: f, u: u}).WriteAt(d.payload[u.Start:u.End+1], u.Start); err != nil {
+				return err
+			}
+		}
+		if err := completed(u); err != nil {
+			return err
+		}
+	}
+	for _, b := range d.after {
+		if req.OnProgress != nil {
+			req.OnProgress(b)
+		}
+	}
+	return nil
+}
+
+// stallingXetDriver sends one heartbeat and then stays alive without writing
+// until the run is cancelled.
+type stallingXetDriver struct{ beat int64 }
+
+func (d *stallingXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	if req.OnProgress != nil {
+		req.OnProgress(d.beat)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A helper heartbeat is surfaced between unit completions: Downloaded carries
+// the active unit's written bytes on top of durable coverage, stays monotonic
+// across a completion and bounded by the size, and ReadBytes only grows. A
+// callback that outlives its attempt is fenced.
+func TestXetCheckpointProgressSurfacesHeartbeats(t *testing.T) {
+	const size = 400
+	payload := rangedTestPayload(size)
+	staging := newXetCheckpointTestPair(t)
+	it := xetCheckpointTestItem(size)
+	var samples [][2]int64
+	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded, readBytes int64) {
+		samples = append(samples, [2]int64{downloaded, readBytes})
+	})
+	driver := &heartbeatXetDriver{
+		payload: payload,
+		before:  map[int][]int64{0: {50}, 1: {150}, 2: {260}, 3: {300}},
+		after:   []int64{350},
+	}
+	if err := c.run(context.Background(), driver, xetTestDescriptor(size)); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(samples) == 0 {
+		t.Fatal("no progress samples")
+	}
+	var last [2]int64
+	inUnitSeen := false
+	for i, s := range samples {
+		if s[0] < last[0] || s[1] < last[1] {
+			t.Fatalf("sample %d = %v moved backwards after %v", i, s, last)
+		}
+		if s[0] > size {
+			t.Fatalf("sample %d = %v exceeds the size %d", i, s, size)
+		}
+		if s[0] > 0 && s[0]%100 != 0 {
+			inUnitSeen = true
+		}
+		last = s
+	}
+	if !inUnitSeen {
+		t.Fatalf("samples = %v, want heartbeat-derived bytes between unit completions", samples)
+	}
+	if last[0] != size {
+		t.Fatalf("last sample = %v, want full durable coverage", last)
+	}
+	if last[1] != 350 {
+		t.Fatalf("last reconstructed bytes = %d, want the heartbeat stream total", last[1])
+	}
+	before := len(samples)
+	driver.late(1 << 20)
+	if len(samples) != before {
+		t.Fatal("a heartbeat after the transfer returned produced a sample")
+	}
+}
+
+// A helper that stops writing produces no advancing progress while it stays
+// alive, and nothing after the cancelled run returns.
+func TestXetCheckpointProgressStopsWithTheHeartbeat(t *testing.T) {
+	const size = 400
+	staging := newXetCheckpointTestPair(t)
+	it := xetCheckpointTestItem(size)
+	samples := make(chan [2]int64, 16)
+	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded, readBytes int64) {
+		samples <- [2]int64{downloaded, readBytes}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.run(ctx, &stallingXetDriver{beat: 50}, xetTestDescriptor(size))
+	}()
+	select {
+	case first := <-samples:
+		if first != [2]int64{50, 50} {
+			t.Fatalf("first sample = %v, want the heartbeat's in-unit bytes", first)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no heartbeat sample")
+	}
+	select {
+	case s := <-samples:
+		t.Fatalf("a stalled transfer advanced progress to %v", s)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("run error = %v, want the caller's cancellation", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after cancellation")
+	}
+	if len(samples) != 0 {
+		t.Fatalf("progress after the run returned: %v", <-samples)
 	}
 }

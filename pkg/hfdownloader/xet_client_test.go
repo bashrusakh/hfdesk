@@ -2248,6 +2248,40 @@ func TestXetClientProgressAfterTerminalIsIgnored(t *testing.T) {
 	}
 }
 
+// Accepted heartbeats reach the assignment's OnProgress on the Transfer
+// goroutine: strictly increasing, bounded by the size, and never after
+// Transfer returned.
+func TestXetClientForwardsHeartbeatsToOnProgress(t *testing.T) {
+	client, _ := newFakeXetClient(t, "progress_keepalive", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 150 * time.Millisecond
+	})
+	req := fakeXetTransferRequest(t)
+	var beats []int64
+	req.OnProgress = func(bytes int64) { beats = append(beats, bytes) }
+	if err := client.Transfer(context.Background(), req, func(xetUnit) error { return nil }); err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if len(beats) == 0 {
+		t.Fatal("no heartbeat reached OnProgress")
+	}
+	var last int64
+	for _, b := range beats {
+		if b <= last || b > req.Size {
+			t.Fatalf("forwarded heartbeat %d is not strictly increasing and bounded after %d", b, last)
+		}
+		last = b
+	}
+	count := len(beats)
+	time.Sleep(50 * time.Millisecond)
+	if len(beats) != count {
+		t.Fatal("OnProgress was called after Transfer returned")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
 // A stalled Xet transfer is network-eligible: the item finishes over HTTP, the
 // Xet pair is preserved for a later Xet resume, and the download does not fail.
 func TestDownloadFallsBackToHTTPAfterAStall(t *testing.T) {
