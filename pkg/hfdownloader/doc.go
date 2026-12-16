@@ -83,8 +83,11 @@ instead of HTTP when the hfdesk-xet helper of the same release is installed
 next to the running executable. The installed helper is the capability gate:
 without it every transfer keeps the HTTP path, and a helper failure never
 fails a download that has not started: a rejection before the helper starts a
-worker retries that same file over HTTP, while an in-flight transfer keeps its
-own deterministic error (see "Resume identity" for the staging rules).
+worker retries that same file over HTTP. An in-flight transfer that fails with
+a NETWORK or INTEGRITY (reconstruction) class also finishes that file over
+HTTP with its Xet resume pair preserved, and the run selects Xet for no
+further file; every other in-flight class keeps its own deterministic error
+(see "Resume identity" for the staging rules).
 
 The auth route named by the pinned resolve metadata is used only when it is
 same-origin with the resolve request that produced it: same scheme, host and
@@ -620,7 +623,8 @@ auth route surfaces its own classified error, never a silent HTTP fallback,
 and the staging pair is preserved. Once the shared helper's session
 has failed terminally, a file that has not started yet is a capability miss
 and takes the independent HTTP transport; a transfer already using the helper
-keeps its own deterministic error and its preserved checkpoint, so a helper
+keeps its own deterministic error and its preserved checkpoint, except for the
+started-transfer NETWORK/INTEGRITY fallback described below, so a helper
 failure is never masked for work in flight, and the helper is never restarted
 within the run. The terminal failure is reported once, with the bounded
 redacted helper stderr and the versions the handshake retained.
@@ -667,7 +671,18 @@ the single-request path: the Xet
 pair is preserved (it may hold committed units) and is not discarded by the
 fallback, no Xet unit is inherited, and Xet bytes are never published as HTTP.
 A transfer whose `start_transfer` may already have reached the helper keeps
-its classified deterministic error with no HTTP fallback.
+its classified deterministic error with no HTTP fallback, with one exception:
+a helper-classified NETWORK or INTEGRITY (reconstruction/verification)
+terminal error. That class finishes the same file over HTTP on the same
+single-request bypass (pair preserved, no unit inherited, no Xet byte reused),
+and the run marks its Xet transport degraded so no file that has not selected
+Xet yet uses it for the rest of the run; in-flight siblings keep their own
+outcomes and the shared helper is not killed to degrade. Auth, cancelled,
+local_io, protocol and every other class keep their deterministic error.
+Cancellation wins over an eligible class: if the context is done, the
+cancellation is returned and the explicit-cancel cleanup policy applies,
+never an HTTP retry. If the HTTP retry also fails, its error is reported with
+the original Xet failure kept in the message, never as a Xet success.
 
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported

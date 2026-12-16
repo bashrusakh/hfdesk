@@ -744,8 +744,12 @@ LOOP:
 			var contentVerified bool
 			xetRan := false
 			// preserveXetStaging keeps a Xet resume pair after an HTTP fallback
-			// from a pre-start rejection: the pair may hold committed units.
+			// from a pre-start rejection or a started network/reconstruction
+			// failure: the pair may hold committed units.
 			preserveXetStaging := false
+			// xetFallbackErr keeps the Xet failure that sent this file to HTTP,
+			// so a failed HTTP retry never hides it.
+			var xetFallbackErr error
 			if dlErr == nil {
 				// Xet capability is consulted only here, where a transport is
 				// actually chosen: never for a skip/cache-hit decision and
@@ -818,6 +822,30 @@ LOOP:
 									xetRan = false
 									multipartRan = false
 									preserveXetStaging = true
+								case isXetHTTPFallbackEligible(dlErr):
+									// A started transfer failed in a class the HTTP
+									// transport can finish (network or
+									// reconstruction). Cancellation still wins:
+									// downloadXet already applied the cancel
+									// cleanup policy, so never retry over HTTP.
+									if cerr := fileCtx.Err(); cerr != nil {
+										dlErr = cerr
+										break
+									}
+									// Keep the pair for a later Xet resume, stop
+									// selecting Xet for new files, and finish this
+									// file on the same single-request bypass as a
+									// pre-start rejection: no unit is inherited and
+									// no Xet byte is reused. In-flight siblings
+									// keep their own outcomes.
+									downloadLog.Warn("xet transfer failed after it started; finishing this file over HTTP",
+										"repo", job.Repo, "path", finalRel, "error", dlErr)
+									xetResolver.degrade()
+									xetFallbackErr = dlErr
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = false
+									preserveXetStaging = true
 								case dlErr == nil && blobDirect:
 									// The payload is now the published blob: the
 									// existing post-transfer link branch runs once.
@@ -875,6 +903,12 @@ LOOP:
 					}
 				}
 				return
+			}
+			if xetFallbackErr != nil && dlErr != nil {
+				// The HTTP retry after an eligible Xet failure also failed:
+				// report the HTTP error as the outcome, keeping the Xet failure
+				// visible instead of implying it succeeded.
+				dlErr = fmt.Errorf("%w (the started Xet transfer failed first: %v)", dlErr, xetFallbackErr)
 			}
 			// Report proven live ownership as transient, but preserve the unproven-record
 			// error and its staging-pair recovery instructions.

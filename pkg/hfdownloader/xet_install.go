@@ -281,17 +281,34 @@ type xetTransportResolver struct {
 	mu        sync.Mutex
 	transport *xetTransport
 	resolved  bool
+	// degraded stops new selections from using Xet for the rest of the run
+	// after a started transfer failed in a class the HTTP transport can
+	// finish. The already-resolved transport stays for in-flight transfers
+	// and for the run's single close; it is never killed to degrade.
+	degraded bool
 }
 
 func newXetTransportResolver(injected *xetTransport) *xetTransportResolver {
 	return &xetTransportResolver{transport: injected, resolved: injected != nil}
 }
 
+// degrade marks the run's Xet transport degraded: no file that has not
+// selected Xet yet uses it. It never touches the helper itself.
+func (r *xetTransportResolver) degrade() {
+	r.mu.Lock()
+	r.degraded = true
+	r.mu.Unlock()
+}
+
 // resolve returns the run's transport for one item, starting it through start
-// only when the run has not resolved one yet.
+// only when the run has not resolved one yet and the transport is not
+// degraded.
 func (r *xetTransportResolver) resolve(selectionCtx context.Context, start func(context.Context) *xetTransport) *xetTransport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.degraded {
+		return nil
+	}
 	if r.resolved {
 		return r.transport
 	}

@@ -319,15 +319,18 @@ func TestDownloadXetAuthRenewal(t *testing.T) {
 		assertXetPairPresent(t, f.stagingPath())
 	})
 
-	t.Run("network error does not renew", func(t *testing.T) {
+	t.Run("network error does not renew and falls back", func(t *testing.T) {
 		f := newXetRenewFixture(t, payload, rotatingSeeds(), "network_event")
-		err := f.download(context.Background())
-		var helperErr *xetHelperError
-		if !errors.As(err, &helperErr) || helperErr.class != "network" {
-			t.Fatalf("Download error = %v, want the helper's network classification", err)
+		// A started NETWORK failure is HTTP-fallback eligible: the file must
+		// finish over HTTP, with no renewal and the Xet pair preserved.
+		if err := f.download(context.Background()); err != nil {
+			t.Fatalf("Download error = %v, want the HTTP fallback to finish the file", err)
 		}
 		if got := f.counters.authCalls.Load(); got != 1 {
 			t.Fatalf("auth route requests = %d, want only the initial fetch", got)
+		}
+		if got := f.counters.resolveGet.Load(); got == 0 {
+			t.Fatal("the file was not fetched over HTTP after the network error")
 		}
 		assertXetPairPresent(t, f.stagingPath())
 	})

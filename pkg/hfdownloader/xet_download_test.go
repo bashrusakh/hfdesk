@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -786,5 +787,245 @@ func TestDownloadXetNoProgressForUncommittedUnit(t *testing.T) {
 	}
 	if got := doneXetUnits(readXetRecord(t, repo.IncompletePath(sha)).XetUnits); len(got) != 0 {
 		t.Fatalf("durable units = %v, want none after an uncommitted write", got)
+	}
+}
+
+// startedFailureXetDriver commits exactly one assigned unit on its first call
+// and then returns err, modelling a Xet transfer that started and failed
+// terminally. Later calls return err without committing, so a renewed CAS
+// session cannot make progress. beforeErr runs between the commit and the
+// failure, e.g. to cancel the run.
+type startedFailureXetDriver struct {
+	payload   []byte
+	err       error
+	beforeErr func()
+	calls     int
+}
+
+func (d *startedFailureXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	d.calls++
+	if d.calls > 1 || len(req.Units) == 0 {
+		return d.err
+	}
+	f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+	if oerr != nil {
+		return oerr
+	}
+	defer f.Close()
+	u := req.Units[0]
+	if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(d.payload[u.Start:u.End+1], u.Start); werr != nil {
+		return werr
+	}
+	if cerr := completed(u); cerr != nil {
+		return cerr
+	}
+	if d.beforeErr != nil {
+		d.beforeErr()
+	}
+	return d.err
+}
+
+// assertXetCacheEntry checks one file's snapshot and friendly entries.
+func assertXetCacheEntry(t *testing.T, cacheDir, rel string) {
+	t.Helper()
+	repoDir := filepath.Join(cacheDir, "hub", "models--owner--model")
+	for _, p := range []string{
+		filepath.Join(repoDir, "snapshots", xetTestCommit, rel),
+		filepath.Join(cacheDir, "models", "owner", "model", rel),
+	} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("cache entry %s is missing: %v", p, err)
+		}
+	}
+}
+
+// A started Xet transfer that fails with a NETWORK or INTEGRITY class finishes
+// the file over the independent HTTP transport: the Xet pair keeps its
+// committed unit, no Xet byte is inherited, and the HTTP request is a fresh
+// full fetch. Every other class keeps its deterministic error and never falls
+// back.
+func TestDownloadXetStartedFailureFallbackClasses(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	tests := []struct {
+		class    string
+		wantHTTP bool
+	}{
+		{"network", true},
+		{"integrity", true},
+		{"auth", false},
+		{"local_io", false},
+		{"protocol", false},
+		{"cancelled", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.class, func(t *testing.T) {
+			srv, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+			cacheDir := t.TempDir()
+			repo := ownershipContractRepo(t, cacheDir)
+			driver := &startedFailureXetDriver{payload: payload, err: &xetHelperError{class: tt.class}}
+
+			out := runXetCacheDownload(xetCacheSettings(cacheDir, srv.URL), xetTestTransport(driver))
+			staging := repo.IncompletePath(sha)
+			if tt.wantHTTP {
+				if out.err != nil {
+					t.Fatalf("Download: %v", out.err)
+				}
+				if calls := driver.calls; calls != 1 {
+					t.Fatalf("Xet driver calls = %d, want exactly the failed attempt", calls)
+				}
+				if counters.resolveGet.Load() == 0 {
+					t.Fatal("the file was not fetched over HTTP after the eligible Xet failure")
+				}
+				// The addressing preflight's one-byte probe is the only Range a
+				// fresh single-request fallback may send; any other range would
+				// mean it resumed from the Xet pair's committed prefix.
+				for _, rng := range counters.recordedRanges() {
+					if rng != "bytes=0-0" {
+						t.Fatalf("HTTP fallback sent Range %q; it must not inherit Xet bytes", rng)
+					}
+				}
+				assertExactFile(t, repo.BlobPath(sha), payload)
+				assertXetCacheLinks(t, cacheDir)
+			} else {
+				if out.err == nil {
+					t.Fatal("Download succeeded; a non-eligible Xet class must keep its error")
+				}
+				var helperErr *xetHelperError
+				if !errors.As(out.err, &helperErr) || helperErr.class != tt.class {
+					t.Fatalf("Download error = %v, want the classified %q error", out.err, tt.class)
+				}
+				if got := counters.resolveGet.Load(); got != 0 {
+					t.Fatalf("HTTP payload requests = %d; a non-eligible class must not fall back", got)
+				}
+				assertNoXetPublication(t, cacheDir, repo, sha)
+			}
+			assertXetPairPresent(t, staging)
+			if units := doneXetUnits(readXetRecord(t, staging).XetUnits); len(units) == 0 {
+				t.Fatal("the committed Xet unit was not preserved in the pair")
+			}
+		})
+	}
+}
+
+// An eligible started failure degrades the run: a later file selects HTTP even
+// though the shared helper is still healthy, while the failed file's pair stays
+// preserved for a later Xet resume.
+func TestDownloadXetStartedFailureDegradesRun(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	first := rangedTestPayload(4096)
+	second := rangedTestPayload(8192)
+	firstSHA, secondSHA := singleTestSHA(first), singleTestSHA(second)
+	srv, counters := newXetDownloadHubFiles(t, []xetHubFile{
+		{path: "model.bin", payload: first, metadata: xetMetadataHeader(first)},
+		{path: "other.bin", payload: second, metadata: xetMetadataHeader(second)},
+	}, nil)
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+	driver := &startedFailureXetDriver{payload: first, err: &xetHelperError{class: "network"}}
+
+	out := runXetCacheDownload(xetCacheSettings(cacheDir, srv.URL), xetTestTransport(driver))
+	if out.err != nil {
+		t.Fatalf("Download: %v", out.err)
+	}
+	if calls := driver.calls; calls != 1 {
+		t.Fatalf("Xet driver calls = %d; the second file must not select Xet after the run degraded", calls)
+	}
+	// Both files completed while the Xet driver ran once, so the second file
+	// took HTTP; its exact bytes below are the outcome evidence.
+	if got := counters.resolveGet.Load(); got == 0 {
+		t.Fatal("no HTTP payload request was made")
+	}
+	assertExactFile(t, repo.BlobPath(firstSHA), first)
+	assertExactFile(t, repo.BlobPath(secondSHA), second)
+	assertXetCacheEntry(t, cacheDir, "model.bin")
+	assertXetCacheEntry(t, cacheDir, "other.bin")
+	assertXetPairPresent(t, repo.IncompletePath(firstSHA))
+	assertXetPairGone(t, repo.IncompletePath(secondSHA))
+}
+
+// If the HTTP retry after an eligible Xet failure also fails, the HTTP error is
+// the outcome and the original Xet failure stays visible; the pair is kept.
+func TestDownloadXetStartedFailureHTTPRetryFailureKeepsBothErrors(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	srv, _ := newXetDownloadHubFiles(t, []xetHubFile{{
+		path: "model.bin", payload: payload, metadata: xetMetadataHeader(payload),
+		getStatus: http.StatusInternalServerError,
+	}}, nil)
+	cacheDir := t.TempDir()
+	repo := ownershipContractRepo(t, cacheDir)
+	driver := &startedFailureXetDriver{payload: payload, err: &xetHelperError{class: "network"}}
+
+	out := runXetCacheDownload(xetCacheSettings(cacheDir, srv.URL), xetTestTransport(driver))
+	if out.err == nil {
+		t.Fatal("Download succeeded; the HTTP retry failed")
+	}
+	var apiErr *APIError
+	if !errors.As(out.err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("Download error = %v, want the HTTP 500 failure", out.err)
+	}
+	if !strings.Contains(out.err.Error(), "xet helper reported an error") {
+		t.Fatalf("Download error = %v; the original Xet failure is hidden", out.err)
+	}
+	assertNoXetPublication(t, cacheDir, repo, sha)
+	assertXetPairPresent(t, repo.IncompletePath(sha))
+}
+
+// An eligible class that races with cancellation never falls back: the
+// cancellation is the outcome, and the explicit-cancel cleanup policy decides
+// the pair exactly as it does for any cancelled Xet transfer.
+func TestDownloadXetStartedFailureCancellationWins(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	tests := []struct {
+		name      string
+		cleanup   bool
+		preserved bool
+	}{
+		{"policy off preserves the pair", false, true},
+		{"policy on removes the pair", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+			cacheDir := t.TempDir()
+			repo := ownershipContractRepo(t, cacheDir)
+			cfg := xetCacheSettings(cacheDir, srv.URL)
+			if tt.cleanup {
+				cfg.CleanupPartialsOnCancel = func() bool { return true }
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cfg.xet = xetTestTransport(&startedFailureXetDriver{
+				payload: payload, err: &xetHelperError{class: "network"}, beforeErr: cancel,
+			})
+
+			out := runOwnershipContractDownload(ctx, cfg)
+			if !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("Download error = %v, want cancellation", out.err)
+			}
+			if got := counters.resolveGet.Load(); got != 0 {
+				t.Fatalf("HTTP payload requests = %d; a cancelled Xet failure must not fall back", got)
+			}
+			assertNoXetPublication(t, cacheDir, repo, sha)
+			staging := repo.IncompletePath(sha)
+			if tt.preserved {
+				assertXetPairPresent(t, staging)
+			} else {
+				assertXetPairGone(t, staging)
+			}
+		})
 	}
 }

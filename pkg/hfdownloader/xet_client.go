@@ -505,6 +505,29 @@ func isXetAuthError(err error) bool {
 	return errors.As(err, &helperErr) && helperErr.class == xetAuthErrorClass
 }
 
+// isXetHTTPFallbackEligible reports whether err is the helper's classified
+// terminal outcome of a transfer that may have started and whose class the
+// independent HTTP transport may finish: NETWORK (transport, timeout or
+// upstream availability) or INTEGRITY (reconstruction or verification of the
+// assigned units). Both leave the durable checkpoint valid and say nothing
+// permanent about the file itself. It reads the fixed wire vocabulary, never
+// message text. Auth, cancelled, local_io, protocol and every other class stay
+// deterministic: auth needs a credential decision, cancellation is the
+// caller's outcome, local I/O is this host's disk, and a protocol violation
+// must stay visible instead of being retried over another transport.
+func isXetHTTPFallbackEligible(err error) bool {
+	var helperErr *xetHelperError
+	if !errors.As(err, &helperErr) {
+		return false
+	}
+	switch helperErr.class {
+	case "network", "integrity":
+		return true
+	default:
+		return false
+	}
+}
+
 // xetSafeErrorClass keeps only a bounded lowercase identifier from the peer.
 // Anything else becomes "unknown", so arbitrary helper text cannot smuggle a
 // secret or terminal escape into an error.
