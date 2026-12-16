@@ -70,7 +70,7 @@ jobs:
             GO_CACHE_SEED=${{ steps.go-cache.outputs.seed }}
           cache-from: |
             type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-${{ matrix.platform }}
-            type=gha,scope=hfdesk-ci
+            type=gha,scope=${{ matrix.platform == 'arm64' && 'hfdesk-ci-arm64' || 'hfdesk-ci' }}
             type=gha
           # Never replace the shared cache from an arbitrary manual branch.
           cache-to: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-{0},mode=max,ignore-error=true', matrix.platform) || '' }}
