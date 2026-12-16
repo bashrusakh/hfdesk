@@ -32,6 +32,16 @@ package hfdownloader
 // helper may keep an old version alive (Windows then reports a sharing
 // violation, which is ignored), and a failed removal only leaves residue.
 //
+// Integrity is decided from the opened handle, not from path identity: the
+// handle's type, mode and SHA-256 are inspected together, so a concurrent
+// atomic publication of the same content-addressed bytes between an earlier
+// path observation and the open is accepted. Publication itself is no-replace
+// (a hard link) where the filesystem supports it, so a concurrent extractor
+// never replaces a file that already carries the payload. The cache is
+// per-user: another process of the same user can still replace the verified
+// path before the helper is launched, which is the residual same-user trust
+// bound of the cache.
+//
 // Nothing here is a public setting, and no path or payload reaches a log
 // record: the extraction target is an implementation detail of the helper
 // boundary.
@@ -356,36 +366,41 @@ func removeXetHelperVersionDir(path string) error {
 	return os.RemoveAll(path)
 }
 
+// xetHelperOpenFile opens the helper for content verification. It is a package
+// variable so tests can force a replacement immediately before the open. The
+// platform default never follows a final symlink where the OS can express that
+// (Unix O_NOFOLLOW); Windows has no equivalent open flag.
+var xetHelperOpenFile = openXetHelperFile
+
 // xetHelperFileMatches reports whether target is a regular file (never a
-// symlink) whose bytes hash to want and that, where the platform has an
-// executable mode bit, is executable by its owner. A mismatch is not an error:
-// the caller replaces it. The open file is checked against the inspected
-// entry, so a path swapped between Lstat and Open is a mismatch rather than a
-// read through the new target.
+// symlink where the platform can refuse one) whose bytes hash to want and
+// that, where the platform has an executable mode bit, is executable by its
+// owner. A mismatch is not an error: the caller repairs or replaces it.
+//
+// The decision is made from the opened handle, never from path identity: the
+// handle's type, mode and content are inspected after the open. A concurrent
+// extractor may atomically publish the same content-addressed bytes between an
+// earlier path observation and this open; that replacement is accepted because
+// the bytes actually opened are the verified ones. On Windows a final reparse
+// point is followed (no O_NOFOLLOW) and the content digest remains the
+// acceptance criterion.
 func xetHelperFileMatches(target string, want [sha256.Size]byte) (bool, error) {
-	info, err := os.Lstat(target)
+	f, err := xetHelperOpenFile(target)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || isXetHelperSymlinkError(err) {
 			return false, nil
 		}
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
 		return false, err
 	}
 	if !info.Mode().IsRegular() {
 		return false, nil
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
-		return false, nil
-	}
-	f, err := os.Open(target)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return false, err
-	}
-	if !os.SameFile(info, opened) {
 		return false, nil
 	}
 	h := sha256.New()
@@ -398,11 +413,11 @@ func xetHelperFileMatches(target string, want [sha256.Size]byte) (bool, error) {
 }
 
 // writeEmbeddedXetHelper writes payload to a private temporary file in dir,
-// makes it durable and applies the platform's helper hardening, renames it
-// over target and verifies the result. The rename is the publication: it never
-// follows a symlink at target, and a concurrent extractor that wins the same
-// content-addressed name wrote the same bytes, so the post-rename verification
-// accepts either winner.
+// makes it durable and applies the platform's helper hardening, publishes it
+// at target and verifies the result. Publication prefers a no-replace hard
+// link, so a concurrent extractor that already published the same
+// content-addressed bytes keeps its file; the post-publication verification
+// accepts either winner because it judges content, not inode identity.
 func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.Size]byte) error {
 	tmp, err := os.CreateTemp(dir, ".hfdesk-xet-*.tmp")
 	if err != nil {
@@ -429,13 +444,23 @@ func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.S
 		removeXetHelperFile(tmpName)
 		return fmt.Errorf("close the xet helper: %w", err)
 	}
-	if err := publishXetHelper(tmpName, target, digest); err != nil {
+	hardLinked, err := publishXetHelper(tmpName, target, digest)
+	if err != nil {
 		removeXetHelperFile(tmpName)
 		return fmt.Errorf("publish the xet helper: %w", err)
 	}
-	// A winner accepted without a rename leaves this extractor's temporary
-	// file behind; after a successful rename the name is already gone.
+	// A winner accepted without publication leaves this extractor's temporary
+	// file behind; after a hard link it is a second name for the published
+	// file, and after a rename it is already gone.
 	removeXetHelperFile(tmpName)
+	if hardLinked && runtime.GOOS == "windows" {
+		// A hard link shares the read-only attribute with the temporary name,
+		// so removing that name cleared it; restore the platform hardening on
+		// the published file before verification.
+		if err := os.Chmod(target, 0o400); err != nil {
+			return fmt.Errorf("protect the xet helper: %w", err)
+		}
+	}
 	matches, err := xetHelperFileMatches(target, digest)
 	if err != nil {
 		return err
@@ -446,36 +471,50 @@ func writeEmbeddedXetHelper(dir, target string, payload []byte, digest [sha256.S
 	return nil
 }
 
-// xetHelperRename and xetHelperRemove are the publication seams. They are
-// package variables so tests can inject the Windows failure modes (an open or
-// running target refuses both) without a real sharing violation.
+// xetHelperRename, xetHelperRemove and xetHelperLink are the publication
+// seams. They are package variables so tests can inject the Windows failure
+// modes (an open or running target refuses rename and removal), a filesystem
+// without hard links, and the exact publication a concurrent extractor wins.
 var (
 	xetHelperRename = os.Rename
 	xetHelperRemove = os.Remove
+	xetHelperLink   = os.Link
 )
 
-// publishXetHelper publishes tmpName as target. On Unix the rename atomically
-// replaces whatever entry is there (including a symlink) and cannot fail for
-// an existing target. Windows cannot replace a target that is open or running,
-// so a concurrent extractor's verified winner is accepted as publication, and
-// otherwise the mismatched entry is removed and the rename retried a bounded
-// number of times. Removing it is safe: a mismatch is either invalid or
-// re-extracted by the next attempt. If it cannot be replaced, the error is
-// returned and the stale file is never handed to the caller: the extraction
-// fails and the caller keeps the HTTP transport.
-func publishXetHelper(tmpName, target string, digest [sha256.Size]byte) error {
-	var err error
+// publishXetHelper publishes tmpName as target. The primary publication is a
+// no-replace hard link: it either creates the name or fails with fs.ErrExist,
+// so a concurrent extractor's already published file is never replaced, and a
+// loser of the race opens and verifies that winner instead. hardLinked reports
+// that publication was the link, which matters on Windows where the temporary
+// name shares the published file's read-only attribute.
+//
+// Only a missing or mismatched target falls back to the bounded replacing
+// publication: on Unix the rename atomically replaces whatever entry is there
+// (including a symlink) and cannot fail for an existing target. Windows cannot
+// replace a target that is open or running, so a verified concurrent winner is
+// accepted as publication, and otherwise the mismatched entry is removed and
+// the rename retried a bounded number of times. Removing it is safe: a
+// mismatch is either invalid or re-extracted by the next attempt, and every
+// rename source is this extractor's payload-verified temporary file. If it
+// cannot be replaced, the error is returned and the stale file is never handed
+// to the caller: the extraction fails and the caller keeps the HTTP transport.
+func publishXetHelper(tmpName, target string, digest [sha256.Size]byte) (hardLinked bool, err error) {
+	if linkErr := xetHelperLink(tmpName, target); linkErr == nil {
+		return true, nil
+	} else if matches, matchErr := xetHelperFileMatches(target, digest); matchErr == nil && matches {
+		return false, nil
+	}
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
 		}
 		if err = xetHelperRename(tmpName, target); err == nil {
-			return nil
+			return false, nil
 		}
 		// Another extractor may have published the same content-addressed
 		// payload already; on Windows its open file is what blocks the rename.
 		if matches, matchErr := xetHelperFileMatches(target, digest); matchErr == nil && matches {
-			return nil
+			return false, nil
 		}
 		// A published helper is read-only on Windows, which blocks both the
 		// rename and the removal until the attribute is cleared.
@@ -484,7 +523,7 @@ func publishXetHelper(tmpName, target string, digest [sha256.Size]byte) error {
 			continue
 		}
 	}
-	return err
+	return false, err
 }
 
 // hardenXetHelperFile applies the strongest protection the standard library

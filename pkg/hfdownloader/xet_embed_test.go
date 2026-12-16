@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -369,9 +370,98 @@ func TestEmbeddedXetHelperRefusesSymlinkedCacheDir(t *testing.T) {
 	}
 }
 
+// replaceXetHelperBeforeOpen makes the next helper open observe a different
+// inode at target, exactly as a concurrent extractor's atomic publication
+// would: the open seam performs the replacement immediately before delegating
+// to the real open. It reports whether the replacement happened.
+func replaceXetHelperBeforeOpen(t *testing.T, target string, content []byte) *bool {
+	t.Helper()
+	original := xetHelperOpenFile
+	replaced := false
+	mode := os.FileMode(0o500)
+	if runtime.GOOS == "windows" {
+		// Windows cannot rename over a read-only entry; a real replacement
+		// there goes through the bounded remove-and-retry publication.
+		mode = 0o600
+	}
+	xetHelperOpenFile = func(path string) (*os.File, error) {
+		if !replaced {
+			replaced = true
+			tmp := target + ".replacement"
+			if err := os.WriteFile(tmp, content, mode); err != nil {
+				t.Fatalf("write the replacement: %v", err)
+			}
+			if err := os.Rename(tmp, target); err != nil {
+				t.Fatalf("replace the helper: %v", err)
+			}
+		}
+		return original(path)
+	}
+	t.Cleanup(func() { xetHelperOpenFile = original })
+	return &replaced
+}
+
+// A concurrent extractor can atomically publish the same content-addressed
+// bytes between an earlier path observation and the open. The decision is made
+// from the opened handle, so identical content is accepted while different
+// content is still refused.
+func TestEmbeddedXetHelperVerifiesOpenedContentNotPathIdentity(t *testing.T) {
+	payload := []byte("payload verified from the handle")
+	want := sha256.Sum256(payload)
+	cases := map[string]struct {
+		content []byte
+		match   bool
+	}{
+		"identical replacement":  {content: payload, match: true},
+		"mismatched replacement": {content: []byte("unverified bytes"), match: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "helper")
+			mode := os.FileMode(0o500)
+			if runtime.GOOS == "windows" {
+				mode = 0o600
+			}
+			if err := os.WriteFile(target, payload, mode); err != nil {
+				t.Fatal(err)
+			}
+			replaced := replaceXetHelperBeforeOpen(t, target, tc.content)
+			matches, err := xetHelperFileMatches(target, want)
+			if err != nil {
+				t.Fatalf("verify: %v", err)
+			}
+			if !*replaced {
+				t.Fatal("the open seam did not replace the helper")
+			}
+			if matches != tc.match {
+				t.Fatalf("matches = %v, want %v for the replaced path", matches, tc.match)
+			}
+		})
+	}
+}
+
 func TestEmbeddedXetHelperConcurrentExtraction(t *testing.T) {
 	payload := []byte("concurrent payload")
 	withEmbeddedXetPayload(t, payload)
+	digest := sha256.Sum256(payload)
+
+	originalLink, originalRename := xetHelperLink, xetHelperRename
+	var linked, renamed atomic.Int64
+	xetHelperLink = func(oldname, newname string) error {
+		err := originalLink(oldname, newname)
+		if err == nil {
+			linked.Add(1)
+		}
+		return err
+	}
+	xetHelperRename = func(oldname, newname string) error {
+		renamed.Add(1)
+		return originalRename(oldname, newname)
+	}
+	t.Cleanup(func() {
+		xetHelperLink = originalLink
+		xetHelperRename = originalRename
+	})
 
 	const workers = 8
 	paths := make([]string, workers)
@@ -392,6 +482,11 @@ func TestEmbeddedXetHelperConcurrentExtraction(t *testing.T) {
 		if paths[i] != paths[0] {
 			t.Fatalf("extractor %d = %q, want the shared path %q", i, paths[i], paths[0])
 		}
+		// Every returned path must carry the payload, not just the last one.
+		matches, err := xetHelperFileMatches(paths[i], digest)
+		if err != nil || !matches {
+			t.Fatalf("extractor %d returned unverified bytes: matches = %v, err = %v", i, matches, err)
+		}
 	}
 	data, err := os.ReadFile(paths[0])
 	if err != nil {
@@ -399,6 +494,14 @@ func TestEmbeddedXetHelperConcurrentExtraction(t *testing.T) {
 	}
 	if !bytes.Equal(data, payload) {
 		t.Fatalf("concurrently extracted bytes = %q, want the payload", data)
+	}
+	// Exactly one extractor creates the published name; every loser verifies
+	// the winner instead of replacing it.
+	if got := linked.Load(); got != 1 {
+		t.Fatalf("successful no-replace publications = %d, want exactly 1", got)
+	}
+	if got := renamed.Load(); got != 0 {
+		t.Fatalf("concurrent extraction renamed over a published helper %d times, want no replacement", got)
 	}
 	entries, err := os.ReadDir(filepath.Dir(paths[0]))
 	if err != nil {
