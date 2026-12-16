@@ -621,7 +621,11 @@ failure is never masked for work in flight, and the helper is never restarted
 within the run. The terminal failure is reported once, with the bounded
 redacted helper stderr and the versions the handshake retained.
 
-A fresh Xet record partitions the file into `Concurrency` units, and a unit is
+A fresh Xet record partitions the file into `Concurrency` units, bounded by
+the control line: the `start_transfer` frame carrying every unit must fit one
+control message, so a very high concurrency is reduced to the largest unit
+count that does (derived from the encoded frame with the assignment's size,
+staging path and CAS session, and the wire bounds of its identities). A unit is
 checkpointed only when it is fully reconstructed. The largest unit is therefore
 the worst-case work lost when a transfer is cancelled: at the default
 concurrency of 8, one eighth of the file. Finer units trade that loss bound for
@@ -635,9 +639,13 @@ syscalls and 24 ms per unit; CAS bytes read grew from 257 MiB to 388 MiB), so
 the slowdown is repeated per-unit metadata work, not extra payload transfer.
 On a remote CAS each unit adds its own request latency on top. A finer default
 layout (a unit-size cap or a larger fixed count) is therefore not justified;
-the fresh layout stays `Concurrency` units. This changes nothing for persisted
-records, which keep their units exactly, nor for the helper's internal adaptive
-range concurrency.
+the fresh layout stays `Concurrency` units whenever they fit. A matching
+persisted record keeps its units exactly, unless the layout cannot be framed:
+it is then compacted pairwise on resume - a merged unit is Done only when both
+halves were, so it may be re-requested whole - keeping the pair usable at
+coarser resume granularity instead of never being assignable. If even one unit
+cannot be framed, the transfer fails with its own error and never falls back to
+HTTP. None of this changes the helper's internal adaptive range concurrency.
 
 A rejection the helper issues before any worker starts - staging open, backend
 construction or worker creation - is a distinct PRE-START outcome, as is a

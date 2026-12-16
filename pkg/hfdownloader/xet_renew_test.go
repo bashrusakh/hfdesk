@@ -513,6 +513,41 @@ func TestXetCheckpointAuthRenewalBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("cancel with a buffered rejection keeps the cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {
+			return secondSeed, true, nil
+		})
+		attempt := 0
+		err := c.run(ctx, xetDriverFunc(func(_ context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+			attempt++
+			if attempt > 1 {
+				// The retry after the renewal is rejected before it starts
+				// while the caller cancels: the saved auth error of the
+				// previous attempt must not replace the cancellation.
+				cancel()
+				return &xetPreStartError{cause: errXetHelperExited}
+			}
+			f, oerr := os.OpenFile(req.Staging, os.O_RDWR, 0o644)
+			if oerr != nil {
+				return oerr
+			}
+			defer f.Close()
+			u := req.Units[0]
+			if _, werr := (&xetUnitWriter{f: f, u: u}).WriteAt(full[u.Start:u.End+1], u.Start); werr != nil {
+				return werr
+			}
+			if cerr := completed(u); cerr != nil {
+				return cerr
+			}
+			return &xetHelperError{class: xetAuthErrorClass}
+		}), xetTestDescriptor(size))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("run error = %v, want the caller's cancellation", err)
+		}
+	})
+
 	t.Run("no progress stops renewal", func(t *testing.T) {
 		var renewCalls int
 		c := openWithRenew(t, func(context.Context) (xetAuthDescriptor, bool, error) {

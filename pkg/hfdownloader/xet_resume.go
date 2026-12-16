@@ -83,6 +83,11 @@ var (
 	// errXetCheckpointClosed means the assigned staging pair was already
 	// closed; no further transfer attempt may write through it.
 	errXetCheckpointClosed = errors.New("xet checkpoint is closed")
+
+	// errXetLayoutUnframeable means the unit layout cannot be assigned in one
+	// control line even after compaction. It is never a pre-start error: the
+	// file keeps its pair and must not fall back to HTTP.
+	errXetLayoutUnframeable = errors.New("xet unit layout cannot be framed within the control line bound")
 )
 
 // newStagingXetResumeError is the actionable refusal of the HTTP route when
@@ -207,6 +212,112 @@ func (l xetLayout) index(u xetUnit) int {
 		}
 	}
 	return -1
+}
+
+// xetStartFrameLen returns the encoded length of the start_transfer control
+// line that would carry units for this assignment. Transfer and file
+// identities are probed at their wire bounds, while size, staging path and CAS
+// session are the assignment's real values: those are the fields the
+// checkpoint knows before the driver runs.
+func xetStartFrameLen(size int64, staging string, auth xetAuthDescriptor, units []RangeProgress) int {
+	wire := xetWireStartTransfer{
+		Type:        "start_transfer",
+		TransferID:  strings.Repeat("t", xetControlMaxTransferID),
+		XetFileID:   strings.Repeat("f", xetControlMaxFileID),
+		Size:        size,
+		Units:       make([]xetWireUnit, len(units)),
+		StagingPath: staging,
+		Auth:        xetWireAuth{CASURL: auth.casURL, AccessToken: auth.token, ExpiresAt: auth.expiresAt},
+	}
+	for i, u := range units {
+		wire.Units[i] = xetWireUnit{Start: u.Start, End: u.End}
+	}
+	line, err := json.Marshal(wire)
+	if err != nil {
+		// Every field is a string or an integer, so encoding cannot fail;
+		// treat an impossible failure as not fitting rather than trusting it.
+		return xetControlMaxLineBytes + 1
+	}
+	return len(line)
+}
+
+// xetStartFrameFits reports whether that line stays within the control
+// protocol's framing bound.
+func xetStartFrameFits(size int64, staging string, auth xetAuthDescriptor, units []RangeProgress) bool {
+	return xetStartFrameLen(size, staging, auth, units) <= xetControlMaxLineBytes
+}
+
+// xetMinFramedUnitBytes is the shortest encoded unit member: two zero offsets
+// plus the JSON members and the separating comma.
+const xetMinFramedUnitBytes = len(`{"start":0,"end":0},`)
+
+// xetBoundUnitCount returns the largest unit count <= want whose start_transfer
+// frame fits the control line bound, or 0 when even one unit cannot be framed.
+// A fresh layout is never persisted above this bound: the helper would reject
+// the assignment line after the record already claimed the layout.
+func xetBoundUnitCount(size int64, staging string, auth xetAuthDescriptor, want int) int {
+	if want < 1 {
+		want = 1
+	}
+	if size > 0 && int64(want) > size {
+		// buildRangeLayout collapses to one unit past one unit per byte.
+		want = int(size)
+	}
+	// No layout can hold more units than the line bound divided by the
+	// shortest encoded unit: clamp a pathological concurrency before any
+	// probe allocates its layout.
+	if maxUnits := xetControlMaxLineBytes/xetMinFramedUnitBytes + 1; want > maxUnits {
+		want = maxUnits
+	}
+	if !xetStartFrameFits(size, staging, auth, buildRangeLayout(size, 1)) {
+		return 0
+	}
+	lo, hi := 1, want
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if xetStartFrameFits(size, staging, auth, buildRangeLayout(size, mid)) {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
+}
+
+// xetCompactLayout merges adjacent units until the start_transfer frame fits
+// the control line bound, preserving the exact tiling. A merged unit is Done
+// only when both halves were Done, so a durable unit merged with an undone one
+// is requested again whole: the record never claims a partial prefix, at the
+// documented cost of coarser resume granularity for that pair. ok=false means
+// even a single unit cannot be framed and the caller must fail without
+// persisting.
+func xetCompactLayout(l xetLayout, size int64, staging string, auth xetAuthDescriptor) (xetLayout, bool) {
+	for len(l.units) > 1 && !xetStartFrameFits(size, staging, auth, l.units) {
+		merged := make([]RangeProgress, 0, (len(l.units)+1)/2)
+		for i := 0; i < len(l.units); i += 2 {
+			a := l.units[i]
+			if i+1 == len(l.units) {
+				merged = append(merged, a)
+				continue
+			}
+			b := l.units[i+1]
+			u := RangeProgress{Start: a.Start, End: b.End}
+			if a.Done && b.Done {
+				u.Done = true
+				u.Committed = u.End - u.Start + 1
+			}
+			merged = append(merged, u)
+		}
+		l.units = merged
+	}
+	return l, xetStartFrameFits(size, staging, auth, l.units)
+}
+
+// newXetLayoutUnframeableError is the hard refusal of a unit layout that cannot
+// be assigned in one control line.
+func newXetLayoutUnframeableError(it PlanItem, staging string) error {
+	return fmt.Errorf("%w: %s: the unit layout of %s cannot fit one control line even after compaction; remove the staging pair after establishing that no client is using it",
+		errXetLayoutUnframeable, it.RelativePath, staging)
 }
 
 // xetTransferRequest is the complete assignment for one Xet transfer. Units
@@ -375,7 +486,15 @@ func (c *xetCheckpoint) claim(currentFence string) (resumed bool, err error) {
 		// byte: mirroring the HTTP claim, a crash mid-transfer then cannot
 		// leave all-Done units that a later size-mode run publishes unproven.
 		meta.ProofPending = c.opts.ProofRequired
-		meta.XetUnits = buildRangeLayout(c.it.Size, c.opts.Concurrency)
+		// The fresh layout is the persisted work contract, so it is bounded
+		// against the full start_transfer frame before it is committed: an
+		// oversized assignment line would be rejected by the helper after the
+		// record already claimed it.
+		unitCount := xetBoundUnitCount(c.it.Size, c.opts.Staging, c.opts.Auth, c.opts.Concurrency)
+		if unitCount == 0 {
+			return false, newXetLayoutUnframeableError(c.it, c.opts.Staging)
+		}
+		meta.XetUnits = buildRangeLayout(c.it.Size, unitCount)
 		if _, retry, err := createStagingClaim(c.opts.Meta, meta); err != nil {
 			return false, err
 		} else if retry {
@@ -417,6 +536,16 @@ func (c *xetCheckpoint) claim(currentFence string) (resumed bool, err error) {
 		// discarded exactly like the HTTP route's unsupported versions.
 		removeStagingArtifactsLocked(c.opts.Staging, c.opts.Meta)
 		return false, errXetClaimRetry
+	}
+	// A record persisted by an older build may hold a layout that cannot be
+	// assigned in one control line. Compact it deterministically instead of
+	// keeping a record that can never be used: the exact tiling is preserved
+	// and a merged unit is Done only when both halves were Done, so a durable
+	// unit merged with an undone one is re-requested whole (coarser resume
+	// granularity, never a partial-prefix claim).
+	layout, ok = xetCompactLayout(layout, c.it.Size, c.opts.Staging, c.opts.Auth)
+	if !ok {
+		return false, newXetLayoutUnframeableError(c.it, c.opts.Staging)
 	}
 	// Atomically replace the validated predecessor: until the rename installs
 	// the complete successor, the old resume authority stays intact.
@@ -553,6 +682,12 @@ func (c *xetCheckpoint) run(ctx context.Context, driver xetTransferDriver, desc 
 			classified = err
 		}
 		if errors.Is(err, errXetPreStart) && started {
+			// A caller cancellation that coincides with the buffered
+			// rejection is the outcome: it never authorizes the HTTP
+			// fallback either, and the pair stays for a later resume.
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if classified != nil {
 				return classified
 			}

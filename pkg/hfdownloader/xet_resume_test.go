@@ -528,6 +528,131 @@ func TestXetCheckpointRequiresFullCoverageAndSize(t *testing.T) {
 	})
 }
 
+// A fresh layout is the persisted work contract, so it is bounded by the full
+// start_transfer frame: 2048 units cannot be assigned in one 64 KiB control
+// line, and the record must never claim a layout the helper will reject.
+func TestXetFreshLayoutIsBoundedByTheStartFrame(t *testing.T) {
+	const size = 16 << 20
+	staging := newXetCheckpointTestPair(t)
+	it := xetCheckpointTestItem(size)
+
+	first := openTestXetCheckpoint(t, staging, it, 2048)
+	record := readXetRecord(t, staging)
+	if len(record.XetUnits) >= 2048 {
+		t.Fatalf("fresh layout has %d units, want it bounded below the requested 2048", len(record.XetUnits))
+	}
+	if _, ok := newXetLayout(record.XetUnits, size); !ok {
+		t.Fatalf("bounded fresh layout is not an exact tiling: %d units", len(record.XetUnits))
+	}
+	if !xetStartFrameFits(size, staging, first.opts.Auth, record.XetUnits) {
+		t.Fatalf("fresh layout of %d units cannot be framed in the start_transfer line", len(record.XetUnits))
+	}
+	if err := first.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// A matching record is resumed as-is: lowering the concurrency never
+	// re-partitions (or re-expands) the persisted layout.
+	second := openTestXetCheckpoint(t, staging, it, 4)
+	resumed := readXetRecord(t, staging)
+	if len(resumed.XetUnits) != len(record.XetUnits) {
+		t.Fatalf("reopening with concurrency 4 changed %d units into %d", len(record.XetUnits), len(resumed.XetUnits))
+	}
+	if err := second.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A record persisted before the bound can hold a layout that never fits one
+// control line. It is compacted deterministically on resume: the exact tiling
+// is preserved, a merged unit is Done only when both halves were, and the
+// rewritten record can be framed.
+func TestXetPersistedOversizedLayoutIsCompacted(t *testing.T) {
+	const size = 16 << 20
+	staging := newXetCheckpointTestPair(t)
+	if err := os.WriteFile(staging, nil, 0o644); err != nil {
+		t.Fatalf("create the staging payload: %v", err)
+	}
+	if err := os.Truncate(staging, size); err != nil {
+		t.Fatalf("size the staging payload: %v", err)
+	}
+	units := buildRangeLayout(size, 2048)
+	for i := 0; i < 2; i++ {
+		units[i].Done = true
+		units[i].Committed = units[i].End - units[i].Start + 1
+	}
+	meta := IncompleteMeta{
+		PID:          os.Getpid(),
+		Instance:     processInstanceToken,
+		Host:         processHostname,
+		StartedAt:    time.Now().UTC(),
+		Size:         size,
+		Version:      xetStagingMetaVersion,
+		Transport:    transportXet,
+		Repo:         "owner/repo",
+		Commit:       xetTestCommit,
+		CommitPinned: true,
+		Path:         "model.bin",
+		XetUnits:     units,
+	}
+	if err := writeStagingMetaFile(staging+".meta", &meta); err != nil {
+		t.Fatalf("write the oversized record: %v", err)
+	}
+
+	c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 4)
+	record := readXetRecord(t, staging)
+	if len(record.XetUnits) >= 2048 {
+		t.Fatalf("resumed layout still has %d units, want it compacted", len(record.XetUnits))
+	}
+	if _, ok := newXetLayout(record.XetUnits, size); !ok {
+		t.Fatalf("compacted layout is not an exact tiling: %d units", len(record.XetUnits))
+	}
+	if !xetStartFrameFits(size, staging, c.opts.Auth, record.XetUnits) {
+		t.Fatalf("compacted layout of %d units still cannot be framed", len(record.XetUnits))
+	}
+	// The first two units were durable together, so their merged unit stays
+	// Done; every other merged unit mixed durable and missing work and is
+	// re-requested whole.
+	done := doneXetUnits(record.XetUnits)
+	if len(done) != 1 || done[0].Start != 0 || done[0].End != units[1].End {
+		t.Fatalf("durable units after compaction = %v, want only the merged first pair", done)
+	}
+	if err := c.close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// The layout bound is defined for the extremes too: a tiny payload, a
+// pathological concurrency and the single-unit floor all yield a framable
+// layout without allocating the requested unit count.
+func TestXetStartLayoutBoundExtremes(t *testing.T) {
+	auth := xetAuthDescriptor{casURL: fakeXetCASURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()}
+	const staging = "/tmp/model.bin.incomplete"
+	for _, tt := range []struct {
+		name string
+		size int64
+		want int
+	}{
+		{"tiny payload", 16, 2048},
+		{"pathological concurrency", 1 << 30, math.MaxInt32},
+		{"single unit", 1024, 1},
+		{"no concurrency", 1024, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := xetBoundUnitCount(tt.size, staging, auth, tt.want)
+			if n < 1 {
+				t.Fatalf("bound = %d, want at least one unit", n)
+			}
+			if tt.want > 0 && n > tt.want {
+				t.Fatalf("bound = %d, exceeds the requested %d", n, tt.want)
+			}
+			if !xetStartFrameFits(tt.size, staging, auth, buildRangeLayout(tt.size, n)) {
+				t.Fatalf("layout of %d units does not fit the control line", n)
+			}
+		})
+	}
+}
+
 func TestXetCheckpointPreservesHTTPResumePair(t *testing.T) {
 	const size = 1000
 	full := rangedTestPayload(size)

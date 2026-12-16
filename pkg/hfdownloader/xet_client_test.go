@@ -803,12 +803,21 @@ func TestXetClientHandshakeWriteExpiryStopsTheHelper(t *testing.T) {
 		writeCh:    make(chan xetWriteRequest),
 		stopWrites: make(chan struct{}),
 	}
+	accepted := make(chan struct{})
 	released := make(chan struct{})
 	go func() {
-		req := <-process.writeCh // accepted, then never answered by the helper
-		<-process.stopWrites     // the bounded cleanup releases the write
+		defer close(released)
+		var req xetWriteRequest
+		select {
+		case req = <-process.writeCh:
+			close(accepted)
+		case <-process.stopWrites:
+			// The expiry fired before the writer accepted the line: there is
+			// no in-flight write to release.
+			return
+		}
+		<-process.stopWrites // the bounded cleanup releases the write
 		req.done <- errors.New("write interrupted by the kill")
-		close(released)
 	}()
 	client.mu.Lock()
 	client.proc = process
@@ -823,6 +832,11 @@ func TestXetClientHandshakeWriteExpiryStopsTheHelper(t *testing.T) {
 	}
 	if !errors.Is(err, errXetHelperProtocol) {
 		t.Fatalf("handshake error = %v, want the classified handshake timeout", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake writer never accepted the handshake: no write was in flight")
 	}
 	select {
 	case <-process.stopWrites:
@@ -867,6 +881,57 @@ func TestXetClientHandshakeCompletedWriteKeepsABufferedReply(t *testing.T) {
 
 	if err := client.handshake(context.Background()); err != nil {
 		t.Fatalf("handshake = %v, want the buffered handshake_ok", err)
+	}
+}
+
+// The handshake write deadline can expire after the helper read the handshake
+// and queued handshake_ok but before the writer reported the write. The queued
+// reply must not turn the expired write into a successful handshake: the
+// timeout is the outcome. (A completed write keeps its reply - see above.)
+func TestXetClientHandshakeDeadlineDoesNotAcceptABufferedReply(t *testing.T) {
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		HandshakeTimeout: 100 * time.Millisecond,
+		WriteTimeout:     10 * time.Second,
+		KillTimeout:      time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		var req xetWriteRequest
+		select {
+		case req = <-process.writeCh:
+		case <-process.stopWrites:
+			return
+		}
+		// The helper accepted the handshake, but the write itself never
+		// completes before the handshake deadline.
+		protocol := xetControlProtocolVersion
+		client.handshakeCh <- xetHelperMessage{Type: "handshake_ok", Protocol: &protocol}
+		<-process.stopWrites
+		req.done <- nil
+	}()
+	client.mu.Lock()
+	client.proc = process
+	client.mu.Unlock()
+	protocol := xetControlProtocolVersion
+	client.handshakeCh <- xetHelperMessage{Type: "hello", Protocol: &protocol}
+
+	err = client.handshake(context.Background())
+	if !errors.Is(err, errXetHelperProtocol) {
+		t.Fatalf("handshake error = %v, want the classified handshake timeout", err)
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake writer did not finish")
 	}
 }
 
@@ -989,6 +1054,25 @@ func TestXetClientSessionDeathBeforeAssignmentIsPreStart(t *testing.T) {
 	}
 }
 
+// waitXetTransferRegistered waits until Transfer passed every session check
+// and registered its assignment, i.e. it is about to write start_transfer.
+func waitXetTransferRegistered(t *testing.T, client *xetHelperClient) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		client.mu.Lock()
+		registered := len(client.transfers) == 1
+		client.mu.Unlock()
+		if registered {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the transfer was never registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // The session can also fail after Transfer's own checks but before the
 // assignment line was handed to the writer. No worker can have started, so the
 // outcome stays the pre-start one the dispatcher may retry over HTTP - never
@@ -1013,19 +1097,7 @@ func TestXetClientPreStartWriteRejectionKeepsTheHTTPOutcome(t *testing.T) {
 	// Wait for the registration: Transfer passed every session check and is
 	// about to write start_transfer. Nobody accepts from writeCh, so the
 	// failure below is observed before the handoff.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		client.mu.Lock()
-		registered := len(client.transfers) == 1
-		client.mu.Unlock()
-		if registered {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the transfer was never registered")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitXetTransferRegistered(t, client)
 	client.failSession(&xetHelperExitError{status: "exit code 7"})
 
 	select {
@@ -1044,6 +1116,137 @@ func TestXetClientPreStartWriteRejectionKeepsTheHTTPOutcome(t *testing.T) {
 	client.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("transfers left registered = %d, want 0", remaining)
+	}
+}
+
+// A caller cancellation while start_transfer still waits for the control
+// writer is the caller's outcome: no helper-exit error, no session failure for
+// a line that was never sent, and no HTTP fallback.
+func TestXetClientStartWriteCancelBeforeHandoff(t *testing.T) {
+	client := newBareXetClient(t)
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+		stderrSink: newXetRedactedSink(1024, nil),
+	}
+	client.proc = process // set before the client is shared with the goroutine
+	client.started = true // the start gate is not what this test exercises
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errs := make(chan error, 1)
+	go func() {
+		errs <- client.Transfer(ctx, fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	}()
+	// Nobody accepts from writeCh: the cancellation is observed before the
+	// assignment line is handed off.
+	waitXetTransferRegistered(t, client)
+	cancel()
+
+	select {
+	case err := <-errs:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("transfer error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, errXetPreStart) {
+			t.Fatalf("transfer error = %v, must not authorize the HTTP fallback", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Transfer did not return after the cancellation")
+	}
+	if err := client.recordedSessionFailure(); err != nil {
+		t.Fatalf("session failure = %v, want none for a line that was never sent", err)
+	}
+}
+
+// A caller cancellation after start_transfer was handed to the writer is
+// ambiguous: the assignment is stopped with the bounded cancellation, the unit
+// reports it delivered are checkpointed, and the caller's error is returned
+// instead of a helper-exit error.
+func TestXetClientStartWriteCancelAfterHandoff(t *testing.T) {
+	client := newBareXetClient(t)
+	client.opts.CancelTimeout = 100 * time.Millisecond
+	client.opts.KillTimeout = 100 * time.Millisecond
+	reaped := make(chan struct{})
+	close(reaped)
+	process := &xetHelperProcess{
+		cmd:        &exec.Cmd{}, // no Process: kill is a no-op
+		writeCh:    make(chan xetWriteRequest),
+		stopWrites: make(chan struct{}),
+		waitDone:   reaped,
+		stderrSink: newXetRedactedSink(1024, nil),
+	}
+	accepted := make(chan struct{})
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		var req xetWriteRequest
+		select {
+		case req = <-process.writeCh:
+			close(accepted)
+		case <-process.stopWrites:
+			return
+		}
+		// The assignment is running: one unit is reported before the cancel.
+		client.mu.Lock()
+		var transfer *xetTransferState
+		for _, active := range client.transfers {
+			transfer = active
+		}
+		client.mu.Unlock()
+		if transfer != nil {
+			u := transfer.units[0]
+			start, end := u.Start, u.End
+			client.routeCompletedUnit(xetHelperMessage{Type: "completed_unit", TransferID: transfer.id, Start: &start, End: &end})
+		}
+		<-process.stopWrites
+		req.done <- errors.New("write interrupted by the kill")
+	}()
+	client.proc = process // set before the client is shared with the goroutine
+	client.started = true // the start gate is not what this test exercises
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reported []xetUnit
+	errs := make(chan error, 1)
+	go func() {
+		errs <- client.Transfer(ctx, fakeXetTransferRequest(t), func(u xetUnit) error {
+			reported = append(reported, u)
+			return nil
+		})
+	}()
+	select {
+	case <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake writer never accepted the assignment")
+	}
+	cancel()
+
+	select {
+	case err := <-errs:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("transfer error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, errXetHelperExited) {
+			t.Fatalf("transfer error = %v, the helper outcome masked the cancellation", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Transfer did not return after the cancellation")
+	}
+	if want := []xetUnit{{Start: 0, End: 7}}; !slices.Equal(reported, want) {
+		t.Fatalf("checkpointed units = %v, want the unit reported before the stop %v", reported, want)
+	}
+	client.mu.Lock()
+	remaining := len(client.transfers)
+	client.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("transfers left registered = %d, want 0", remaining)
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake writer did not finish")
 	}
 }
 
@@ -1628,7 +1831,7 @@ func TestXetClientCancelIsBoundedWithABlockedControlWrite(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	err := client.cancelTransfer(transfer, ctx)
+	err := client.cancelTransfer(transfer, ctx, nil)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("cancelTransfer took %s with a blocked control write", elapsed)
 	}
