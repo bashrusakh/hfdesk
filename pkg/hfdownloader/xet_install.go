@@ -207,8 +207,10 @@ func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *Prox
 	}
 	// The helper is a separate process: the proxy policy reaches it through
 	// its private environment only. An unrepresentable policy keeps the HTTP
-	// transport rather than letting the helper take a different route.
-	env, limitation, proxyErr := xetHelperProxyEnv(proxy, os.Environ())
+	// transport rather than letting the helper take a different route, and a
+	// CAS destination whose bypass decision cannot be expressed exactly is
+	// refused per transfer by the route check.
+	policy, limitation, proxyErr := xetHelperProxyPolicyFor(proxy, os.Environ())
 	switch {
 	case proxyErr != nil:
 		downloadLog.Warn("xet helper is not usable with the configured proxy; keeping the HTTP transport",
@@ -223,7 +225,8 @@ func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *Prox
 	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
 		Executable: exe,
-		Env:        env,
+		Env:        policy.env,
+		CASRoute:   policy.routeDiverges,
 	})
 	if err != nil {
 		downloadLog.Warn("xet helper is not usable; keeping the HTTP transport",

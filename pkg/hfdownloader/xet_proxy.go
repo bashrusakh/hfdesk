@@ -30,21 +30,27 @@ package hfdownloader
 // helper through a proxy HFDesk does not use. The ambient branch instead
 // derives Go's effective policy (its scheme-specific proxy URLs and its
 // NO_PROXY interpretation) and writes only that, removing every other
-// spelling. The OS proxy configuration cannot be suppressed per scheme from
-// the environment; it is only guaranteed out of the way when NO_PROXY matches
-// every destination (see the direct-connection note below).
+// spelling. When Go has no effective proxy (neither scheme-specific variable
+// set), the helper is put in the direct mode described below: Go connects
+// directly and never consults the OS proxy configuration, while hyper-util's
+// matcher would fall back to it on Windows and macOS. With an env proxy, the
+// OS configuration can still fill the scheme slot the environment leaves
+// empty; that mixed policy cannot be expressed from the environment (NO_PROXY
+// is global) and remains a documented limit.
 //
 // # Direct connections
 //
-// NoEnvProxy without a proxy URL means "connect directly". Removing the proxy
-// variables is not enough on Windows and macOS: hyper-util's matcher falls back
-// to the OS configuration for every slot the environment leaves empty. The
-// matcher consults its no-proxy list before it selects a proxy for a
-// destination, so the direct mode sets NO_PROXY to a list that matches every
-// possible destination: "*" for host names, and the 0.0.0.0/0 and ::/0
-// networks for IP literals ("*" alone only matches hosts the matcher parses as
-// domain names, not as IP addresses). That guarantees a direct connection even
-// with a system proxy configured, on every platform.
+// "Connect directly" - NoEnvProxy without a proxy URL, or an ambient
+// environment without an effective proxy - is expressed by removing the proxy
+// variables and setting a NO_PROXY list that matches every destination.
+// Removing the proxy variables alone is not enough on Windows and macOS:
+// hyper-util's matcher falls back to the OS configuration for every slot the
+// environment leaves empty. The matcher consults its no-proxy list before it
+// selects a proxy for a destination, so the direct mode sets NO_PROXY to a
+// list that matches every possible destination: "*" for host names, and the
+// 0.0.0.0/0 and ::/0 networks for IP literals ("*" alone only matches hosts
+// the matcher parses as domain names, not as IP addresses). That guarantees a
+// direct connection even with a system proxy configured, on every platform.
 //
 // # NO_PROXY
 //
@@ -59,10 +65,20 @@ package hfdownloader
 // subdomain-only rule, but compares bare IPv6 entries textually where
 // hyper-util parses them, so those are not forwarded either.
 //
+// The unconditional loopback bypass of Go's ambient matcher is the one rule
+// with no exact spelling in hyper-util at all: Go bypasses the literal host
+// "localhost" (case-sensitively) and loopback addresses, while hyper-util's
+// "localhost" domain entry also matches every subdomain and case spelling.
+// The environment alone cannot decide that case, so the CAS destination of a
+// transfer is checked against both matchers (xetHelperCASRouteDiverges) and a
+// destination whose bypass decision would differ keeps that file on HFDesk's
+// HTTP transport.
+//
 // The credentials travel only inside the child environment values.
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -89,8 +105,9 @@ const (
 	// 127.0.0.0/8 and ::1/128 are Go's loopback ranges and
 	// ::ffff:7f00:0/104 is the IPv4-mapped form net.IP.IsLoopback also
 	// accepts. "localhost" is a domain entry, so the helper also bypasses its
-	// subdomains (and every case spelling): RFC 6761 resolves them to loopback
-	// by convention, so a direct connection is closer to Go than proxying.
+	// subdomains (and every case spelling) where Go would proxy; that is the
+	// one divergence the list cannot exclude, so it is checked per CAS
+	// destination instead (xetHelperCASRouteDiverges).
 	xetHelperLoopbackNoProxy = "localhost,127.0.0.0/8,::1/128,::ffff:7f00:0/104"
 
 	// xetHelperNoBypassNoProxy is a non-empty NO_PROXY value that matches no
@@ -101,6 +118,17 @@ const (
 	// non-empty list keeps the OS configuration out of the matcher.
 	xetHelperNoBypassNoProxy = "/"
 )
+
+// xetHelperProxyPolicy is the helper environment of one run plus the
+// per-destination check that the environment alone cannot carry.
+type xetHelperProxyPolicy struct {
+	// env is the complete environment of the helper process.
+	env []string
+	// routeDiverges reports whether the helper's proxy matcher and HFDesk's
+	// own would make a different bypass decision for the destination of a CAS
+	// endpoint URL. It is nil when the two agree for every destination.
+	routeDiverges func(casURL string) bool
+}
 
 // xetHelperProxyEnv builds the complete environment for one helper process
 // from a copy of the parent environment and the explicit proxy policy.
@@ -113,7 +141,8 @@ const (
 //
 //   - a nil ProxyConfig, or one without a URL and without NoEnvProxy, keeps
 //     the ambient policy: the environment is translated into what Go's
-//     http.ProxyFromEnvironment derives from it (see xetHelperAmbientProxyEnv);
+//     http.ProxyFromEnvironment derives from it (see
+//     xetHelperAmbientProxyPolicy);
 //   - without a proxy URL and with NoEnvProxy, the helper is forced to connect
 //     directly: every ambient proxy variable is removed and NO_PROXY is set to
 //     a list that matches every destination, so an OS-configured proxy cannot
@@ -130,34 +159,43 @@ const (
 // policy: the caller must then keep the HTTP transport instead of letting the
 // helper take a different route. A non-nil error is a proxy configuration
 // failure whose message is already stripped of the URL and the credentials.
-func xetHelperProxyEnv(proxy *ProxyConfig, parent []string) (env []string, limitation string, err error) {
+func xetHelperProxyEnv(proxy *ProxyConfig, parent []string) ([]string, string, error) {
+	policy, limitation, err := xetHelperProxyPolicyFor(proxy, parent)
+	return policy.env, limitation, err
+}
+
+// xetHelperProxyPolicyFor is the single implementation behind
+// xetHelperProxyEnv: it maps the policy onto the helper environment and, where
+// the environment cannot express a rule exactly, onto a destination check the
+// transfer applies before the helper starts.
+func xetHelperProxyPolicyFor(proxy *ProxyConfig, parent []string) (xetHelperProxyPolicy, string, error) {
 	if proxy == nil || (proxy.URL == "" && !proxy.NoEnvProxy) {
-		return xetHelperAmbientProxyEnv(parent)
+		return xetHelperAmbientProxyPolicy(parent)
 	}
 	if proxy.URL == "" {
 		// Explicit direct connection: no ambient proxy, and no OS proxy
 		// either (the no-proxy list matches every destination).
-		env = stripXetProxyEnv(append([]string(nil), parent...))
-		return append(env, "NO_PROXY="+xetHelperDirectNoProxy), "", nil
+		env := stripXetProxyEnv(append([]string(nil), parent...))
+		return xetHelperProxyPolicy{env: append(env, "NO_PROXY="+xetHelperDirectNoProxy)}, "", nil
 	}
 
 	proxyURL, err := proxy.GetProxyURL()
 	if err != nil {
-		return nil, "", err
+		return xetHelperProxyPolicy{}, "", err
 	}
 	scheme := strings.ToLower(proxyURL.Scheme)
 	if !xetHelperProxySchemeSupported(scheme) {
-		return nil, xetProxyLimitationScheme, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationScheme, nil
 	}
 	if proxy.InsecureSkipVerify {
-		return nil, xetProxyLimitationTLS, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationTLS, nil
 	}
 	// hyper-util ignores every proxy variable when REQUEST_METHOD marks a
 	// CGI process, so the helper would silently connect directly. The helper
 	// never serves CGI requests, but the variable is inherited context, and
 	// an explicit policy must not be dropped without a warning.
 	if hasEnv(parent, "REQUEST_METHOD") {
-		return nil, xetProxyLimitationCGI, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationCGI, nil
 	}
 	if scheme == "socks5" {
 		// HFDesk's SOCKS5 dialer always sends the destination host name to the
@@ -167,7 +205,7 @@ func xetHelperProxyEnv(proxy *ProxyConfig, parent []string) (env []string, limit
 		proxyURL.Scheme = "socks5h"
 	}
 
-	env = stripXetProxyEnv(append([]string(nil), parent...))
+	env := stripXetProxyEnv(append([]string(nil), parent...))
 	proxyValue := proxyURL.String()
 	env = append(env, "HTTP_PROXY="+proxyValue, "HTTPS_PROXY="+proxyValue)
 	noProxy := proxy.NoProxy
@@ -178,36 +216,38 @@ func xetHelperProxyEnv(proxy *ProxyConfig, parent []string) (env []string, limit
 	}
 	translated, ok := translateXetNoProxy(noProxy, xetNoProxyHFDesk)
 	if !ok {
-		return nil, xetProxyLimitationNoProxy, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationNoProxy, nil
 	}
 	if translated == "" {
 		translated = xetHelperNoBypassNoProxy
 	}
 	env = append(env, "NO_PROXY="+translated)
-	return env, "", nil
+	return xetHelperProxyPolicy{env: env}, "", nil
 }
 
-// xetHelperAmbientProxyEnv translates the ambient proxy environment into the
-// policy Go's http.ProxyFromEnvironment derives from it, which is the policy
-// HFDesk's own client follows when no explicit ProxyConfig is given.
+// xetHelperAmbientProxyPolicy translates the ambient proxy environment into
+// the policy Go's http.ProxyFromEnvironment derives from it, which is the
+// policy HFDesk's own client follows when no explicit ProxyConfig is given.
 //
 // Only the canonical uppercase HTTP_PROXY and HTTPS_PROXY survive (Go ignores
-// ALL_PROXY, hyper-util would not), and NO_PROXY is translated to the helper's
-// matching rules plus the loopback bypass Go applies unconditionally. When Go
-// has no effective proxy the proxy variables are still removed, so an
-// ALL_PROXY the helper would honor cannot leak through, but NO_PROXY is left
-// out: it has no effect without a proxy.
-func xetHelperAmbientProxyEnv(parent []string) ([]string, string, error) {
+// ALL_PROXY, hyper-util would not). When Go has no effective proxy, every proxy
+// variable is removed and NO_PROXY is set to a list that matches every
+// destination: Go connects directly and never consults the OS proxy
+// configuration, while hyper-util's matcher would fall back to it on Windows
+// and macOS for every empty slot. With a proxy, NO_PROXY is the translated
+// ambient list plus Go's unconditional loopback bypass, and routeDiverges
+// covers the loopback case the helper's matcher cannot spell exactly.
+func xetHelperAmbientProxyPolicy(parent []string) (xetHelperProxyPolicy, string, error) {
 	httpProxy, httpOK := xetAmbientProxyValue(firstEnvValue(parent, "HTTP_PROXY", "http_proxy"))
 	httpsProxy, httpsOK := xetAmbientProxyValue(firstEnvValue(parent, "HTTPS_PROXY", "https_proxy"))
 	if !httpOK || !httpsOK {
-		return nil, xetProxyLimitationScheme, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationScheme, nil
 	}
 	// Go's client still uses HTTPS_PROXY in a CGI process (and refuses
 	// HTTP_PROXY); hyper-util ignores everything there. Any effective proxy is
 	// therefore unrepresentable.
 	if hasEnv(parent, "REQUEST_METHOD") && (httpProxy != "" || httpsProxy != "") {
-		return nil, xetProxyLimitationCGI, nil
+		return xetHelperProxyPolicy{}, xetProxyLimitationCGI, nil
 	}
 
 	env := stripXetProxyEnv(append([]string(nil), parent...))
@@ -217,14 +257,41 @@ func xetHelperAmbientProxyEnv(parent []string) ([]string, string, error) {
 	if httpsProxy != "" {
 		env = append(env, "HTTPS_PROXY="+httpsProxy)
 	}
-	if httpProxy != "" || httpsProxy != "" {
-		translated, ok := translateXetNoProxy(firstEnvValue(parent, "NO_PROXY", "no_proxy"), xetNoProxyGo)
-		if !ok {
-			return nil, xetProxyLimitationNoProxy, nil
-		}
-		env = append(env, "NO_PROXY="+joinXetNoProxy(translated, xetHelperLoopbackNoProxy))
+	if httpProxy == "" && httpsProxy == "" {
+		// Go has no effective proxy: it connects directly, whatever the OS
+		// configuration says. The direct marker keeps hyper-util's system
+		// proxy fallback out of the matcher.
+		return xetHelperProxyPolicy{env: append(env, "NO_PROXY="+xetHelperDirectNoProxy)}, "", nil
 	}
-	return env, "", nil
+	goNoProxy := firstEnvValue(parent, "NO_PROXY", "no_proxy")
+	translated, ok := translateXetNoProxy(goNoProxy, xetNoProxyGo)
+	if !ok {
+		return xetHelperProxyPolicy{}, xetProxyLimitationNoProxy, nil
+	}
+	helperNoProxy := joinXetNoProxy(translated, xetHelperLoopbackNoProxy)
+	env = append(env, "NO_PROXY="+helperNoProxy)
+	// The direct expansion matches every destination in both matchers, so a
+	// wildcard list can never diverge.
+	if translated == xetHelperDirectNoProxy {
+		return xetHelperProxyPolicy{env: env}, "", nil
+	}
+	return xetHelperProxyPolicy{
+		env: env,
+		routeDiverges: func(casURL string) bool {
+			u, err := url.Parse(casURL)
+			if err != nil {
+				return false
+			}
+			// Go consults its bypass list only when a proxy applies to the
+			// destination's scheme; without one the route is direct whatever
+			// the lists say (the OS proxy of the empty slot is the documented
+			// mixed-scheme limit).
+			if (u.Scheme == "https" && httpsProxy == "") || (u.Scheme == "http" && httpProxy == "") {
+				return false
+			}
+			return xetHelperCASRouteDiverges(u, goNoProxy, helperNoProxy)
+		},
+	}, "", nil
 }
 
 // xetAmbientProxyValue normalizes one ambient proxy value the way Go's
@@ -418,6 +485,230 @@ func joinXetNoProxy(parts ...string) string {
 		}
 	}
 	return strings.Join(kept, ",")
+}
+
+// xetHelperCASRouteDiverges reports whether the helper's proxy matcher and
+// Go's would make a different bypass decision for the destination of u.
+//
+// The helper dials the CAS endpoint of a transfer, so that endpoint is the
+// destination whose route must agree with HFDesk's own policy. Both matchers
+// are modeled from the pinned sources: xetGoBypassesURL after Go's httpproxy
+// (the vendored golang.org/x/net/http/httpproxy of the pinned toolchain), and
+// xetHelperNoProxyBypasses after hyper-util 0.1.22's NoProxy::contains. A
+// non-network endpoint (local://) has no destination to compare.
+//
+// A non-ASCII destination host is reported as divergent: Go converts it with
+// IDNA before matching while hyper-util compares the raw bytes, so the two
+// decisions cannot be proven equal (the conversion would also need a module
+// outside this package). Keeping the file on HTTP is the safe bound.
+func xetHelperCASRouteDiverges(u *url.URL, goNoProxy, helperNoProxy string) bool {
+	if u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if !isASCIIHost(u.Hostname()) {
+		return true
+	}
+	return xetGoBypassesURL(u, goNoProxy) != xetHelperNoProxyBypasses(u.Hostname(), helperNoProxy)
+}
+
+// xetGoBypassesURL mirrors useProxy of Go's httpproxy for one destination URL:
+// the unconditional "localhost"/loopback bypass followed by the NO_PROXY
+// matchers. It models the bypass decision only, not whether a proxy applies to
+// the scheme (Go consults useProxy only when one does). The host and the
+// entries are ASCII: Go's IDNA conversion of anything else is not modeled here
+// (xetHelperCASRouteDiverges refuses such a destination).
+func xetGoBypassesURL(u *url.URL, noProxy string) bool {
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	var ip net.IP
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip = net.IP(addr.AsSlice())
+		if ip.IsLoopback() {
+			return true
+		}
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	port := u.Port()
+	if port == "" {
+		port = xetDefaultProxyPort(u.Scheme)
+	}
+	for _, entry := range strings.Split(noProxy, ",") {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if entry == "" {
+			continue
+		}
+		if entry == "*" {
+			return true
+		}
+		if _, network, err := net.ParseCIDR(entry); err == nil {
+			if ip != nil && network.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		entryHost, entryPort, err := net.SplitHostPort(entry)
+		if err == nil {
+			if entryHost == "" {
+				continue
+			}
+			if entryHost[0] == '[' && entryHost[len(entryHost)-1] == ']' {
+				entryHost = entryHost[1 : len(entryHost)-1]
+			}
+		} else {
+			entryHost = entry
+		}
+		if entryIP := net.ParseIP(entryHost); entryIP != nil {
+			if ip != nil && entryIP.Equal(ip) && (entryPort == "" || entryPort == port) {
+				return true
+			}
+			continue
+		}
+		if entryHost == "" {
+			continue
+		}
+		if strings.HasPrefix(entryHost, "*.") {
+			entryHost = entryHost[1:]
+		}
+		matchHost := false
+		if entryHost[0] != '.' {
+			matchHost = true
+			entryHost = "." + entryHost
+		}
+		if ip != nil {
+			// A domain entry never matches an IP-literal destination.
+			continue
+		}
+		if (strings.HasSuffix(host, entryHost) || (matchHost && host == entryHost[1:])) &&
+			(entryPort == "" || entryPort == port) {
+			return true
+		}
+	}
+	return false
+}
+
+// xetDefaultProxyPort is the port Go's canonicalAddr assumes for a destination
+// URL without one.
+func xetDefaultProxyPort(scheme string) string {
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	case "socks5":
+		return "1080"
+	}
+	return ""
+}
+
+// xetHelperNoProxyBypasses mirrors NoProxy::contains of hyper-util 0.1.22:
+// entries parse as an IP network, an IP address or a domain, and a host that
+// parses as an IP address is matched only against the IP entries while a
+// domain host is matched only against the domain entries. host is the URI host
+// (IPv6 may carry brackets); a port is not part of it, like the real matcher.
+func xetHelperNoProxyBypasses(host, noProxy string) bool {
+	if trimmed, ok := strings.CutPrefix(host, "["); ok {
+		if inner, ok := strings.CutSuffix(trimmed, "]"); ok {
+			host = inner
+		}
+	}
+	if ip, ok := xetParseRustIP(host); ok {
+		for _, entry := range strings.Split(noProxy, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if network, err := netip.ParsePrefix(entry); err == nil {
+				if xetIPNetContains(network, ip) {
+					return true
+				}
+				continue
+			}
+			if entryIP, ok := xetParseRustIP(entry); ok && entryIP == ip {
+				return true
+			}
+		}
+		return false
+	}
+	for _, entry := range strings.Split(noProxy, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(entry); err == nil {
+			continue
+		}
+		if _, ok := xetParseRustIP(entry); ok {
+			continue
+		}
+		if xetHelperDomainMatches(entry, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// xetParseRustIP parses an address like Rust's IpAddr::from_str: no zone.
+func xetParseRustIP(s string) (netip.Addr, bool) {
+	if strings.Contains(s, "%") {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(s)
+	return addr, err == nil
+}
+
+// xetIPNetContains mirrors ipnet's IpNet::contains(IpAddr): a network matches
+// only addresses of the same family, and an IPv4-mapped IPv6 address is IPv6.
+func xetIPNetContains(network netip.Prefix, addr netip.Addr) bool {
+	if network.Addr().Is4() != addr.Is4() {
+		return false
+	}
+	return network.Contains(addr)
+}
+
+// xetHelperDomainMatches mirrors DomainMatcher::contains: an entry matches the
+// host itself and every subdomain, case-insensitively (ASCII only, like Rust's
+// eq_ignore_ascii_case), with or without a leading dot; "*" matches every
+// domain host.
+func xetHelperDomainMatches(entry, host string) bool {
+	if xetASCIIEqualFold(entry, host) {
+		return true
+	}
+	if trimmed, ok := strings.CutPrefix(entry, "."); ok && xetASCIIEqualFold(trimmed, host) {
+		return true
+	}
+	if len(host) >= len(entry) && xetASCIIEqualFold(host[len(host)-len(entry):], entry) {
+		if strings.HasPrefix(entry, ".") {
+			return true
+		}
+		if len(host) > len(entry) && host[len(host)-len(entry)-1] == '.' {
+			return true
+		}
+		return false
+	}
+	return entry == "*"
+}
+
+// xetASCIIEqualFold is Rust's eq_ignore_ascii_case over strings: only ASCII
+// letters fold, every other byte compares exactly.
+func xetASCIIEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // isASCIIHost reports whether every byte of host is ASCII. Entries that are

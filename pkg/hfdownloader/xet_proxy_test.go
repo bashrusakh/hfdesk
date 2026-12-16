@@ -11,11 +11,14 @@ package hfdownloader
 
 import (
 	"context"
+	"errors"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 // hasExactEnv reports whether the environment contains this exact variable
@@ -78,28 +81,42 @@ func TestXetHelperProxyEnvAmbientPolicy(t *testing.T) {
 	}
 }
 
-// ALL_PROXY alone routes nothing in Go's client, so it must not reach the
-// helper either: hyper-util would use it for both schemes.
-func TestXetHelperProxyEnvAmbientALLProxyIsNotForwarded(t *testing.T) {
-	for _, allProxy := range []string{"ALL_PROXY", "all_proxy"} {
-		parent := []string{"PATH=/usr/bin", allProxy + "=socks5://ambient-all.example:1080"}
-		env, limitation, err := xetHelperProxyEnv(nil, parent)
-		if err != nil || limitation != "" {
-			t.Fatalf("%s: limitation = %q, err = %v; want a representable policy", allProxy, limitation, err)
-		}
-		for _, name := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
-			if hasExactEnv(env, name) {
-				t.Errorf("%s: %s reached the helper, want %q", allProxy, name, envValue(env, name))
+// An ambient environment without an effective proxy is the direct mode: Go
+// connects directly and never consults the OS proxy configuration, so every
+// proxy variable (ALL_PROXY, which Go ignores, included) is removed and
+// NO_PROXY is set to a list that matches every destination - otherwise
+// hyper-util would fall back to the OS proxy on macOS and Windows.
+func TestXetHelperProxyEnvAmbientNoEffectiveProxyIsDirect(t *testing.T) {
+	cases := map[string][]string{
+		"ALL_PROXY alone routes nothing in Go": {"ALL_PROXY=socks5://ambient-all.example:1080"},
+		"lowercase all_proxy alone":            {"all_proxy=socks5://ambient-all.example:1080"},
+		"NO_PROXY without a proxy":             {"NO_PROXY=ambient.example", "no_proxy=lower.example"},
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			parent := append([]string{"PATH=/usr/bin"}, extra...)
+			env, limitation, err := xetHelperProxyEnv(nil, parent)
+			if err != nil || limitation != "" {
+				t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
 			}
-		}
-		if got := envValue(env, "PATH"); got != "/usr/bin" {
-			t.Errorf("%s: PATH = %q, want the unrelated variable preserved", allProxy, got)
-		}
+			for _, name := range []string{"ALL_PROXY", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "no_proxy"} {
+				if hasExactEnv(env, name) {
+					t.Errorf("%s reached the helper, want %q", name, envValue(env, name))
+				}
+			}
+			if got := envValue(env, "NO_PROXY"); got != xetHelperDirectNoProxy {
+				t.Errorf("NO_PROXY = %q, want the every-destination list %q", got, xetHelperDirectNoProxy)
+			}
+			if got := envValue(env, "PATH"); got != "/usr/bin" {
+				t.Errorf("PATH = %q, want the unrelated variable preserved", got)
+			}
+		})
 	}
 }
 
 // A scheme-specific proxy overrides ALL_PROXY in both clients: the explicit
-// HTTPS_PROXY is kept (canonicalized) and ALL_PROXY is not forwarded.
+// HTTPS_PROXY is kept (canonicalized) and ALL_PROXY is not forwarded. The
+// loopback bypass is still added, since a proxy is in effect.
 func TestXetHelperProxyEnvAmbientSchemeProxyWins(t *testing.T) {
 	parent := []string{
 		"https_proxy=http://ambient-https.example:2222",
@@ -114,6 +131,9 @@ func TestXetHelperProxyEnvAmbientSchemeProxyWins(t *testing.T) {
 	}
 	if hasEnv(env, "ALL_PROXY") || hasEnv(env, "HTTP_PROXY") {
 		t.Errorf("ALL_PROXY or HTTP_PROXY reached the helper: %q", env)
+	}
+	if got := envValue(env, "NO_PROXY"); got != xetHelperLoopbackNoProxy {
+		t.Errorf("NO_PROXY = %q, want the loopback bypass %q", got, xetHelperLoopbackNoProxy)
 	}
 }
 
@@ -143,6 +163,210 @@ func TestXetHelperProxyEnvAmbientNoProxyWildcard(t *testing.T) {
 	want := xetHelperDirectNoProxy + "," + xetHelperLoopbackNoProxy
 	if got := envValue(env, "NO_PROXY"); got != want {
 		t.Errorf("NO_PROXY = %q, want %q", got, want)
+	}
+}
+
+// Go bypasses the literal host "localhost" (case-sensitively) and loopback
+// addresses, while hyper-util's "localhost" domain entry matches subdomains and
+// any case. The environment cannot express that difference, so the policy
+// carries a per-destination check instead: it reports exactly the destinations
+// whose bypass decision differs.
+func TestXetHelperProxyPolicyCASRoute(t *testing.T) {
+	proxy := []string{"HTTPS_PROXY=http://proxy.example:3128"}
+	withNoProxy := func(noProxy string) []string {
+		return []string{"HTTPS_PROXY=http://proxy.example:3128", "NO_PROXY=" + noProxy}
+	}
+	cases := []struct {
+		name   string
+		parent []string
+		casURL string
+		want   bool
+	}{
+		{"exact localhost agrees", proxy, "https://localhost:8443/cas", false},
+		{"loopback address agrees", proxy, "https://127.0.0.1:8443/cas", false},
+		{"loopback network agrees", proxy, "https://127.9.9.9:8443/cas", false},
+		{"ipv6 loopback agrees", proxy, "https://[::1]:8443/cas", false},
+		{"mapped loopback agrees", proxy, "https://[::ffff:127.0.0.1]:8443/cas", false},
+		{"localhost subdomain diverges", proxy, "https://cas.localhost:8443/cas", true},
+		{"localhost case variant diverges", proxy, "https://LOCALHOST:8443/cas", true},
+		{"localhost subdomain case variant diverges", proxy, "https://CAS.LocalHost/cas", true},
+		{"listed subdomain agrees", withNoProxy("cas.localhost"), "https://cas.localhost:8443/cas", false},
+		{"listed localhost agrees", withNoProxy("localhost"), "https://cas.localhost:8443/cas", false},
+		{"ordinary host agrees", proxy, "https://cas.example.com/cas", false},
+		{"listed ordinary host agrees", withNoProxy("example.com"), "https://cas.example.com/cas", false},
+		// Go folds a mapped address into a v4 network, ipnet does not.
+		{"mapped address against a v4 network diverges", withNoProxy("10.0.0.0/8"), "https://[::ffff:10.1.2.3]:8443/cas", true},
+		// Without a proxy for the destination's scheme Go is direct whatever
+		// the bypass list says, so there is no route to compare.
+		{"scheme without a proxy has no route to compare", proxy, "http://cas.localhost:8443/cas", false},
+		{"local endpoint has no destination", proxy, "local:///var/cache/cas", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, limitation, err := xetHelperProxyPolicyFor(nil, tc.parent)
+			if err != nil || limitation != "" {
+				t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+			}
+			if policy.routeDiverges == nil {
+				t.Fatal("the policy carries no destination check")
+			}
+			if got := policy.routeDiverges(tc.casURL); got != tc.want {
+				t.Errorf("routeDiverges(%q) = %v, want %v", tc.casURL, got, tc.want)
+			}
+		})
+	}
+	// A direct policy matches every destination in both matchers, so it needs
+	// no check at all.
+	for _, parent := range [][]string{
+		{"ALL_PROXY=http://ambient-all.example:3333"},
+		{"PATH=/usr/bin"},
+	} {
+		policy, limitation, err := xetHelperProxyPolicyFor(nil, parent)
+		if err != nil || limitation != "" {
+			t.Fatalf("parent %q: limitation = %q, err = %v; want a direct policy", parent, limitation, err)
+		}
+		if policy.routeDiverges != nil {
+			t.Errorf("parent %q: the direct policy carries a destination check", parent)
+		}
+	}
+}
+
+// The two matcher models are pinned to their sources - Go's httpproxy and
+// hyper-util 0.1.22's NoProxy::contains - including the cases where they
+// disagree. urlHost is the destination host as a URL spells it (IPv6 in
+// brackets).
+func TestXetProxyMatcherModels(t *testing.T) {
+	cases := []struct {
+		name         string
+		urlHost      string
+		noProxy      string
+		goBypass     bool
+		helperBypass bool
+	}{
+		// Go bypasses exact "localhost" unconditionally; the helper only does
+		// through the entry the policy appends.
+		{"exact localhost without a bypass list", "localhost", "", true, false},
+		{"exact localhost with the loopback entry", "localhost", "localhost", true, true},
+		{"a localhost entry matches any case in both", "LOCALHOST", "localhost", true, true},
+		{"a localhost entry matches subdomains in both", "cas.localhost", "localhost", true, true},
+		{"loopback address with the loopback entry", "127.0.0.1", xetHelperLoopbackNoProxy, true, true},
+		{"loopback network with the loopback entry", "127.9.9.9", xetHelperLoopbackNoProxy, true, true},
+		{"ipv6 loopback with the loopback entry", "[::1]", xetHelperLoopbackNoProxy, true, true},
+		{"mapped loopback with the loopback entry", "[::ffff:127.0.0.1]", xetHelperLoopbackNoProxy, true, true},
+		{"ordinary domain", "example.com", "", false, false},
+		{"domain entry matches apex and subdomain", "sub.example.com", "example.com", true, true},
+		{"leading dot matches subdomains only in Go", "example.com", ".example.com", false, true},
+		{"ip network", "10.1.2.3", "10.0.0.0/8", true, true},
+		{"ipv6 network", "[::1]", "::1/128", true, true},
+		{"Go folds a mapped host into a v4 network", "[::ffff:10.1.2.3]", "10.0.0.0/8", true, false},
+		{"a mapped v6 network is a v4 network in Go", "[::ffff:10.1.2.3]", "::ffff:10.0.0.0/104", true, true},
+		{"wildcard matches a domain", "example.com", "*", true, true},
+		{"wildcard matches an IP address only in Go", "10.1.2.3", "*", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse("https://" + tc.urlHost + "/cas")
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.urlHost, err)
+			}
+			if got := xetGoBypassesURL(u, tc.noProxy); got != tc.goBypass {
+				t.Errorf("Go matcher = %v, want %v", got, tc.goBypass)
+			}
+			if got := xetHelperNoProxyBypasses(u.Hostname(), tc.noProxy); got != tc.helperBypass {
+				t.Errorf("helper matcher = %v, want %v", got, tc.helperBypass)
+			}
+		})
+	}
+}
+
+// The CAS route check refuses a divergent destination before the helper starts,
+// with the standard pre-start outcome (so the file keeps the HTTP transport) and
+// a fixed phrase that names no host or credential. An agreeing destination is
+// not refused: the start is attempted normally.
+func TestXetHelperClientRefusesDivergentCASRoute(t *testing.T) {
+	rawLog := installRawLogger(t)
+	policy, limitation, err := xetHelperProxyPolicyFor(nil, []string{
+		"HTTPS_PROXY=http://" + proxyFixtureUser + ":" + proxyFixturePass + "@proxy.example:3128",
+	})
+	if err != nil || limitation != "" {
+		t.Fatalf("limitation = %q, err = %v; want a representable policy", limitation, err)
+	}
+	client, err := newXetHelperClient(xetHelperClientOptions{
+		// The check runs before the executable is inspected; this path never
+		// exists.
+		Executable: "/nonexistent/hfdesk-xet",
+		CASRoute:   policy.routeDiverges,
+	})
+	if err != nil {
+		t.Fatalf("newXetHelperClient: %v", err)
+	}
+	cases := []struct {
+		casURL string
+		want   string
+	}{
+		{"https://cas.localhost:8443/cas", errXetProxyRoute.Error()},
+		{"https://cas.example.com/cas", "xet helper is unavailable"},
+	}
+	for _, tc := range cases {
+		req := fakeXetTransferRequest(t)
+		req.Auth = xetAuthDescriptor{casURL: tc.casURL, token: fakeXetToken, expiresAt: time.Now().Add(time.Hour).Unix()}
+		err := client.Transfer(context.Background(), req, func(xetUnit) error { return nil })
+		if !errors.Is(err, errXetPreStart) {
+			t.Fatalf("%s: Transfer = %v, want the pre-start outcome", tc.casURL, err)
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Transfer = %v, want %q", tc.casURL, err, tc.want)
+		}
+		for _, secret := range []string{"cas.localhost", "cas.example.com", fakeXetToken, proxyFixturePass} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: the error carries %q: %v", tc.casURL, secret, err)
+			}
+		}
+	}
+	logged := rawLog.String()
+	if !strings.Contains(logged, "different proxy route") {
+		t.Errorf("the route divergence was not logged: %s", logged)
+	}
+	for _, secret := range []string{"cas.localhost", fakeXetToken, proxyFixturePass} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the log carries %q: %s", secret, logged)
+		}
+	}
+}
+
+// The installed transport carries the route check from the ambient proxy
+// policy: with an env proxy and no bypass list, a CAS host the helper would
+// bypass more broadly than Go is refused, an ordinary one is not.
+func TestInstalledXetTransportCarriesTheCASRouteCheck(t *testing.T) {
+	withEmbeddedXetFiles(t, fstest.MapFS{})
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
+	dir := t.TempDir()
+	installFakeXetHelper(t, dir, "success")
+
+	tr := newInstalledXetTransport(context.Background(), dir, nil)
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	client, ok := tr.driver.(*xetHelperClient)
+	if !ok {
+		_ = tr.close()
+		t.Fatalf("driver = %T, want the helper client", tr.driver)
+	}
+	if client.opts.CASRoute == nil {
+		_ = tr.close()
+		t.Fatal("the transport carries no CAS route check")
+	}
+	if !client.opts.CASRoute("https://cas.localhost:8443/cas") {
+		t.Error("a localhost subdomain was not reported as divergent")
+	}
+	if client.opts.CASRoute("https://cas.example.com/cas") {
+		t.Error("an ordinary host was reported as divergent")
+	}
+	if err := tr.close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 }
 
