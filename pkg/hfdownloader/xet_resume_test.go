@@ -437,6 +437,83 @@ func TestXetCheckpointCrashAfterWriteBeforeCheckpoint(t *testing.T) {
 	assertExactFile(t, staging, full)
 }
 
+// A record rename is a directory operation: the payload sync and the record
+// file sync alone do not persist the new name, so a checkpoint must sync the
+// containing directory after the rename before it acknowledges the unit.
+func TestXetCheckpointSyncsRecordDirectoryAfterRename(t *testing.T) {
+	const size = 4096
+	full := rangedTestPayload(size)
+	staging := newXetCheckpointTestPair(t)
+	c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 2)
+
+	var events []string
+	oldRename := renameStagingClaimRecord
+	renameStagingClaimRecord = func(oldpath, newpath string) error {
+		events = append(events, "rename-record")
+		return oldRename(oldpath, newpath)
+	}
+	t.Cleanup(func() { renameStagingClaimRecord = oldRename })
+	oldDirSync := syncStagingClaimDir
+	syncStagingClaimDir = func(dir string) error {
+		events = append(events, "sync-dir:"+dir)
+		return oldDirSync(dir)
+	}
+	t.Cleanup(func() { syncStagingClaimDir = oldDirSync })
+
+	if err := c.run(context.Background(), &fakeXetDriver{payload: full}, xetTestDescriptor(size)); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	dir := filepath.Dir(staging + ".meta")
+	want := []string{"rename-record", "sync-dir:" + dir, "rename-record", "sync-dir:" + dir}
+	if !slices.Equal(events, want) {
+		t.Fatalf("checkpoint events = %v, want %v: every acknowledged unit syncs the record directory after its rename", events, want)
+	}
+	if done := doneXetUnits(readXetRecord(t, staging).XetUnits); len(done) != 2 {
+		t.Fatalf("durable units = %v, want both units acknowledged", done)
+	}
+}
+
+// A checkpoint is acknowledged only when the renamed record's directory entry
+// is durable: a directory-sync failure fails the unit commit, the driver's
+// report is refused, and the run's durable coverage stays unchanged.
+func TestXetCheckpointDoesNotAcknowledgeUnitOnDirectorySyncFailure(t *testing.T) {
+	const size = 4096
+	full := rangedTestPayload(size)
+	staging := newXetCheckpointTestPair(t)
+	c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 2)
+
+	var events []string
+	oldRename := renameStagingClaimRecord
+	renameStagingClaimRecord = func(oldpath, newpath string) error {
+		events = append(events, "rename-record")
+		return oldRename(oldpath, newpath)
+	}
+	t.Cleanup(func() { renameStagingClaimRecord = oldRename })
+	injected := errors.New("injected directory sync failure")
+	oldDirSync := syncStagingClaimDir
+	syncStagingClaimDir = func(dir string) error {
+		events = append(events, "sync-dir:"+dir)
+		return injected
+	}
+	t.Cleanup(func() { syncStagingClaimDir = oldDirSync })
+
+	driver := &fakeXetDriver{payload: full}
+	err := c.run(context.Background(), driver, xetTestDescriptor(size))
+	if !errors.Is(err, injected) {
+		t.Fatalf("run error = %v, want the injected directory sync failure", err)
+	}
+	if len(driver.reports) != 0 {
+		t.Fatalf("driver reports = %v, want none: a unit is acknowledged only after the directory sync", driver.reports)
+	}
+	if committed := c.committed(); committed != 0 {
+		t.Fatalf("durable coverage after the failed directory sync = %d, want 0", committed)
+	}
+	dir := filepath.Dir(staging + ".meta")
+	if want := []string{"rename-record", "sync-dir:" + dir}; !slices.Equal(events, want) {
+		t.Fatalf("checkpoint events = %v, want %v", events, want)
+	}
+}
+
 func TestXetCheckpointRejectsInvalidUnitReports(t *testing.T) {
 	const size = 1000
 	tests := []struct {

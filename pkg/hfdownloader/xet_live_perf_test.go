@@ -18,6 +18,10 @@
 //	HF_XET_HELPER=$PWD/cmd/hfdesk-xet/target/release/hfdesk-xet \
 //	  go test -tags xet_live -run TestDownloadTransportPerfLive ./pkg/hfdownloader -count=1 -v -timeout 30m
 //
+// Prerequisite: a direct connection. HTTP_PROXY, HTTPS_PROXY and ALL_PROXY
+// must be unset (any case): the helper is never started under an active proxy
+// policy.
+//
 // The numbers are single-host evidence, not a benchmark: six transfers of one
 // ~8 MiB file cannot separate transport cost from Hub/CDN network variance.
 
@@ -416,11 +420,12 @@ func TestDownloadTransportPerfLive(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live transport performance test is skipped in short mode")
 	}
+	proxy := liveXetDirectProxy(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	job := Job{Repo: perfRepo, Revision: perfCommit, StrictFiles: true, Filters: []string{perfFile}}
-	plan, err := PlanRepo(ctx, job, Settings{})
+	plan, err := PlanRepo(ctx, job, Settings{Proxy: proxy})
 	if err != nil {
 		t.Fatalf("plan %s@%s: %v", perfRepo, perfCommit, err)
 	}
@@ -437,7 +442,7 @@ func TestDownloadTransportPerfLive(t *testing.T) {
 
 	// The file must really be Xet-backed, or every "Xet" run would silently
 	// measure HTTP and the comparison would be meaningless.
-	httpc, err := BuildHTTPClient(nil)
+	httpc, err := BuildHTTPClient(proxy)
 	if err != nil {
 		t.Fatalf("build the live HTTP client: %v", err)
 	}
@@ -456,6 +461,7 @@ func TestDownloadTransportPerfLive(t *testing.T) {
 	xetCache2 := t.TempDir()
 
 	base := Settings{
+		Proxy:              proxy,
 		Concurrency:        perfConcurrency,
 		MaxActiveDownloads: 1,
 		Verify:             "sha256",

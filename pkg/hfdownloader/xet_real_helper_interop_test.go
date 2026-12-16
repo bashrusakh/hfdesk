@@ -325,16 +325,23 @@ func runXetRealHelperProtocolInterop(t *testing.T, helper string) {
 	if batches, ok := xetBatchUnits(batchedUnits, "t-interop", xetTestFileID, batchedSize, batchedStaging, auth, xetControlMaxLineBytes); !ok || len(batches) < 2 {
 		t.Fatalf("the %d-unit assignment was not split into batches: ok=%v batches=%d", len(batchedUnits), ok, len(batches))
 	}
+	var batchedReported []xetUnit
 	batchedErr := client.Transfer(transferCtx, xetTransferRequest{
 		Descriptor: xetFileDescriptor{fileID: xetTestFileID, size: batchedSize, commit: xetTestCommit},
 		Staging:    batchedStaging,
 		Size:       batchedSize,
 		Units:      batchedUnits,
 		Auth:       auth,
-	}, func(xetUnit) error { return nil })
+	}, func(u xetUnit) error {
+		batchedReported = append(batchedReported, u)
+		return nil
+	})
 	var batchedHelperErr *xetHelperError
 	if !errors.As(batchedErr, &batchedHelperErr) {
 		t.Fatalf("batched transfer error = %v (%T), want a classified helper error: a framing mismatch would mean the two sides disagree on the batched assignment", batchedErr, batchedErr)
+	}
+	if len(batchedReported) != 0 {
+		t.Fatalf("batched reported units = %v, want none from a failed reconstruction", batchedReported)
 	}
 	if errors.Is(batchedErr, errXetHelperProtocol) || batchedHelperErr.fatal || !xetInteropDataPlaneClass(batchedHelperErr.class) {
 		t.Fatalf("batched assignment: class=%q fatal=%v error=%v; want a non-fatal data-plane class", batchedHelperErr.class, batchedHelperErr.fatal, batchedErr)

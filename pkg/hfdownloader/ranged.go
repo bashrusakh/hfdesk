@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,12 @@ var linkStagingClaimRecord = os.Link
 
 // renameStagingClaimRecord installs a staged record over an existing one.
 var renameStagingClaimRecord = os.Rename
+
+// syncStagingClaimDir orders a staging record's directory entry durable: a
+// record file's own sync persists its bytes, never the rename or removal that
+// published its name. It is a variable so durability tests can inject a
+// failure.
+var syncStagingClaimDir = syncClaimDirEntry
 
 const stagingRecordTempSuffix = ".tmp"
 
@@ -612,6 +619,12 @@ func removeStagingArtifactsLocked(staging, metaPath string) {
 	if err := os.Remove(staging); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("warning: cleanup staging file %s: %v", staging, err)
 	}
+	// Persist the retired names: a record resurrected by power loss would be a
+	// stale resume authority over a pair this run already retired. Cleanup is
+	// best-effort and must never fail the job, so a sync failure is only logged.
+	if err := syncStagingClaimDir(filepath.Dir(metaPath)); err != nil {
+		log.Printf("warning: sync staging directory %s after cleanup: %v", filepath.Dir(metaPath), err)
+	}
 }
 
 func readStagingMeta(metaPath string) (*IncompleteMeta, error) {
@@ -628,6 +641,9 @@ func readStagingMeta(metaPath string) (*IncompleteMeta, error) {
 
 // writeStagingMetaFile requires the metadata gate and atomically replaces the
 // record from a fresh sibling inode, never truncating a leftover hard-link alias.
+// The replacement is acknowledged only after the directory entry is durable:
+// the record bytes are synced before the rename, and the containing directory
+// after it, so a power loss cannot revert an acknowledged record.
 func writeStagingMetaFile(metaPath string, meta *IncompleteMeta) error {
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -642,6 +658,9 @@ func writeStagingMetaFile(metaPath string, meta *IncompleteMeta) error {
 			log.Printf("warning: remove staged claim record %s: %v", tmp, rmErr)
 		}
 		return err
+	}
+	if err := syncStagingClaimDir(filepath.Dir(metaPath)); err != nil {
+		return fmt.Errorf("sync staging record directory of %s: %w", metaPath, err)
 	}
 	return nil
 }

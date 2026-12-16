@@ -20,6 +20,10 @@
 //	cargo build --release --locked --offline   # in cmd/hfdesk-xet
 //	HF_XET_HELPER=$PWD/cmd/hfdesk-xet/target/release/hfdesk-xet \
 //	  go test -tags xet_live -run '^TestDownloadXetLiveResumeAfterCancel$' ./pkg/hfdownloader -count=1 -v -timeout 15m
+//
+// Prerequisite: a direct connection. HTTP_PROXY, HTTPS_PROXY and ALL_PROXY
+// must be unset (any case): the helper is never started under an active proxy
+// policy.
 
 package hfdownloader
 
@@ -88,6 +92,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live Xet test is skipped in short mode")
 	}
+	proxy := liveXetDirectProxy(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -98,7 +103,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 		StrictFiles: true,
 		Filters:     []string{liveXetFile},
 	}
-	plan, err := PlanRepo(ctx, job, Settings{})
+	plan, err := PlanRepo(ctx, job, Settings{Proxy: proxy})
 	if err != nil {
 		t.Fatalf("plan %s@%s: %v", liveXetRepo, liveXetCommit, err)
 	}
@@ -126,6 +131,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	cacheDir := t.TempDir()
 	cfg := Settings{
 		CacheDir:           cacheDir,
+		Proxy:              proxy,
 		Concurrency:        2,
 		MaxActiveDownloads: 1,
 		Verify:             "sha256",
@@ -247,7 +253,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	secondTracker := startLiveHelperTracker(t, marker)
 	// The existing injection seam lets the real installed-helper driver be
 	// wrapped for observation without a product change.
-	transport := newInstalledXetTransport(secondCtx, helperDir, nil)
+	transport := newInstalledXetTransport(secondCtx, helperDir, proxy)
 	if transport == nil || transport.driver == nil {
 		t.Fatalf("the real installed helper transport was not created for the second run")
 	}

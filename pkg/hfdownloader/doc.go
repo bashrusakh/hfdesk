@@ -620,6 +620,12 @@ automatically: it is refused with `ErrStagingOwnershipUnproven` and its record
 and payload are preserved for the operator. Already-published blobs, completed
 files and the snapshot/friendly entries are untouched.
 
+A staging record is replaced only durably: its bytes are synced before the
+rename, and the containing directory after it, so an acknowledged checkpoint
+survives power loss, not only a process crash. Windows cannot sync a directory
+entry, so there the ordering ends at the rename. Retiring a record syncs its
+directory best-effort: cleanup never fails a job.
+
 The Xet transport shares that logical staging pair but not its record
 semantics. A Xet record is version 5 with a transport discriminator and
 `xet_units` instead of HTTP ranges; its units are absolute inclusive output

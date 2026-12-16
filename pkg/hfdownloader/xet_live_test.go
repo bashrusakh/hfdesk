@@ -12,6 +12,11 @@
 //	cargo build --release --locked --offline   # in cmd/hfdesk-xet
 //	HF_XET_HELPER=$PWD/cmd/hfdesk-xet/target/release/hfdesk-xet \
 //	  go test -tags xet_live -run TestDownloadXetLivePublicFile ./pkg/hfdownloader -count=1 -v
+//
+// Prerequisite: a direct connection. The helper is never started under an
+// active proxy policy (see xet_proxy.go), so HTTP_PROXY, HTTPS_PROXY and
+// ALL_PROXY must be unset (any case); the tests fail fast with that message
+// instead of losing the helper later.
 
 package hfdownloader
 
@@ -75,6 +80,20 @@ func liveXetHelperPath(t *testing.T) string {
 		t.Fatalf("HF_XET_HELPER %s is not executable", resolved)
 	}
 	return resolved
+}
+
+// liveXetDirectProxy is the proxy policy every live Xet test pins: the helper
+// is never started under an active proxy policy (see xet_proxy.go), so an
+// inherited HTTP_PROXY, HTTPS_PROXY or ALL_PROXY would only surface later as a
+// confusing "helper was not resolved" failure. It fails fast with the
+// actionable prerequisite instead, and returns the explicit direct policy for
+// the Go side so one test never uses two different network paths.
+func liveXetDirectProxy(t *testing.T) *ProxyConfig {
+	t.Helper()
+	if limitation := xetHelperProxyLimitation(nil, os.Environ()); limitation != "" {
+		t.Fatalf("live Xet tests need a direct connection: %s; unset HTTP_PROXY, HTTPS_PROXY and ALL_PROXY (any case) for this run", limitation)
+	}
+	return &ProxyConfig{NoEnvProxy: true}
 }
 
 // installLiveHelper places the real helper under its installed file name in
@@ -403,6 +422,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live Xet test is skipped in short mode")
 	}
+	proxy := liveXetDirectProxy(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -416,7 +436,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 
 	// Derive the expected LFS size and SHA-256 from the Hub tree at runtime;
 	// only the pinned Xet metadata identities are checked against constants.
-	plan, err := PlanRepo(ctx, job, Settings{})
+	plan, err := PlanRepo(ctx, job, Settings{Proxy: proxy})
 	if err != nil {
 		t.Fatalf("plan %s@%s: %v", liveXetRepo, liveXetCommit, err)
 	}
@@ -437,7 +457,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 
 	// The file must really be Xet-backed, or Download would keep the HTTP
 	// transfer and this test would pass without exercising the Xet chain.
-	httpc, err := BuildHTTPClient(nil)
+	httpc, err := BuildHTTPClient(proxy)
 	if err != nil {
 		t.Fatalf("build the live HTTP client: %v", err)
 	}
@@ -459,6 +479,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	cacheDir := t.TempDir()
 	cfg := Settings{
 		CacheDir:           cacheDir,
+		Proxy:              proxy,
 		Concurrency:        2,
 		MaxActiveDownloads: 1,
 		Verify:             "sha256",
@@ -487,7 +508,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	// The transport is built here, from the same selection Download would use,
 	// so this test owns the run's helper process and can check its
 	// process-completion signal the moment Download returns.
-	tr := newInstalledXetTransport(ctx, helperDir, nil)
+	tr := newInstalledXetTransport(ctx, helperDir, proxy)
 	if tr == nil {
 		t.Fatal("the installed helper was not resolved")
 	}
