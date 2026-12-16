@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+
 # Cancel superseded PR runs without cancelling main-branch publication.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -102,6 +105,16 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Check Go toolchain consistency
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        run: |
+          set -eu
+          expected=$(awk '$1 == "go" {print $2}' go.mod)
+          image=$(sed -n 's/^FROM golang:\([0-9][0-9.]*\)-alpine.* AS go-toolchain$/\1/p' Dockerfile)
+          test -n "$expected"
+          test "$image" = "$expected"
+          test "$(go env GOVERSION)" = "go$expected"
+
       - name: Identify Go CI cache
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         id: go-ci-cache
@@ -135,28 +148,33 @@ jobs:
           set -euo pipefail
           bash .github/scripts/go-ci-cache.sh plan "$MOD" "$BUILD" .ci-go-cache/manifest "$PREFIX" "$MATCHED" >> "$GITHUB_OUTPUT"
       - name: Check Go module tidy
+        id: module-tidy
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go mod tidy -diff
 
       - name: Vet
+        id: vet
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go vet ./...
 
       - name: Build
+        id: build
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go build ./cmd/hfdesk
 
       - name: Test
+        id: test
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
-        run: go test ./...
+        run: go test -count=1 ./...
 
       # The service mode adds process-global mutable state (the installed
       # runtime path model behind a lock, and the standard logger's output
       # being redirected by the service host), so the race detector must run
       # over the whole suite on the Linux runner.
       - name: Test (race detector)
+        id: race
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
-        run: go test ./... -race
+        run: go test -count=1 -race ./...
 
       # The benchmarks in pkg/hfdownloader assert product contracts (the
       # dataset selection and attribution model, the ownership acquisition
@@ -168,11 +186,15 @@ jobs:
       # these benchmarks: BenchmarkRangedFinalization only reports the
       # read-pass metrics.
       - name: Test contract benchmarks
+        id: benchmarks
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         env:
           # Bound the payload: the step checks contracts, not performance, and the 1 GiB default would dominate the runner's wall clock and disk.
           BENCHSIZE: "67108864"
         run: go test ./pkg/hfdownloader -run '^$' -bench '.' -benchtime=1x
+      - name: Require actual Go checks
+        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.module-tidy.outcome != 'success' || steps.vet.outcome != 'success' || steps.build.outcome != 'success' || steps.test.outcome != 'success' || steps.race.outcome != 'success' || steps.benchmarks.outcome != 'success') }}
+        run: exit 1
       - name: Validate populated Go CI cache
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         id: go-ci-final
@@ -202,8 +224,12 @@ jobs:
   docker:
     needs: [changes, go, go-windows, go-macos]
     if: ${{ !cancelled() && inputs.release_build != true }}
-    name: Docker entrypoint
-    runs-on: ubuntu-latest
+    name: Docker entrypoint (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.skip_app == 'false' && '["amd64","arm64"]' || '["amd64"]') }}
+    runs-on: ${{ matrix.platform == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
 
     steps:
       - name: Require successful source checks
@@ -226,6 +252,9 @@ jobs:
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: actions/checkout@v7
 
+      - name: Verify native runner
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
+        run: test "$(uname -m)" = "${{ matrix.platform == 'arm64' && 'aarch64' || 'x86_64' }}"
       - name: Lint entrypoint syntax
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         run: |
@@ -246,32 +275,41 @@ jobs:
         uses: ./.github/actions/go-docker-cache
         with:
           builder: ${{ steps.buildx.outputs.name }}
-          platform: amd64
+          platform: ${{ matrix.platform }}
       - name: Build image
+        id: docker-image
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
         uses: docker/build-push-action@v7
         with:
           context: .
+          platforms: linux/${{ matrix.platform }}
           load: true
           tags: hfdesk:ci
           build-args: |
             GO_CACHE_TOOLCHAIN=${{ steps.go-cache.outputs.toolchain }}
             GO_CACHE_SEED=${{ steps.go-cache.outputs.seed }}
           cache-from: |
-            type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-amd64
-            type=gha,scope=hfdesk-ci
-          cache-to: type=gha,scope=hfdesk-ci,mode=max,ignore-error=true
+            type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-${{ matrix.platform }}
+            type=gha,scope=hfdesk-ci-${{ matrix.platform }}
+          cache-to: type=gha,scope=hfdesk-ci-${{ matrix.platform }},mode=max,ignore-error=true
 
       - name: Smoke-test entrypoint
+        id: docker-smoke
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
-        run: sh docker/smoke-test.sh hfdesk:ci
+        run: |
+          set -eu
+          test "$(docker image inspect --format '{{.Architecture}}' hfdesk:ci)" = "${{ matrix.platform }}"
+          sh docker/smoke-test.sh hfdesk:ci
+      - name: Require actual Docker checks
+        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.docker-image.outcome != 'success' || steps.docker-smoke.outcome != 'success') }}
+        run: exit 1
       - name: Save populated Go Docker caches
         if: ${{ steps.go-cache.outputs.needs-save == 'true' }}
         continue-on-error: true
         uses: ./.github/actions/go-docker-cache-save
         with:
           builder: ${{ steps.buildx.outputs.name }}
-          platform: amd64
+          platform: ${{ matrix.platform }}
           toolchain: ${{ steps.go-cache.outputs.toolchain }}
           key: ${{ steps.go-cache.outputs.key }}
           prefix: ${{ steps.go-cache.outputs.prefix }}
@@ -302,7 +340,7 @@ jobs:
         run: go build ./...
 
       - name: Test native state replacement
-        run: go test ./internal/server -run 'Test(WindowsReplaceJobsStateFileUsesNativeReplacement|ReplaceJobsStateFile)' -v
+        run: go test ./internal/server -count=1 -run 'Test(WindowsReplaceJobsStateFileUsesNativeReplacement|ReplaceJobsStateFile)' -v
 
       - name: Test selected-cache path locality
         run: go test ./internal/server -run '^TestCacheSelectionRejectsNonLocalRepoBeforeJoining$' -count=1 -v
@@ -355,13 +393,13 @@ jobs:
       # The service tests skip cleanly when the runner is not elevated, so the
       # SCM registration itself is only exercised where the runner allows it.
       - name: Test service package
-        run: go test ./internal/service -v
+        run: go test ./internal/service -count=1 -v
 
       # The command layer is platform independent, so it is exercised on
       # Windows too: a check of the command line that only holds on Unix
       # would otherwise stay unnoticed until a Windows installation.
       - name: Test command layer
-        run: go test ./cmd/hfdesk -v
+        run: go test ./cmd/hfdesk -count=1 -v
 
   # The launchd manager and the property list rendering are darwin-only code,
   # so they need a macOS runner. The run executes the plist validation
@@ -404,14 +442,14 @@ jobs:
       # validation of the generated property list and the launchctl
       # lifecycle where the runner allows it.
       - name: Test service package
-        run: go test ./internal/service -v
+        run: go test ./internal/service -count=1 -v
 
 
       # The command layer is platform independent, so it is exercised on
       # macOS too: a check of the command line that only holds on another
       # platform would otherwise stay unnoticed until a macOS installation.
       - name: Test command layer
-        run: go test ./cmd/hfdesk -v
+        run: go test ./cmd/hfdesk -count=1 -v
 
   beta-rpm:
     needs: changes
