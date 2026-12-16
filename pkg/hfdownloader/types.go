@@ -312,6 +312,18 @@ type Settings struct {
 	// downloaded-status record, so it is always written.
 	NoManifest bool
 
+	// DisableXet turns the native Xet transport off for this run. The zero
+	// value keeps the capability-gated selection: when the hfdesk-xet helper
+	// is installed next to the executable, an eligible file may transfer
+	// through it; otherwise every file keeps the HTTP path.
+	//
+	// When set, the run performs no Xet work at all: no helper discovery or
+	// capability probe, no Xet metadata request and no helper process. Every
+	// file then runs the unchanged HTTP path. The setting is an explicit
+	// opt-out, never a capability verdict: it does not fail a download that
+	// would otherwise have used the helper.
+	DisableXet bool
+
 	// NoFriendlyView disables creating the friendly view symlinks (models/, datasets/).
 	// When set, only the HF cache structure (hub/) is created.
 	// This also skips writing the rebuild.sh script since there's nothing to rebuild.
@@ -338,6 +350,9 @@ type Settings struct {
 	// means unlimited. The cap is global across every file and connection in
 	// the download, so concurrent transfers share the budget instead of each
 	// getting the full rate.
+	//
+	// It paces HFDesk's own HTTP transfers only: a native Xet transfer is not
+	// throttled by it, and Xet selection does not depend on it. See doc.go.
 	MaxSpeed string
 
 	// SpeedLimiter, when non-nil, is the shared token-bucket used to pace
@@ -381,6 +396,16 @@ type Settings struct {
 	// used for snapshot paths. It is intended for callers that must reserve the
 	// concrete destinations for the full plan lifecycle.
 	OnPlanComplete func(plan Plan)
+
+	// xet is the native-Xet transport boundary: the helper capability probe
+	// and the reconstruction driver. It is unexported on purpose: Xet headers,
+	// CAS credentials and the helper are internal transport details, never
+	// public configuration. Nil lets Download resolve the installed helper
+	// (xet_install.go) and otherwise keeps every transfer on the HTTP path;
+	// tests inject a fake to exercise selection without spawning a process, or
+	// the sidecar client against a fake helper process. DisableXet wins over
+	// this seam: a disabled run never consults or closes an injected transport.
+	xet *xetTransport
 }
 
 // ProgressEvent represents a progress update during download.

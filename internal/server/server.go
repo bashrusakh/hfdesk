@@ -99,6 +99,12 @@ type Config struct {
 	// whose estimated RAM fits the budget (see smartdl.ApplyGGUFRAMBudget).
 	AvailableRAMBytes int64
 
+	// XetEnabled selects the native Xet transport for downloads. It is opt-in
+	// and disabled by default; the installed hfdesk-xet helper remains the
+	// real capability gate, so enabling it is a no-op where no helper exists.
+	// False forces every transfer onto HTTP.
+	XetEnabled bool
+
 	// Authentication
 	AuthUser string // Basic auth username (empty = no auth)
 	AuthPass string // Basic auth password

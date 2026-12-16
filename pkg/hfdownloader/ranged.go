@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,12 @@ var linkStagingClaimRecord = os.Link
 
 // renameStagingClaimRecord installs a staged record over an existing one.
 var renameStagingClaimRecord = os.Rename
+
+// syncStagingClaimDir orders a staging record's directory entry durable: a
+// record file's own sync persists its bytes, never the rename or removal that
+// published its name. It is a variable so durability tests can inject a
+// failure.
+var syncStagingClaimDir = syncClaimDirEntry
 
 const stagingRecordTempSuffix = ".tmp"
 
@@ -55,6 +62,25 @@ var (
 // takes the metadata gate and preserves live or unproven records; cleanup is
 // best-effort and skipped removals are logged.
 func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobDomain) {
+	removeStagingArtifactsIf(staging, metaPath, nil, domains...)
+}
+
+// removeXetStagingIfOwned is the Xet-only form of the same claim-checked
+// cleanup: a preserved Xet pair is removed only when its record is proven
+// owned (the exact current fence or independent self/death evidence) and keeps
+// its diagnostic otherwise. The caller holds the destination domain.
+func removeXetStagingIfOwned(staging, metaPath string, domain *blobDomain) {
+	var domains []*blobDomain
+	if domain != nil {
+		domains = []*blobDomain{domain}
+	}
+	removeStagingArtifactsIf(staging, metaPath, isXetStagingMeta, domains...)
+}
+
+// removeStagingArtifactsIf is the shared claim-checked cleanup core. only
+// optionally restricts removal to one record family; the ownership decision is
+// always re-read under the metadata gate.
+func removeStagingArtifactsIf(staging, metaPath string, only func(*IncompleteMeta) bool, domains ...*blobDomain) {
 	if stagingArtifactsAbsent(staging, metaPath) {
 		return
 	}
@@ -68,15 +94,29 @@ func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobD
 	meta, err := readStagingMeta(metaPath)
 	switch {
 	case err == nil:
+		if only != nil && !only(meta) {
+			return
+		}
 		var fence string
-		if len(domains) > 0 {
+		if len(domains) > 0 && domains[0] != nil {
 			fence = domains[0].ownershipFenceProof()
 		}
 		if !stagingMetaOwnershipProven(meta, fence) {
-			log.Printf("warning: skip cleanup of staging file %s: a live claim remains", staging)
+			if isXetStagingMeta(meta) {
+				// Another transport's resume state in the same logical pair is
+				// preserved while its owner is neither proven ours nor dead.
+				log.Printf("warning: skip cleanup of staging file %s: it holds Xet resume state", staging)
+			} else {
+				log.Printf("warning: skip cleanup of staging file %s: a live claim remains", staging)
+			}
 			return
 		}
 	case errors.Is(err, os.ErrNotExist):
+		if only != nil {
+			// A family-restricted cleanup has no record to prove the family;
+			// the general cleanup owns a recordless pair.
+			return
+		}
 	default:
 		// An unreadable record cannot establish that its writer is dead.
 		log.Printf("warning: skip cleanup of staging file %s: ownership record is unreadable", staging)
@@ -227,6 +267,13 @@ func claimStagingLocked(staging, metaPath string, it PlanItem, job Job, commit s
 
 	if !stagingMetaOwnershipProven(&meta, currentFence) {
 		return nil, false, newStagingUnprovenOwnerError(it, staging, metaPath)
+	}
+
+	// A Xet-typed record is another transport's resume state in the same
+	// logical pair. It is neither HTTP v4 framing proof nor ours to discard:
+	// preserve it and refuse instead of inheriting its units.
+	if isXetStagingMeta(&meta) {
+		return nil, false, newStagingXetResumeError(it, staging, metaPath)
 	}
 
 	// After ownership is established, resume only current-version pinned matching
@@ -474,7 +521,7 @@ func checkStagingPayloadSize(staging string, size int64) error {
 // stagingMetaResumable checks version, shared pinned identity, digest
 // consistency, and normalized ranges before authorizing resume.
 func stagingMetaResumable(meta IncompleteMeta, it PlanItem, job Job, commit string, commitPinned bool) ([]RangeProgress, bool) {
-	if meta.Version != stagingMetaVersion || meta.Size <= 0 {
+	if meta.Version != stagingMetaVersion || meta.Transport != "" || meta.Size <= 0 {
 		return nil, false
 	}
 	if !meta.identity().matches(resumeIdentity{
@@ -572,6 +619,12 @@ func removeStagingArtifactsLocked(staging, metaPath string) {
 	if err := os.Remove(staging); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("warning: cleanup staging file %s: %v", staging, err)
 	}
+	// Persist the retired names: a record resurrected by power loss would be a
+	// stale resume authority over a pair this run already retired. Cleanup is
+	// best-effort and must never fail the job, so a sync failure is only logged.
+	if err := syncStagingClaimDir(filepath.Dir(metaPath)); err != nil {
+		log.Printf("warning: sync staging directory %s after cleanup: %v", filepath.Dir(metaPath), err)
+	}
 }
 
 func readStagingMeta(metaPath string) (*IncompleteMeta, error) {
@@ -588,6 +641,9 @@ func readStagingMeta(metaPath string) (*IncompleteMeta, error) {
 
 // writeStagingMetaFile requires the metadata gate and atomically replaces the
 // record from a fresh sibling inode, never truncating a leftover hard-link alias.
+// The replacement is acknowledged only after the directory entry is durable:
+// the record bytes are synced before the rename, and the containing directory
+// after it, so a power loss cannot revert an acknowledged record.
 func writeStagingMetaFile(metaPath string, meta *IncompleteMeta) error {
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -602,6 +658,9 @@ func writeStagingMetaFile(metaPath string, meta *IncompleteMeta) error {
 			log.Printf("warning: remove staged claim record %s: %v", tmp, rmErr)
 		}
 		return err
+	}
+	if err := syncStagingClaimDir(filepath.Dir(metaPath)); err != nil {
+		return fmt.Errorf("sync staging record directory of %s: %w", metaPath, err)
 	}
 	return nil
 }
@@ -928,18 +987,26 @@ func (d *stagingDownload) closeOut() error {
 	return nil
 }
 
-// requiresPrePublicationProof checks a known digest for sha256/etag, pending
-// proof, or unpinned identity; Verify="none" explicitly opts out.
-func (d *stagingDownload) requiresPrePublicationProof() bool {
-	if d.it.SHA256 == "" || d.cfg.Verify == "none" {
+// requiresKnownDigestProof is the ONE known-digest proof rule both transports
+// apply, at claim time and before publication: a known digest is proven for
+// sha256/etag, for an unpinned identity, or when a durable record still carries
+// the pending flag; Verify="none" explicitly opts out.
+func requiresKnownDigestProof(it PlanItem, cfg Settings, commitPinned, proofPending bool) bool {
+	if it.SHA256 == "" || cfg.Verify == "none" {
 		return false
 	}
-	if !d.commitPinned {
+	if !commitPinned {
 		// An unresolved revision is not immutable; prove its known digest even in size
 		// mode. Pinned size-mode transfers retain the no-reread normal path.
 		return true
 	}
-	return d.cfg.Verify == "sha256" || d.cfg.Verify == "etag" || d.proofPending
+	return cfg.Verify == "sha256" || cfg.Verify == "etag" || proofPending
+}
+
+// requiresPrePublicationProof checks a known digest for sha256/etag, pending
+// proof, or unpinned identity; Verify="none" explicitly opts out.
+func (d *stagingDownload) requiresPrePublicationProof() bool {
+	return requiresKnownDigestProof(d.it, d.cfg, d.commitPinned, d.proofPending)
 }
 
 // poisonStagingLocked requires the domain, metadata gate, and an owned-record

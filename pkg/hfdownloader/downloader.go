@@ -125,6 +125,18 @@ func formatRangelessResumeNotice(paths []string) string {
 		n, noun, noun, strings.Join(shown, ", "), more)
 }
 
+// formatXetFallbackNotice renders the bounded job warning for a file that the
+// HTTP transport finished after a started Xet transfer failed. It names the
+// helper's fixed error class, never message text, a path or a session value.
+func formatXetFallbackNotice(err error) string {
+	class := "unknown"
+	var helperErr *xetHelperError
+	if errors.As(err, &helperErr) {
+		class = xetSafeErrorClass(helperErr.class)
+	}
+	return fmt.Sprintf("native Xet transfer failed after it started (%s); the file was completed over HTTP", class)
+}
+
 // Download scans and downloads repository files into the HF cache by default.
 // OutputDir selects flat mode only when CacheDir is unset. Requests honor ctx.
 func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc) (err error) {
@@ -142,6 +154,35 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		}
 		downloadLog.Error("download failed", "repo", job.Repo, "error", err)
 	}()
+
+	// This run owns the Xet transport, so it closes it exactly once on every
+	// return path: success, item error, cancellation and early return. There is
+	// no return between spawning the item goroutines and wg.Wait, so the
+	// explicit call after wg.Wait is the guaranteed "no transfer active" point;
+	// the deferred call covers paths that never reach the loop. A close failure
+	// is a warning, never a transfer or job failure.
+	//
+	// An explicitly disabled run owns no transport at all: the injected seam is
+	// ignored too, so there is nothing to close.
+	injectedXet := cfg.xet
+	if cfg.DisableXet {
+		injectedXet = nil
+	}
+	xetResolver := newXetTransportResolver(injectedXet)
+	var closeXetOnce sync.Once
+	closeXet := func() {
+		closeXetOnce.Do(func() {
+			t := xetResolver.resolvedTransport()
+			if t == nil || t.close == nil {
+				return
+			}
+			if cerr := t.close(); cerr != nil {
+				downloadLog.Warn("closing the xet helper failed", "repo", job.Repo, "error", cerr)
+			}
+		})
+	}
+	defer closeXet()
+
 	if err := validate(job, cfg); err != nil {
 		return err
 	}
@@ -160,6 +201,31 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		if bps := ParseSize(cfg.MaxSpeed); bps > 0 {
 			cfg.SpeedLimiter = NewRateLimiter(bps)
 		}
+	}
+
+	// The installed Xet helper is resolved lazily, at the first file that
+	// actually reaches Xet selection: planning, a dry run, a cache hit and an
+	// all-HTTP plan never start it. The resolver starts it once per run no
+	// matter how many items ask, and deliberately does not memoize a start that
+	// an item's own cancellation interrupted, so a later item retries or falls
+	// back to HTTP instead of inheriting that context error.
+	//
+	// DisableXet is the explicit opt-out and returns before any discovery: a
+	// disabled run never probes the helper and never asks for Xet metadata, so
+	// every item keeps the unchanged HTTP path.
+	resolveXet := func(selectionCtx context.Context) *xetTransport {
+		if cfg.DisableXet {
+			return nil
+		}
+		return xetResolver.resolve(selectionCtx, func(ctx context.Context) *xetTransport {
+			dir, err := xetHelperSearchDir()
+			if err != nil {
+				downloadLog.Warn("xet helper discovery failed; keeping the HTTP transport",
+					"reason", "the directory of the running executable is unknown")
+				return nil
+			}
+			return newInstalledXetTransport(ctx, dir, cfg.Proxy)
+		})
 	}
 
 	useHFCache := cfg.CacheDir != "" || cfg.OutputDir == ""
@@ -615,6 +681,9 @@ LOOP:
 					}
 					return
 				}
+				// The blob exists and its links are repaired: a preserved Xet
+				// pair is obsolete resume state now, removed only if owned.
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
 				recordSkippedBlobLink(it, finalRel, filterSubdir)
 				if _, loaded := skipOnce.LoadOrStore(finalRel, struct{}{}); !loaded {
 					emit(ProgressEvent{Event: "file_done", Path: finalRel, Message: "skip (blob exists)"})
@@ -663,6 +732,13 @@ LOOP:
 				rangelessResumePaths = append(rangelessResumePaths, finalRel)
 				rangelessResumeMu.Unlock()
 			}
+			// A Xet-typed record owns this staging pair. The HTTP ranged route
+			// must not inherit its units or discard it as an unknown format, so
+			// route the item to the single-request path, whose .part/sidecar
+			// cannot mutate the Xet payload.
+			if multipartRan && xetStagingRecordPresent(versionedStaging+".meta") {
+				multipartRan = false
+			}
 
 			if cfg.OnPartialFile != nil {
 				cfg.OnPartialFile(dst, false)
@@ -678,13 +754,136 @@ LOOP:
 			// avoid a second hash. A HEAD-ETag-only check has no known digest and
 			// remains the post-publication exception.
 			var contentVerified bool
+			xetRan := false
+			// preserveXetStaging keeps a Xet resume pair after an HTTP fallback
+			// from a pre-start rejection or a started network/reconstruction
+			// failure: the pair may hold committed units.
+			preserveXetStaging := false
+			// xetFallbackErr keeps the Xet failure that sent this file to HTTP,
+			// so a failed HTTP retry never hides it.
+			var xetFallbackErr error
 			if dlErr == nil {
-				if multipartRan {
-					contentVerified, dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, mpOpts, emit)
-				} else {
-					contentVerified, dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst,
-						singleOpts{Commit: plan.Commit, CommitPinned: plan.CommitPinned, Domain: domain}, emit)
+				// Xet capability is consulted only here, where a transport is
+				// actually chosen: never for a skip/cache-hit decision and
+				// never during planning. The probe runs first, so without an
+				// injected compatible helper there is no metadata request and
+				// the HTTP path is unchanged. A cache item without a canonical
+				// blob digest has no assigned Xet pair, so it keeps HTTP.
+				httpMultipart := multipartRan
+				if plan.CommitPinned && it.LFS && resumeStaging == "" &&
+					(!useHFCache || blobDirect) {
+					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
+					// for that file; never switch transports and destroy
+					// committed progress.
+					if xet := resolveXet(fileCtx); xet != nil {
+						backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, xet.probe)
+						switch {
+						case xerr != nil:
+							// Capability misses already returned HTTP; auth and
+							// other hard failures keep their error instead of
+							// being converted into a fallback.
+							dlErr = xerr
+						case backend == transferBackendXet:
+							if xet.driver == nil {
+								dlErr = errXetTransferUnavailable
+							} else if seed, ok, serr := fetchXetAuthSeed(fileCtx, httpc, cfg.Token, desc); serr != nil {
+								// Auth and setup failures are never masked
+								// by an HTTP fallback.
+								dlErr = serr
+							} else if ok {
+								xetRan = true
+								// The Xet checkpoint owns the assigned pair; HTTP
+								// ranged bookkeeping does not apply to it.
+								multipartRan = false
+								xetPublish := dst
+								if blobDirect {
+									xetPublish = mpOpts.Publish
+								}
+								contentVerified, dlErr = downloadXet(fileCtx, cfg, job, itForIO, xetDownloadOpts{
+									Staging:      versionedStaging,
+									Publish:      xetPublish,
+									CacheBlob:    blobDirect,
+									Commit:       plan.Commit,
+									CommitPinned: plan.CommitPinned,
+									Domain:       domain,
+									Descriptor:   *desc,
+									Auth:         seed,
+									Driver:       xet.driver,
+									HTTPClient:   httpc,
+								}, emit)
+								switch {
+								case errors.Is(dlErr, errStagingHTTPResume):
+									// The Xet checkpoint preserved an HTTP-owned pair
+									// and ran no transfer. Hand the item back to the
+									// HTTP route, which resumes or discards that pair
+									// under its own rules, instead of failing it.
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = httpMultipart
+								case errors.Is(dlErr, errXetPreStart):
+									// The helper rejected the transfer before any
+									// worker started (or its session ended before
+									// start_transfer): no Xet unit is trusted. Keep
+									// the pair for a later Xet resume and route this
+									// same file around it on the single-request
+									// path, which has its own .part/sidecar and
+									// never inherits the Xet payload.
+									downloadLog.Info("xet helper could not start the transfer; using HTTP",
+										"repo", job.Repo, "path", finalRel, "error", dlErr)
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = false
+									preserveXetStaging = true
+								case isXetHTTPFallbackEligible(dlErr):
+									// A started transfer failed in a class the HTTP
+									// transport can finish (network or
+									// reconstruction). Cancellation still wins:
+									// downloadXet already applied the cancel
+									// cleanup policy, so never retry over HTTP.
+									if cerr := fileCtx.Err(); cerr != nil {
+										dlErr = cerr
+										break
+									}
+									// Keep the pair for a later Xet resume, stop
+									// selecting Xet for new files, and finish this
+									// file on the same single-request bypass as a
+									// pre-start rejection: no unit is inherited and
+									// no Xet byte is reused. In-flight siblings
+									// keep their own outcomes.
+									downloadLog.Warn("xet transfer failed after it started; finishing this file over HTTP",
+										"repo", job.Repo, "path", finalRel, "error", dlErr)
+									xetResolver.degrade()
+									xetFallbackErr = dlErr
+									contentVerified, dlErr = false, nil
+									xetRan = false
+									multipartRan = false
+									preserveXetStaging = true
+								case dlErr == nil && blobDirect:
+									// The payload is now the published blob: the
+									// existing post-transfer link branch runs once.
+									multipartRan = true
+								}
+							}
+							// !ok is a capability miss (the endpoint has no auth
+							// route): the HTTP transfer below runs unchanged.
+						}
+					}
 				}
+				if dlErr == nil && !xetRan {
+					if multipartRan {
+						contentVerified, dlErr = downloadMultipart(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst, mpOpts, emit)
+					} else {
+						contentVerified, dlErr = downloadSingle(fileCtx, httpc, cfg.Token, job, cfg, itForIO, dst,
+							singleOpts{Commit: plan.Commit, CommitPinned: plan.CommitPinned, Domain: domain}, emit)
+					}
+				}
+			}
+			if xetFallbackErr != nil && (dlErr == nil || errors.Is(dlErr, errBlobAlreadyComplete)) {
+				// The HTTP transport finished a file whose started Xet transfer
+				// failed (or found its blob already complete). The file
+				// succeeded, but the Xet failure must stay visible as one
+				// bounded warning instead of disappearing.
+				emit(ProgressEvent{Level: "warn", Event: "warning", Message: formatXetFallbackNotice(xetFallbackErr)})
 			}
 			if blobDirect && multipartRan && !directBlobPublished {
 				// Unknown size fell back to the single-path temp-and-store route.
@@ -702,6 +901,9 @@ LOOP:
 						return
 					}
 				}
+				// The blob exists and its links are repaired: a preserved Xet
+				// pair is obsolete resume state now, removed only if owned.
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
 				recordSkippedBlobLink(it, finalRel, filterSubdir)
 				if cfg.OnPartialFile != nil {
 					cfg.OnPartialFile(dst, true)
@@ -720,6 +922,12 @@ LOOP:
 					}
 				}
 				return
+			}
+			if xetFallbackErr != nil && dlErr != nil {
+				// The HTTP retry after an eligible Xet failure also failed:
+				// report the HTTP error as the outcome, keeping the Xet failure
+				// visible instead of implying it succeeded.
+				dlErr = fmt.Errorf("%w (the started Xet transfer failed first: %v)", dlErr, xetFallbackErr)
 			}
 			// Report proven live ownership as transient, but preserve the unproven-record
 			// error and its staging-pair recovery instructions.
@@ -749,7 +957,10 @@ LOOP:
 
 			// Final verification/store may be long local I/O with no progress
 			// events; expose the finalizing phase instead of appearing stuck.
-			emit(ProgressEvent{Event: "file_finalizing", Path: finalRel, Message: "verifying"})
+			// The Xet route already emitted it before its own hash proof.
+			if !xetRan {
+				emit(ProgressEvent{Event: "file_finalizing", Path: finalRel, Message: "verifying"})
+			}
 
 			// Settings.Verify also applies to LFS. contentVerified avoids repeating a
 			// required pre-publication proof; this layer checks size or the no-digest
@@ -888,6 +1099,13 @@ LOOP:
 			if obsoleteVersionedStaging != "" {
 				removeStagingArtifactsIfUnowned(obsoleteVersionedStaging, obsoleteVersionedStaging+".meta", domain)
 			}
+			// The artifact is published: a Xet pair preserved around this HTTP
+			// transfer is obsolete resume state, removed only under its claim.
+			// A pair kept across a pre-start fallback stays untouched for a
+			// later Xet run.
+			if !preserveXetStaging {
+				removeXetStagingIfOwned(versionedStaging, versionedStaging+".meta", domain)
+			}
 
 			// File is now at its final location; the partial (dst in HF
 			// cache, dst+".part*" in legacy) is gone. Deregister so the
@@ -920,6 +1138,11 @@ LOOP:
 	}
 
 	wg.Wait()
+
+	// Every item goroutine has stopped: the run-owned Xet helper may be
+	// released now. The deferred call makes this exactly-once; a close failure
+	// was already reduced to a warning.
+	closeXet()
 
 	// Aggregate the "resume state unusable without HTTP range support"
 	// condition into one warning for the whole download: the condition is
@@ -1290,12 +1513,17 @@ func pruneEmptyDir(dir string, realm *ownershipRealm) bool {
 	return true
 }
 
-// cleanupLegacyPartials removes single-request and legacy multipart artifacts
-// under the caller-held destination domain.
+// cleanupLegacyPartials removes single-request, legacy multipart and preserved
+// Xet artifacts under the caller-held destination domain. Xet state is removed
+// only when its record is proven owned; a foreign or unproven pair survives.
 func cleanupLegacyPartials(dst string, domain *blobDomain) {
 	removePartialWithIdentity(dst)
 	if err := removeMultipartResumeFiles(dst, domain); err != nil {
 		downloadLog.Warn("cleanup multipart resume files failed", "path", dst, "error", err)
+	}
+	removeXetStagingIfOwned(dst+".incomplete", dst+".incomplete.meta", domain)
+	if staging := blobStagingForTemp(dst); staging != "" && domain.coversStaging(staging) {
+		removeXetStagingIfOwned(staging, staging+".meta", domain)
 	}
 }
 
@@ -1391,17 +1619,25 @@ func CleanupJobPartFiles(settings Settings, dsts []string) error {
 	return nil
 }
 
+// blobStagingForTemp derives the blob-keyed ranged staging path for a
+// canonical tmp-<sha> cache destination, or "" for any other name.
+func blobStagingForTemp(dst string) string {
+	sha, ok := strings.CutPrefix(filepath.Base(dst), "tmp-")
+	if !ok || sha == "" || !canonicalSHA256(sha) {
+		return ""
+	}
+	// lgtm[go/path-injection]
+	return filepath.Join(filepath.Dir(dst), sha+".incomplete")
+}
+
 // removeBlobStagingForTemp derives and removes blob-keyed ranged state for a
 // canonical tmp-<sha> destination. It requires the covering domain and uses
 // record-checked cleanup; other names are untouched.
 func removeBlobStagingForTemp(dst string, domain *blobDomain) {
-	base := filepath.Base(dst)
-	sha, ok := strings.CutPrefix(base, "tmp-")
-	if !ok || sha == "" || !canonicalSHA256(sha) {
+	staging := blobStagingForTemp(dst)
+	if staging == "" {
 		return
 	}
-	// lgtm[go/path-injection]
-	staging := filepath.Join(filepath.Dir(dst), sha+".incomplete")
 	if !domain.coversStaging(staging) {
 		downloadLog.Warn("skip cleanup of blob staging not covered by the destination ownership domain",
 			"path", dst, "staging", staging)

@@ -451,6 +451,88 @@ jobs:
       - name: Test command layer
         run: go test ./cmd/hfdesk -count=1 -v
 
+  # The Go suite drives a fake helper and the Rust suite drives the helper
+  # alone, so neither can prove that the two independent implementations
+  # agree on the wire. This job builds the real helper and runs the opt-in
+  # interop test against it. It needs no Hub and no network: the test uses a
+  # local:// CAS seam, and the build only fetches crates.
+  #
+  # Both checks run on every supported desktop OS. The helper carries
+  # platform-specific staging-open code (Unix opens with O_NOFOLLOW, Windows
+  # with FILE_FLAG_OPEN_REPARSE_POINT), and a Unix host cannot even compile
+  # the Windows branch, so windows-latest and macos-latest are the only way
+  # to prove it. The Go interop runs on the same matrix, so the wire
+  # agreement is proven on every OS the helper is tested on.
+  xet-helper:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_app != 'true') }}
+    name: Xet helper (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Go is only needed by the interop test below; the Rust checks do not
+      # use it.
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      # Exact compiler pin in the repository's toolchain style (see
+      # release.yml): the runner image ships rustup, so no extra action is
+      # needed to select the version. rustfmt is the one component the
+      # format check needs beyond the minimal profile. Bash is explicit
+      # because the script is POSIX and the Windows default shell is pwsh.
+      - name: Set up Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      # The cargo commands are portable; bash is set on every runner so the
+      # same shell semantics apply on Windows, where the default is pwsh.
+      - name: Check helper formatting
+        shell: bash
+        working-directory: cmd/hfdesk-xet
+        run: cargo fmt --check
+
+      - name: Test helper
+        shell: bash
+        working-directory: cmd/hfdesk-xet
+        run: cargo test --locked
+
+      - name: Build release helper
+        shell: bash
+        working-directory: cmd/hfdesk-xet
+        run: cargo build --release --locked
+
+      # The helper is named by an absolute path so the test does not depend
+      # on the step's working directory. The Go test is a native process on
+      # every runner: on Windows it needs the native path and the .exe name,
+      # while Git Bash's $PWD is POSIX there, so cygpath converts it. Every
+      # expansion is quoted: the workspace path may contain spaces.
+      - name: Test Go client against the real helper
+        shell: bash
+        env:
+          GOTOOLCHAIN: go1.27.5
+        run: |
+          set -eu
+          helper="$PWD/cmd/hfdesk-xet/target/release/hfdesk-xet"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            helper="$helper.exe"
+            helper="$(cygpath -w "$helper")"
+          fi
+          export HF_XET_HELPER_REAL="$helper"
+          go test -tags xet_helper -run '^TestXetRealHelperProtocolInterop$' ./pkg/hfdownloader -count=1 -v
+
   beta-rpm:
     needs: changes
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.validate_release == 'true' }}
@@ -458,7 +540,7 @@ jobs:
 
   ci-gate:
     name: CI gate
-    needs: [changes, go, go-windows, go-macos, docker, beta-rpm]
+    needs: [changes, go, go-windows, go-macos, docker, beta-rpm, xet-helper]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -473,13 +555,14 @@ jobs:
           RELEASE: ${{ inputs.release_build == true }}
           BETA: ${{ needs.beta-rpm.result }}
           VALIDATE_RELEASE: ${{ needs.changes.outputs.validate_release }}
+          XET_HELPER: ${{ needs.xet-helper.result }}
         run: |
           set -eu
           test "$CHANGES" = success
           test "$GO" = success
           case "$SKIP_APP" in
-            false) test "$WINDOWS" = success; test "$MACOS" = success ;;
-            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped ;;
+            false) test "$WINDOWS" = success; test "$MACOS" = success; test "$XET_HELPER" = success ;;
+            true) test "$WINDOWS" = skipped; test "$MACOS" = skipped; test "$XET_HELPER" = skipped ;;
             *) exit 1 ;;
           esac
           case "$VALIDATE_RELEASE" in

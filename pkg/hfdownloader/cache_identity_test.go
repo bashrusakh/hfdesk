@@ -18,6 +18,11 @@ import (
 // Default-layout tests must not inherit an external user Hub. Dedicated tests
 // below exercise accepted ENV overrides explicitly in temporary roots.
 func TestMain(m *testing.M) {
+	// The sidecar-client tests re-execute this test binary as a fake native Xet
+	// helper; that mode must never run the test suite (or its TestMain setup).
+	if os.Getenv(xetFakeHelperEnv) != "" {
+		os.Exit(runXetFakeHelper())
+	}
 	root, err := os.MkdirTemp("", "hfdownloader-tests-")
 	if err != nil {
 		panic(err)

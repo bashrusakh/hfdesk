@@ -580,6 +580,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		LocalScanDirs:      cfg.LocalScanDirs,
 		DownloadRoutes:     cfg.DownloadRoutes,
 		AvailableRAMBytes:  cfg.AvailableRAMBytes,
+		XetEnabled:         cfg.XetEnabled,
 		ConfigFile:         ConfigPath(),
 		TargetsFile:        runtimepaths.Current().TargetsFile(),
 		ProxyRevision:      fmt.Sprintf("%s:%d", runID, proxyGen),
@@ -623,6 +624,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		// AvailableRAMBytes is the RAM budget for the recommended GGUF
 		// quantization; an explicit 0 clears the budget.
 		AvailableRAMBytes *int64 `json:"availableRamBytes,omitempty"`
+		// XetEnabled is the native Xet transport switch; omitted preserves
+		// the current value, true enables and false disables it.
+		XetEnabled *bool `json:"xetEnabled,omitempty"`
 		// Proxy settings
 		ProxyRevision *string `json:"proxyRevision,omitempty"`
 		Proxy         *struct {
@@ -763,6 +767,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.AvailableRAMBytes != nil {
 			c.AvailableRAMBytes = *req.AvailableRAMBytes
+		}
+		if req.XetEnabled != nil {
+			c.XetEnabled = *req.XetEnabled
 		}
 
 		// Update proxy settings. Build a fresh ProxyConfig (copy-on-write)
@@ -931,6 +938,7 @@ func withProxyURLPassword(raw, password string) string {
 // settingsFileProjection is the shared persisted projection for updates and handover.
 func settingsFileProjection(cfg Config) *ConfigFile {
 	retries := cfg.Retries
+	xetEnabled := cfg.XetEnabled
 	fileCfg := &ConfigFile{
 		CacheDir:           cfg.CacheDir,
 		LocalDir:           cfg.LocalDir,
@@ -945,6 +953,7 @@ func settingsFileProjection(cfg Config) *ConfigFile {
 		Endpoint:           cfg.Endpoint,
 		DownloadRoutes:     cfg.DownloadRoutes,
 		AvailableRAMBytes:  cfg.AvailableRAMBytes,
+		XetEnabled:         &xetEnabled,
 	}
 	if cfg.Proxy != nil {
 		fileCfg.Proxy = &ProxyConfig{

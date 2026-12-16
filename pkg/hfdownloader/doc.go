@@ -76,6 +76,80 @@ Get the file list without downloading:
 		fmt.Printf("%s (%d bytes, LFS=%v)\n", item.RelativePath, item.Size, item.LFS)
 	}
 
+# Native Xet transport
+
+An LFS file pinned to a commit may transfer through the native Xet data plane
+instead of HTTP when the hfdesk-xet helper of the same release is installed
+next to the running executable. The installed helper is the capability gate:
+without it every transfer keeps the HTTP path, and a helper failure never
+fails a download that has not started: a rejection before the helper starts a
+worker retries that same file over HTTP. An in-flight transfer that fails with
+a NETWORK or INTEGRITY (reconstruction) class also finishes that file over HTTP
+with its Xet resume pair preserved, the run selects Xet for no further file,
+and the failed Xet transfer stays visible as a bounded job warning naming its
+fixed error class; every other in-flight class keeps its own deterministic
+error (see "Resume identity" for the staging rules).
+
+The helper reports cumulative write progress for an active transfer over the
+control channel: at most once per ~500 ms, only while bytes advance, and never
+after the transfer completed, failed or was cancelled. The heartbeat carries no
+payload and never advances durable coverage or a checkpoint; it is surfaced
+only as reconstruction progress: `Downloaded` may include the active unit's
+heartbeat-reported bytes, while the record's durable coverage stays whole
+units. It is not network traffic, and the server derives no network speed or
+ETA from it. `MaxSpeed` does not throttle the helper's transfer, and
+`StallTimeout` does not bound it either: both apply to HFDesk's own HTTP
+transfers.
+
+The auth route named by the pinned resolve metadata is used only when it is
+same-origin with the resolve request that produced it: same scheme, host and
+effective port (host case-insensitive, default port normalized), with no
+userinfo. Hub metadata cannot redirect the Hub Authorization to another
+origin. An unsafe route is a capability miss -- the HTTP path runs unchanged
+and no request carrying the token is made -- never an auth error; a 401/403
+from the trusted route stays a hard failure. The optional metadata probe
+itself establishes capability only on success: a mirror that rejects it keeps
+the HTTP route, whose payload request reports its own authorization error, so
+a probe reject is never mistaken for a transfer verdict.
+
+`Settings.DisableXet` is the explicit opt-out. When set, the run performs no
+Xet work at all: no helper discovery or capability probe, no Xet metadata
+request and no helper process. Every file then runs the unchanged HTTP path.
+Its zero value keeps the capability-gated selection; the helper's presence,
+not this setting, decides whether Xet can run.
+
+`MaxSpeed` paces HFDesk's own HTTP transfers only: it does not throttle a
+native Xet transfer, and a configured speed limit never changes Xet selection.
+
+The helper is a separate process and its HTTP stack resolves proxies
+differently from HFDesk's own client (an ambient `ALL_PROXY` fallback Go does
+not have, and the OS proxy configuration on Windows and macOS); its data-plane
+connections also span more destinations than the CAS endpoint. Native Xet is
+therefore selected only when the run's effective proxy policy is provably
+direct for the whole helper transport: no explicit `Settings.Proxy` URL, and
+no ambient `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` in effect unless
+`NoEnvProxy` disables them. In that direct mode the helper's private child
+environment drops every proxy variable and sets `NO_PROXY` to a list matching
+every destination, so reqwest's system matcher cannot use an OS-configured
+proxy either. Any active proxy policy - an explicit URL, or ambient proxy
+variables without `NoEnvProxy` - is a capability miss: the file keeps the HTTP
+transport and one bounded warning names the limitation. The child environment
+is built only for a helper that is actually used; HFDesk's own process
+environment is never changed, and the helper never receives a proxy URL or its
+credentials.
+
+A build can also carry the helper inside the HFDesk executable. A build with an
+embedded payload launches only the verified embedded copy: the adjacent
+installed helper is never inspected or launched, even when it is the same
+release, so a stale adjacent helper cannot degrade the release build to HTTP.
+The embedded copy is extracted to a private, content-addressed file under the
+user cache directory, verified by SHA-256 before use, and a matching file is
+reused. A build without an embedded payload uses an adjacent helper as before,
+with one bounded diagnostic that its integrity cannot be verified against a
+release payload; a development build is never blocked. Any extraction or
+startup failure is a capability miss: the HTTP path is unchanged, and
+`Settings.DisableXet` still disables the embedded helper too.
+
 # Progress Events
 
 The ProgressFunc callback receives events throughout the download:
@@ -113,6 +187,26 @@ for its claim window. Download speed and ETA derive from `ReadBytes`
 progress bar. A writing file with no sibling still transferring from the
 network also raises the job-level `writing` phase; speed and ETA keep their
 byte-rate meaning and are hidden by the UI while the phase is shown.
+
+The Xet transport reports `file_progress` from durable checkpoints and from the
+helper's advisory write heartbeats rather than from Go-side network reads:
+`Downloaded` is durable whole-unit coverage plus at most the bytes the helper
+reported writing in the active unit, so for the Xet transport it may include
+heartbeat-reported bytes of the active unit while the record's durable coverage
+remains whole units. It never exceeds `Total` and never decreases across a unit
+completion. `Total` is the expected size. This is reconstruction progress, not
+network traffic: the Xet transport never sets `ReadBytes` or `LastReadAt` (both
+stay zero), so the server derives no network speed or ETA from it.
+`LocalWorkInFlight` and `LastLocalWriteAt` are never set by the Xet transport
+either. Events are rate-bounded so a layout of tiny units or a fast heartbeat
+stream cannot flood the channel, and the latest value is never lost. A
+heartbeat never advances durable coverage or a checkpoint, and a unit the
+driver wrote without a durable checkpoint is never counted as durable
+coverage; the preallocated staging size is never proof of any byte. The last
+event before success always carries full coverage, and no progress is emitted
+after the transfer returns or is cancelled. `MaxSpeed` does not throttle the
+helper's transfer, and `StallTimeout` does not bound it (see "Native Xet
+transport").
 
 # Filter Matching
 
@@ -526,6 +620,101 @@ automatically: it is refused with `ErrStagingOwnershipUnproven` and its record
 and payload are preserved for the operator. Already-published blobs, completed
 files and the snapshot/friendly entries are untouched.
 
+A staging record is replaced only durably: its bytes are synced before the
+rename, and the containing directory after it, so an acknowledged checkpoint
+survives power loss, not only a process crash. Windows cannot sync a directory
+entry, so there the ordering ends at the rename. Retiring a record syncs its
+directory best-effort: cleanup never fails a job.
+
+The Xet transport shares that logical staging pair but not its record
+semantics. A Xet record is version 5 with a transport discriminator and
+`xet_units` instead of HTTP ranges; its units are absolute inclusive output
+ranges, and a unit is Done only after the whole unit was written, the payload
+synced, and the record durably replaced. A partial unit prefix is never
+trusted, so a crash between a write and its checkpoint can only lose work,
+never claim bytes the record did not durably order. The discriminator, not the
+version number, decides the record family: the HTTP route preserves a
+proven-owned Xet record instead of discarding it as an unknown version, and the
+Xet checkpoint preserves a proven-owned HTTP v4 pair so an existing HTTP resume
+keeps its transport. Neither transport inherits the other's committed bytes,
+and an older HTTP-only build fails safe on the unsupported version after
+ownership proof. The Xet file identity is not a content proof: the
+known-digest SHA-256 proof still runs in Go over the staging payload before
+publication. The driver receives only the staging payload and its assigned
+units, never the record or a final path: Go validates every reported unit,
+orders each checkpoint behind its payload sync, and places the result under the
+still-held claim. When the helper classifies an auth error, the checkpoint may
+renew the CAS session through the same bounded auth route and retry only the
+units still missing; the durable record keeps every committed unit. Renewal is
+bounded: the first auth error may renew once, every later one only after at
+least one more unit was durably committed since the previous renewal, and at
+most a fixed cap per transfer. An auth error without new durable progress, an
+exhausted cap, a failed renewal, cancellation during it, or an unavailable
+auth route surfaces its own classified error, never a silent HTTP fallback,
+and the staging pair is preserved. Once the shared helper's session
+has failed terminally, a file that has not started yet is a capability miss
+and takes the independent HTTP transport; a transfer already using the helper
+keeps its own deterministic error and its preserved checkpoint, except for the
+started-transfer NETWORK/INTEGRITY fallback described below, so a helper
+failure is never masked for work in flight, and the helper is never restarted
+within the run. The terminal failure is reported once, with the bounded
+redacted helper stderr and the versions the handshake retained.
+
+A fresh Xet record partitions the file into `Concurrency` units, bounded by
+the control line: the `start_transfer` frame carrying every unit must fit one
+control message, so a very high concurrency is reduced to the largest unit
+count that does (derived from the encoded frame with the assignment's size,
+staging path and CAS session, and the wire bounds of its identities). A unit is
+checkpointed only when it is fully reconstructed. The largest unit is therefore
+the worst-case work lost when a transfer is cancelled: at the default
+concurrency of 8, one eighth of the file. Finer units trade that loss bound for
+per-unit stream setup, and that trade was measured against the offline
+`local://` CAS on a 256 MiB fixture (the opt-in
+`cmd/hfdesk-xet/tests/xet_resume_granularity.rs`): 8 units reconstructed at
+about 226 MiB/s, 64 units at about 100 MiB/s, 512 units at about 19 MiB/s and
+1024 units at about 11 MiB/s, while every layout reconstructed the payload
+byte-exactly. Per-unit setup cost is roughly constant (about 3.2 thousand read
+syscalls and 24 ms per unit; CAS bytes read grew from 257 MiB to 388 MiB), so
+the slowdown is repeated per-unit metadata work, not extra payload transfer.
+On a remote CAS each unit adds its own request latency on top. A finer default
+layout (a unit-size cap or a larger fixed count) is therefore not justified;
+the fresh layout stays `Concurrency` units whenever they fit. A matching
+persisted record keeps its exact units and Done flags whatever their count:
+the record is the authoritative work contract and is never merged, dropped or
+rewritten coarser. The assignment for one transfer is instead delivered in
+bounded frames - `start_transfer` carries the first batch and the assignment's
+total unit count, `continue_transfer` the remaining batches under the same
+transfer id - and the helper validates every batch in order against the
+previous one, accumulating them until the last arrived before any worker
+starts. The control-line bound therefore applies to every message without ever
+bounding what a persisted layout may contain. A fresh layout that cannot frame
+even one unit fails with its own error and never falls back to HTTP. None of
+this changes the helper's internal adaptive range concurrency.
+
+A rejection the helper issues before any worker starts - staging open, backend
+construction or worker creation - is a distinct PRE-START outcome, as is a
+helper session that ends before `start_transfer` is written. It is carried by
+an additive `pre_start` flag on the error report: an older client ignores the
+unknown field and keeps the same classified terminal error (never a success),
+and a newer client with an older helper never sees the flag and behaves
+exactly as before. On a pre-start outcome the same file retries over HTTP on
+the single-request path: the Xet
+pair is preserved (it may hold committed units) and is not discarded by the
+fallback, no Xet unit is inherited, and Xet bytes are never published as HTTP.
+A transfer whose `start_transfer` may already have reached the helper keeps
+its classified deterministic error with no HTTP fallback, with one exception:
+a helper-classified NETWORK or INTEGRITY (reconstruction/verification)
+terminal error. That class finishes the same file over HTTP on the same
+single-request bypass (pair preserved, no unit inherited, no Xet byte reused),
+and the run marks its Xet transport degraded so no file that has not selected
+Xet yet uses it for the rest of the run; in-flight siblings keep their own
+outcomes and the shared helper is not killed to degrade. Auth, cancelled,
+local_io, protocol and every other class keep their deterministic error.
+Cancellation wins over an eligible class: if the context is done, the
+cancellation is returned and the explicit-cancel cleanup policy applies,
+never an HTTP retry. If the HTTP retry also fails, its error is reported with
+the original Xet failure kept in the message, never as a Xet success.
+
 An exclusive scope holder, unresolved shared-reader contention, and an UNPROVEN
 record have distinct outcomes. An exclusive holder is waited for, then reported
 with an actionable retry error if it remains. A shared reader can prevent an
@@ -835,18 +1024,23 @@ verification (no known digest) remains a post-publication check and can report
 a mismatch then. Size checks are only a fallback for files without a trusted
 hash.
 
-Durable proof gate: a multipart staging record persists a `ProofPending` flag.
-It is set and flushed before any known-digest proof starts (fresh sha256/etag,
-an unpinned identity) and cleared and flushed only after the proof succeeds,
-immediately before publication. On resume the flag forces the proof in every
-mode except "none" — including "size" — whenever the item carries a known
-digest, so a crash mid-proof, a mismatch whose cleanup fails, or a later
-Verify-mode change cannot publish unproven all-Done ranges. On a mismatch the
-flag stays set, poison (a zero-length payload) is attempted only while the claim
-is still owned under the metadata gate and external item scope, and the owned
-discard is attempted; if ownership cannot be verified the poison is skipped and
-the durable flag remains the guard, so the next run re-proves or discards.
-Publication itself is refused while a known digest's proof is still pending.
+Durable proof gate: a multipart staging record persists a `ProofPending` flag,
+and so does the typed Xet record. It is set and flushed before any known-digest
+proof starts (fresh sha256/etag, an unpinned identity) and cleared and flushed
+only after the proof succeeds, immediately before publication. Both claims
+compute it from the same shared rule (known digest, Verify mode, pinned
+identity, an already-pending record) and persist it before the transfer runs:
+the HTTP claim before its request, the Xet claim before the driver. On resume
+the flag forces the proof in every mode except "none" — including "size" —
+whenever the item carries a known digest, so a crash mid-transfer or mid-proof,
+a mismatch whose cleanup fails, or a later Verify-mode change cannot publish
+unproven all-Done ranges or units. On a mismatch the flag stays set and the
+owned discard is attempted; nothing is published. The HTTP ranged route first
+attempts poison (a zero-length payload), only while the claim is still owned
+under the metadata gate and external item scope; the Xet route has no poison
+step. If ownership cannot be verified nothing is removed and the durable flag
+remains the guard, so the next run re-proves or discards. Publication itself is
+refused while a known digest's proof is still pending.
 Verify "none" is the explicit no-hash opt-out. The single-request `.part` has no
 separate proof-pending flag (its `framing_complete` field records response
 framing, not a content proof): when a proof is required (sha256/etag, inherited
@@ -944,7 +1138,13 @@ the writer. `tmp-<name>` maps to the logical `blobs/<name>` key; the
 `tmp-path-` namespace remains disjoint from canonical blob domains. Flat cleanup
 uses the destination item path and acquires no sibling `.incomplete.lock` file.
 With an exclusive holder or an unproven record, cleanup leaves artifacts
-untouched. Own explicit-cancel cleanup runs before scope release. External cleanup
+untouched. Own explicit-cancel cleanup runs before scope release. A preserved
+Xet pair is removed only claim-checked and only when its record is proven owned
+by the exact current fence or independent self/death evidence: after the same
+artifact was published by the HTTP route, or its blob already existed and links
+were repaired, and on explicit cancel/dismiss cleanup (the in-flight cancel
+path honors `CleanupPartialsOnCancel`). A foreign or unproven Xet record keeps
+its bytes and diagnostic; pause and internal abort preserve it. External cleanup
 cannot distinguish a job's earlier bytes from another current owner of that
 destination, so it leaves the destination alone even if the cancelling job once
 wrote there.
@@ -1049,7 +1249,9 @@ delivering data. `BackoffInitial` and `BackoffMax` default to 400ms and 10s. A
 `Retry-After` header or the Hub `RateLimit` header raises the wait to the larger
 server-requested time, capped at 5 minutes. `Settings.StallTimeout` defaults to
 20s: it aborts a body read that delivers no bytes for the configured duration
-and retries from the current on-disk offset; `"0"` disables it. A stall or
+and retries from the current on-disk offset; `"0"` disables it. The Xet
+transport applies the same resolved timeout to its helper's write-progress
+heartbeats instead of a body read. A stall or
 truncated-body retry runs on a client whose transport is cloned from the shared
 client and starts with an empty connection pool, so the retry cannot reuse the
 pooled HTTP/2 connection even while sibling streams keep it active on the shared

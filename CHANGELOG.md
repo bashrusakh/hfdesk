@@ -5,6 +5,45 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.4.0-beta.3] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.3.md](docs/releases/1.4.0-beta.3.md).
+
+### Added
+
+- The `hfdesk` binary can carry its platform's Xet helper inside a single executable: when no installed helper is found, HFDesk extracts the embedded copy to a private content-addressed directory under the per-user cache (`HFDesk/xet-helper`), verifies it by SHA-256, reuses a matching file, prunes stale versions, and falls back to HTTP on any extraction failure (#143).
+- The embedded helper ships gzip-compressed: the payload adds about 6 MiB to the executable instead of the Linux helper's 16.7 MB, is decompressed under a fixed size bound, and is verified over the decompressed bytes before anything is written (#143).
+- Release archives beside the raw binaries: `hfdesk-<os>-<arch>-<tag>.tar.gz` on Linux and macOS and `.zip` on Windows, each with the platform's binaries, a README and the Xet helper where one exists; raw binaries and helper assets remain published, and `checksums.txt` covers the archives too (#143).
+
+### Changed
+
+- Release builds cache the Rust helper's cargo registry, git checkouts and `target/` directory, keyed by runner OS, rustc version and `Cargo.lock`, so a cache miss only rebuilds (#143).
+- The native Xet documentation now matches the implementation: omitting `xetEnabled` in a settings update preserves the current value, and a manually installed Unix helper needs the executable bit (`chmod +x hfdesk-xet`) (#143).
+
+## [1.4.0-beta.2] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.2.md](docs/releases/1.4.0-beta.2.md).
+
+### Added
+
+- Native Xet helper release assets for macOS arm64 (`hfdesk-xet_darwin_arm64_<tag>`) and Windows amd64 (`hfdesk-xet_windows_amd64_<tag>.exe`) beside the existing Linux amd64 helper; macOS amd64 and Linux arm64 release assets remain HTTP-only (#143).
+- A **Native Xet downloads** setting (`xetEnabled` in the settings API, `xet-enabled` in the config file) to disable the native Xet transport; it is enabled by default, and disabling it performs no helper probe, Xet metadata request or helper process, so every transfer stays on HTTP (#143).
+- The Xet helper supports safe staging-file opens on Windows: it rejects reparse points and anything that is not a regular file of exactly the declared size, and keeps the handle for bounded writes (#143).
+
+## [1.4.0-beta.1] - 2026-12-15
+
+Beta build of the upcoming `v1.4.0`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.4.0-beta.1.md](docs/releases/1.4.0-beta.1.md).
+
+### Added
+
+- Optional native Xet downloads through an `hfdesk-xet` helper installed beside the executable and built on the official hf-xet stack; without a usable helper or Xet metadata, downloads keep the HTTP path (#143).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).

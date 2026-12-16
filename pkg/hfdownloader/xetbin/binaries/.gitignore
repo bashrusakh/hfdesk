@@ -1,0 +1,4 @@
+# Embedded Xet helper payloads are build inputs, never committed. A release
+# build places exactly the matching hfdesk-xet_<goos>_<goarch>[.exe] here
+# before compiling, and removes it afterwards.
+hfdesk-xet_*

@@ -852,9 +852,10 @@
                       <button type="button" class="speed-btn" data-mbit="0">Unlim</button>
                     </div>
                     <div class="speed-field">
-                      <input type="number" id="maxSpeed" min="0" step="0.5" placeholder="unlimited">
+                      <input type="number" id="maxSpeed" min="0" step="0.5" placeholder="unlimited" aria-describedby="maxSpeedHelp">
                       <span class="speed-unit">Mbit/s</span>
                     </div>
+                    <p class="form-hint" id="maxSpeedHelp" style="margin-top:0">Applies to new downloads. The speed limit applies to HTTP transfers and does not throttle native Xet transfers.</p>
                   </div>
                 </div>
                 <div class="settings-row">
@@ -875,6 +876,15 @@
                       <option value="sha256">SHA-256</option>
                       <option value="none">None</option>
                     </select>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <label class="checkbox-label" for="xetEnabled">
+                    <input type="checkbox" id="xetEnabled" aria-describedby="xetEnabledHelp">
+                    <span>Native Xet downloads</span>
+                  </label>
+                  <div class="settings-control">
+                    <p class="form-hint" id="xetEnabledHelp" style="margin-top:0">Uses the built-in Xet helper when the build has one, otherwise the hfdesk-xet helper beside the executable; falls back to HTTP when no helper is usable.</p>
                   </div>
                 </div>
                 <div class="settings-row">
