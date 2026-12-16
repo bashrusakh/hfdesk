@@ -225,15 +225,19 @@ func xetWireRangeUnits(units []RangeProgress) []xetWireUnit {
 
 // xetStartFrameLenFor returns the encoded length of the start_transfer line
 // carrying units for the given wire identities and real assignment fields.
-// Staging path and auth values go through JSON encoding, so their escaping is
-// accounted for exactly.
-func xetStartFrameLenFor(transferID, fileID string, size int64, staging string, auth xetAuthDescriptor, units []xetWireUnit) int {
+// unitTotal is the assignment's full unit count exactly as start_transfer
+// declares it, so a batch template is sized correctly even when units is
+// empty; passing zero would undercount the count's digits. Staging path and
+// auth values go through JSON encoding, so their escaping is accounted for
+// exactly.
+func xetStartFrameLenFor(transferID, fileID string, size int64, staging string, auth xetAuthDescriptor, unitTotal int, units []xetWireUnit) int {
 	wire := xetWireStartTransfer{
 		Type:        "start_transfer",
 		TransferID:  transferID,
 		XetFileID:   fileID,
 		Size:        size,
 		Units:       units,
+		UnitTotal:   unitTotal,
 		StagingPath: staging,
 		Auth:        xetWireAuth{CASURL: auth.casURL, AccessToken: auth.token, ExpiresAt: auth.expiresAt},
 	}
@@ -267,41 +271,47 @@ func xetUnitMemberLen(u xetUnit) int {
 
 // xetBatchUnits splits one assignment into consecutive batches that each fit
 // max bytes: the first as the start_transfer frame of this assignment, the rest
-// as continuation frames under the same transfer id. Units keep their order,
-// so the helper validates every batch against the previous one. ok=false means
-// even a single unit cannot be framed, which a bounded assignment with a sane
-// line limit cannot reach.
-func xetBatchUnits(units []xetUnit, transferID string, size int64, staging string, auth xetAuthDescriptor, max int) ([][]xetUnit, bool) {
+// as continuation frames under the same transfer id. transferID and fileID are
+// the identities the frames will actually carry, so live batching is not
+// over-conservative; the pre-assignment estimate, which has no identities yet,
+// is the only caller that probes them at their wire bounds. Units keep their
+// order, so the helper validates every batch against the previous one.
+//
+// The batches are consecutive sub-slices of units, never copies: a large
+// assignment is split by boundaries alone, so memory stays the assignment's
+// own array plus one header per batch. ok=false means even a single unit
+// cannot be framed, which a bounded assignment with a sane line limit cannot
+// reach.
+func xetBatchUnits(units []xetUnit, transferID, fileID string, size int64, staging string, auth xetAuthDescriptor, max int) ([][]xetUnit, bool) {
 	if len(units) == 0 {
 		return nil, false
 	}
-	startBase := xetStartFrameLenFor(strings.Repeat("t", xetControlMaxTransferID), strings.Repeat("f", xetControlMaxFileID), size, staging, auth, []xetWireUnit{})
+	startBase := xetStartFrameLenFor(transferID, fileID, size, staging, auth, len(units), []xetWireUnit{})
 	contBase := xetContinueFrameLen(transferID, []xetWireUnit{})
 	var batches [][]xetUnit
-	current := make([]xetUnit, 0, len(units))
+	start := 0
 	used := startBase
-	for _, u := range units {
+	for i, u := range units {
 		memberLen := xetUnitMemberLen(u)
 		cost := memberLen
-		if len(current) > 0 {
+		if i > start {
 			cost++ // the separating comma
 		}
 		if used+cost > max {
-			if len(current) == 0 {
+			if i == start {
 				return nil, false
 			}
-			batches = append(batches, current)
-			current = make([]xetUnit, 0, len(units))
+			batches = append(batches, units[start:i])
+			start = i
 			used = contBase
 			cost = memberLen
 			if used+cost > max {
 				return nil, false
 			}
 		}
-		current = append(current, u)
 		used += cost
 	}
-	return append(batches, current), true
+	return append(batches, units[start:]), true
 }
 
 // xetHelperMessage is the union of helper-to-client messages. Pointer fields
@@ -1917,7 +1927,7 @@ func (c *xetHelperClient) sendStart(ctx context.Context, t *xetTransferState) (h
 		return false, errors.New("xet helper client: no usable CAS session for the transfer")
 	}
 	c.learnAuthSecrets(auth)
-	batches, ok := xetBatchUnits(t.units, t.id, t.size, t.staging, auth, c.opts.MaxLineBytes)
+	batches, ok := xetBatchUnits(t.units, t.id, t.fileID, t.size, t.staging, auth, c.opts.MaxLineBytes)
 	if !ok {
 		return false, newXetProtocolError("the assignment cannot be framed within the line limit")
 	}
@@ -1993,6 +2003,13 @@ func (c *xetHelperClient) learnAuthSecrets(auth xetAuthDescriptor) {
 // starts before the supervised write, so a helper that stopped reading stdin
 // cannot extend the cancellation past CancelTimeout.
 //
+// The acknowledgement loop only collects the unit reports the helper already
+// delivered; keep runs after the loop's outcome is decided. A checkpoint can be
+// slow (payload sync, a progress callback), and running it inline would let it
+// postpone both the terminal acknowledgement and the escalation past the
+// deadline. The collected reports are still handed to keep before returning, so
+// no durable unit progress is lost.
+//
 // Blast radius: the transfers of one client share one helper process. If the
 // cancelled transfer does not acknowledge within CancelTimeout, escalation
 // ends that process, so sibling transfers fail deterministically with the
@@ -2005,25 +2022,42 @@ func (c *xetHelperClient) cancelTransfer(t *xetTransferState, ctx context.Contex
 		c.escalate()
 		return ctx.Err()
 	}
+	var pending []xetUnit
 	for {
 		select {
 		case ev := <-t.events:
 			if ev.kind == xetEventUnit {
 				if keep != nil {
-					_ = keep(ev.unit)
+					pending = append(pending, ev.unit)
 				}
 				continue
 			}
 			// Only a terminal message acknowledges the cancellation; an
 			// ordinary in-loop cancel leaves a unit uncheckpointed on
 			// purpose (the next run re-requests it).
+			checkpointXetUnits(keep, pending)
 			return ctx.Err()
 		case <-timer.C:
 			c.escalate()
+			checkpointXetUnits(keep, pending)
 			return ctx.Err()
 		case <-c.sessionDone:
+			checkpointXetUnits(keep, pending)
 			return ctx.Err()
 		}
+	}
+}
+
+// checkpointXetUnits hands the unit reports collected during a cancellation to
+// the checkpoint callback, in the order the helper delivered them. It runs
+// after the cancellation outcome, so a slow checkpoint is paid once here
+// instead of inside the acknowledgement deadline.
+func checkpointXetUnits(keep func(xetUnit) error, units []xetUnit) {
+	if keep == nil {
+		return
+	}
+	for _, u := range units {
+		_ = keep(u)
 	}
 }
 

@@ -217,15 +217,16 @@ func (l xetLayout) index(u xetUnit) int {
 
 // xetStartFrameLen returns the encoded length of the start_transfer control
 // line that would carry units for this assignment. Transfer and file
-// identities are probed at their wire bounds, while size, staging path and CAS
-// session are the assignment's real values: those are the fields the
-// checkpoint knows before the driver runs. This is the fresh-layout bound; a
-// resumed layout is delivered in batches and is never bounded or rewritten.
+// identities are probed at their wire bounds, while size, staging path, CAS
+// session and the full unit count are the assignment's real values: those are
+// the fields the checkpoint knows before the driver runs. This is the
+// fresh-layout bound; a resumed layout is delivered in batches and is never
+// bounded or rewritten.
 func xetStartFrameLen(size int64, staging string, auth xetAuthDescriptor, units []RangeProgress) int {
 	return xetStartFrameLenFor(
 		strings.Repeat("t", xetControlMaxTransferID),
 		strings.Repeat("f", xetControlMaxFileID),
-		size, staging, auth, xetWireRangeUnits(units))
+		size, staging, auth, len(units), xetWireRangeUnits(units))
 }
 
 // xetStartFrameFits reports whether that line stays within the control

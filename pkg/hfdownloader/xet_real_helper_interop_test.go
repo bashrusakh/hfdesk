@@ -322,7 +322,7 @@ func runXetRealHelperProtocolInterop(t *testing.T, helper string) {
 	for i := range batchedUnits {
 		batchedUnits[i] = xetUnit{Start: int64(i), End: int64(i)}
 	}
-	if batches, ok := xetBatchUnits(batchedUnits, "t-interop", batchedSize, batchedStaging, auth, xetControlMaxLineBytes); !ok || len(batches) < 2 {
+	if batches, ok := xetBatchUnits(batchedUnits, "t-interop", xetTestFileID, batchedSize, batchedStaging, auth, xetControlMaxLineBytes); !ok || len(batches) < 2 {
 		t.Fatalf("the %d-unit assignment was not split into batches: ok=%v batches=%d", len(batchedUnits), ok, len(batches))
 	}
 	batchedErr := client.Transfer(transferCtx, xetTransferRequest{

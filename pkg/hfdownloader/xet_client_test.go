@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1176,7 +1177,8 @@ func TestXetBatchUnitsRespectsTheLineBoundAtTheWireBounds(t *testing.T) {
 		units[i] = xetUnit{Start: start, End: start + 1023}
 	}
 	transferID := strings.Repeat("t", xetControlMaxTransferID)
-	batches, ok := xetBatchUnits(units, transferID, size, staging, auth, xetControlMaxLineBytes)
+	fileID := strings.Repeat("f", xetControlMaxFileID)
+	batches, ok := xetBatchUnits(units, transferID, fileID, size, staging, auth, xetControlMaxLineBytes)
 	if !ok || len(batches) < 2 {
 		t.Fatalf("batches = %d, ok = %v; want a bounded split", len(batches), ok)
 	}
@@ -1208,6 +1210,133 @@ func TestXetBatchUnitsRespectsTheLineBoundAtTheWireBounds(t *testing.T) {
 	}
 	if !slices.Equal(seen, units) {
 		t.Fatalf("batches cover %d units, want the exact %d in order", len(seen), count)
+	}
+}
+
+// TestXetBatchUnitsSizesTheStartFrameWithTheFullUnitTotal pins that the first
+// frame is measured with the assignment's real unit_total. The base is measured
+// on an empty units template, so a zero default would undercount the count's
+// digits and accept a frame the helper would reject as oversized.
+func TestXetBatchUnitsSizesTheStartFrameWithTheFullUnitTotal(t *testing.T) {
+	const count = 4000 // a multi-digit unit_total
+	auth := xetAuthDescriptor{
+		casURL:    "https://cas.example.test/xet",
+		token:     fakeXetToken,
+		expiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	staging := filepath.Join(string(filepath.Separator), strings.Repeat("s", 900), "model.bin.incomplete")
+	transferID := "t-4242-7"
+	fileID := strings.Repeat("a", 64)
+	units := make([]xetUnit, count)
+	for i := range units {
+		units[i] = xetUnit{Start: int64(i), End: int64(i)}
+	}
+	exact := xetStartFrameLenFor(transferID, fileID, count, staging, auth, count, xetWireUnits(units[:1]))
+
+	// Exactly at the limit the one-unit start frame fits.
+	batches, ok := xetBatchUnits(units, transferID, fileID, count, staging, auth, exact)
+	if !ok {
+		t.Fatalf("no batch at the exact one-unit limit of %d bytes", exact)
+	}
+	if len(batches[0]) != 1 {
+		t.Fatalf("first batch holds %d units, want exactly the 1 unit that fits %d bytes", len(batches[0]), exact)
+	}
+	// The frame the client actually sends is exactly that long.
+	line, err := json.Marshal(xetWireStartTransfer{
+		Type:        "start_transfer",
+		TransferID:  transferID,
+		XetFileID:   fileID,
+		Size:        count,
+		Units:       xetWireUnits(batches[0]),
+		UnitTotal:   count,
+		StagingPath: staging,
+		Auth:        xetWireAuth{CASURL: auth.casURL, AccessToken: auth.token, ExpiresAt: auth.expiresAt},
+	})
+	if err != nil {
+		t.Fatalf("encode the first frame: %v", err)
+	}
+	if len(line) != exact {
+		t.Fatalf("first frame is %d bytes, want the %d-byte estimate", len(line), exact)
+	}
+	// One byte less: even the single unit no longer fits.
+	if batches, ok := xetBatchUnits(units, transferID, fileID, count, staging, auth, exact-1); ok {
+		t.Fatalf("batches = %d, ok = true; want no batch one byte under the one-unit frame", len(batches))
+	}
+}
+
+// TestXetBatchUnitsSizesLiveBatchesWithTheirRealIDs pins that produced batches
+// are measured with the identities they will actually carry. A live assignment
+// knows its short transfer and file ids; only the pre-assignment estimate, which
+// has none yet, may probe them at their wire bounds.
+func TestXetBatchUnitsSizesLiveBatchesWithTheirRealIDs(t *testing.T) {
+	const count = 5000
+	auth := xetAuthDescriptor{
+		casURL:    "https://cas.example.test/xet",
+		token:     fakeXetToken,
+		expiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	staging := filepath.Join(t.TempDir(), "model.bin.incomplete")
+	transferID := "t-1-1"
+	fileID := "abcdef"
+	units := make([]xetUnit, count)
+	for i := range units {
+		units[i] = xetUnit{Start: int64(i), End: int64(i)}
+	}
+	const want = 8
+	exact := xetStartFrameLenFor(transferID, fileID, count, staging, auth, count, xetWireUnits(units[:want]))
+	batches, ok := xetBatchUnits(units, transferID, fileID, count, staging, auth, exact)
+	if !ok {
+		t.Fatalf("no batch at the exact %d-unit limit of %d bytes", want, exact)
+	}
+	if len(batches[0]) != want {
+		t.Fatalf("first batch holds %d units, want the %d that fit with the real ids", len(batches[0]), want)
+	}
+	placeholder := xetStartFrameLenFor(
+		strings.Repeat("t", xetControlMaxTransferID),
+		strings.Repeat("f", xetControlMaxFileID),
+		count, staging, auth, count, xetWireUnits(units[:want]))
+	if placeholder <= exact {
+		t.Fatalf("worst-case ids measure %d bytes, real ids %d; want the placeholder estimate to be longer", placeholder, exact)
+	}
+}
+
+// TestXetBatchUnitsSplitsALargeAssignmentWithoutCopyingIt proves the batches of
+// a large assignment are consecutive windows of the transfer-owned array, not
+// one full-size copy per batch, so retained memory stays the assignment plus one
+// header per batch.
+func TestXetBatchUnitsSplitsALargeAssignmentWithoutCopyingIt(t *testing.T) {
+	const count = 10000
+	units := make([]xetUnit, count)
+	for i := range units {
+		units[i] = xetUnit{Start: int64(i) * 4, End: int64(i)*4 + 3}
+	}
+	auth := xetAuthDescriptor{casURL: "https://cas.example.test/xet", token: fakeXetToken, expiresAt: 1}
+	staging := filepath.Join(string(filepath.Separator), "srv", "cache", "model.bin.incomplete")
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	batches, ok := xetBatchUnits(units, "t-1", "f-1", count*4, staging, auth, 512)
+	runtime.ReadMemStats(&after)
+	if !ok || len(batches) < 100 {
+		t.Fatalf("batches = %d, ok = %v; want the large assignment finely split", len(batches), ok)
+	}
+	offset := 0
+	for i, batch := range batches {
+		if len(batch) == 0 {
+			t.Fatalf("batch %d is empty", i)
+		}
+		if &batch[0] != &units[offset] {
+			t.Fatalf("batch %d starts at offset %d, want the assignment's own unit %d", i, batch[0].Start, units[offset].Start)
+		}
+		offset += len(batch)
+	}
+	if offset != count {
+		t.Fatalf("batches cover %d units, want %d", offset, count)
+	}
+	// A copy-per-batch implementation allocates the whole assignment for every
+	// batch (tens of MB here); windows allocate only the batch headers.
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+		t.Fatalf("batching allocated %d bytes, want no per-batch copy of the assignment", allocated)
 	}
 }
 
@@ -2250,6 +2379,72 @@ func TestXetClientCancelIsBoundedWithABlockedControlWrite(t *testing.T) {
 	case <-process.waitDone:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the helper was not killed and reaped after the blocked cancel")
+	}
+	assertXetClientStopped(t, client)
+}
+
+// TestXetClientCancelEscalatesWhileACheckpointIsSlow proves the cancellation
+// deadline keeps governing when the checkpoint callback is slow: an
+// unacknowledged cancel must still kill and reap the helper at CancelTimeout,
+// and the unit reports delivered before that escalation are checkpointed
+// afterwards instead of being lost.
+func TestXetClientCancelEscalatesWhileACheckpointIsSlow(t *testing.T) {
+	client, _ := newFakeXetClient(t, "cancel_ignore", func(o *xetHelperClientOptions) {
+		o.CancelTimeout = 100 * time.Millisecond
+		o.KillTimeout = 2 * time.Second
+	})
+	if _, err := client.probe(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	if process == nil {
+		t.Fatal("the helper was never spawned")
+	}
+	reported := []xetUnit{{Start: 0, End: 7}, {Start: 8, End: 15}}
+	transfer := &xetTransferState{id: "t-slow-checkpoint", events: make(chan xetTransferEvent, len(reported)+2)}
+	for _, u := range reported {
+		transfer.events <- xetTransferEvent{kind: xetEventUnit, unit: u}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	entered := make(chan xetUnit, len(reported))
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	checkpointed := make(chan []xetUnit, 1)
+	go func() {
+		var units []xetUnit
+		err := client.cancelTransfer(transfer, ctx, func(u xetUnit) error {
+			entered <- u
+			<-release
+			units = append(units, u)
+			return nil
+		})
+		checkpointed <- units
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the checkpoint callback never ran")
+	}
+	// The first checkpoint is deliberately slow; the cancel deadline must
+	// still escalate and reap the helper meanwhile.
+	select {
+	case <-process.waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a slow checkpoint postponed the cancel escalation")
+	}
+	close(release)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelTransfer = %v, want context.Canceled", err)
+	}
+	if got := <-checkpointed; !slices.Equal(got, reported) {
+		t.Fatalf("checkpointed units = %v, want every delivered report %v", got, reported)
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
 	}
 	assertXetClientStopped(t, client)
 }
