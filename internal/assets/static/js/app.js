@@ -5501,10 +5501,10 @@ async function loadRepositoryDetails(entry) {
       syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
       $('#retries').value = data.retries ?? 4;
       $('#verify').value = data.verify || 'size';
-      // Xet is enabled by default; a missing field (older server) keeps that
-      // default rather than silently opting out.
+      // Xet is opt-in: only an explicit true from the server checks the box;
+      // a missing field (older server) keeps the unchecked default.
       const xetEnabledInput = $('#xetEnabled');
-      if (xetEnabledInput) xetEnabledInput.checked = data.xetEnabled !== false;
+      if (xetEnabledInput) xetEnabledInput.checked = data.xetEnabled === true;
       $('#endpoint').value = data.endpoint || '';
       const ramGbInput = $('#availableRamGb');
       if (ramGbInput) {
@@ -5714,8 +5714,9 @@ async function loadRepositoryDetails(entry) {
       retries: Number.isNaN(retries) ? 4 : retries,
       verify: $('#verify')?.value || 'size',
       // Always explicit: the server treats an omitted xetEnabled as preserve,
-      // and the checkbox is the user's current intent for this save.
-      xetEnabled: $('#xetEnabled')?.checked ?? true,
+      // and the checkbox is the user's current intent for this save. The
+      // fallback matches the opt-in default when the control is absent.
+      xetEnabled: $('#xetEnabled')?.checked ?? false,
       endpoint: $('#endpoint')?.value || '',
       // RAM budget for the recommended GGUF quantization: empty/invalid or
       // non-positive input clears the budget (0 = unset).
@@ -5883,7 +5884,7 @@ async function loadRepositoryDetails(entry) {
     syncSpeedPresets();
     setVal('#retries', '4');
     setVal('#verify', 'size');
-    setChecked('#xetEnabled', true);
+    setChecked('#xetEnabled', false);
     setVal('#endpoint', '');
     setVal('#availableRamGb', '');
     setVal('#proxyUrl', '');
