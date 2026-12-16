@@ -34,6 +34,9 @@ const (
 	xetFakeModeEnv     = "HFDESK_XET_FAKE_MODE"
 	xetFakeMarkerEnv   = "HFDESK_XET_FAKE_MARKER"
 	xetFakeOversizeEnv = "HFDESK_XET_FAKE_OVERSIZE"
+	// xetFakeProgressEnv selects the malformed progress variant of the
+	// bad_progress mode.
+	xetFakeProgressEnv = "HFDESK_XET_FAKE_PROGRESS"
 	// xetFakeEchoAuthEnv makes the fake write each received CAS session to
 	// stderr, so a test can prove the redaction capture already knows it.
 	xetFakeEchoAuthEnv = "HFDESK_XET_FAKE_ECHO_AUTH"
@@ -96,6 +99,16 @@ func (h *fakeXetHelper) record(format string, args ...any) {
 	}
 	_, _ = fmt.Fprintf(f, format+"\n", args...)
 	_ = f.Close()
+}
+
+// progress sends one progress heartbeat for the assignment and records its
+// exact wire form, so a test can prove it carries control data only.
+func (h *fakeXetHelper) progress(msg *fakeXetClientMessage, bytes int64) {
+	message := map[string]any{"type": "progress", "transfer_id": msg.TransferID, "bytes": bytes}
+	if line, err := json.Marshal(message); err == nil {
+		h.record("progress-line:%s", line)
+	}
+	h.send(message)
 }
 
 // succeed writes and reports every assigned unit, then the transfer success.
@@ -167,6 +180,42 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 			return 0, false
 		}
 		h.send(map[string]any{"type": "error", "class": "unsupported", "fatal": false, "transfer_id": msg.TransferID, "pre_start": true})
+	case "progress_keepalive":
+		// Regular heartbeats keep the watchdog fed well past its timeout
+		// before the transfer succeeds.
+		for i := 1; i <= 8; i++ {
+			h.progress(msg, int64(i*2))
+			time.Sleep(20 * time.Millisecond)
+		}
+		h.succeed(msg)
+	case "progress_stall":
+		// Heartbeats advance for a while and then stop while the helper
+		// stays alive: only the watchdog can end this transfer. A cancel is
+		// acknowledged like cancel_ack.
+		h.record("started")
+		for i := 1; i <= 4; i++ {
+			h.progress(msg, int64(i*4))
+			time.Sleep(20 * time.Millisecond)
+		}
+		h.record("progress-stopped")
+	case "bad_progress":
+		// One malformed heartbeat per variant; the client must reject it.
+		switch os.Getenv(xetFakeProgressEnv) {
+		case "missing_transfer":
+			h.send(map[string]any{"type": "progress", "bytes": 4})
+		case "missing_bytes":
+			h.send(map[string]any{"type": "progress", "transfer_id": msg.TransferID})
+		case "negative":
+			h.progress(msg, -1)
+		case "oversize":
+			h.progress(msg, msg.Size+1)
+		case "repeat":
+			h.progress(msg, 4)
+			h.progress(msg, 4)
+		case "regress":
+			h.progress(msg, 8)
+			h.progress(msg, 4)
+		}
 	case "network_event":
 		h.send(map[string]any{"type": "error", "class": "network", "fatal": false, "transfer_id": msg.TransferID})
 	case "partial_crash":
@@ -253,6 +302,9 @@ func (h *fakeXetHelper) cancel(msg *fakeXetClientMessage) (int, bool) {
 	switch h.mode {
 	case "cancel_ack":
 		h.record("ack")
+		h.send(map[string]any{"type": "error", "class": "cancelled", "fatal": false, "transfer_id": msg.TransferID})
+	case "progress_stall":
+		h.record("cancel-received")
 		h.send(map[string]any{"type": "error", "class": "cancelled", "fatal": false, "transfer_id": msg.TransferID})
 	case "cancel_ignore":
 		h.record("cancel-ignored")
@@ -1976,6 +2028,261 @@ func TestXetClientCancelTimeoutKillsAndReaps(t *testing.T) {
 	assertXetClientStopped(t, client)
 }
 
+// ── Progress heartbeats and the stall watchdog ───────────────────────
+
+// fakeProgressLines returns the progress messages the fake recorded, parsed.
+func fakeProgressLines(t *testing.T, marker string) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read the marker: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "progress-line:") {
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "progress-line:")), &msg); err != nil {
+			t.Fatalf("parse a recorded progress line %q: %v", line, err)
+		}
+		out = append(out, msg)
+	}
+	return out
+}
+
+// Regular heartbeats keep the watchdog fed: a transfer that runs longer than
+// the stall timeout still succeeds, and each heartbeat is control data only.
+func TestXetClientProgressPreventsTheStallWatchdog(t *testing.T) {
+	client, marker := newFakeXetClient(t, "progress_keepalive", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 150 * time.Millisecond
+	})
+	req := fakeXetTransferRequest(t)
+	var reported []xetUnit
+	start := time.Now()
+	err := client.Transfer(context.Background(), req, func(u xetUnit) error {
+		reported = append(reported, u)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Transfer: %v (the watchdog fired despite regular progress)", err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("transfer finished after %s, before the stall timeout was exercised", elapsed)
+	}
+	if !slices.Equal(reported, req.Units) {
+		t.Fatalf("reported units = %v, want %v", reported, req.Units)
+	}
+	progress := fakeProgressLines(t, marker)
+	if len(progress) < 2 {
+		t.Fatalf("recorded progress messages = %d, want the heartbeat stream", len(progress))
+	}
+	var last float64
+	for _, msg := range progress {
+		if len(msg) != 3 || msg["type"] != "progress" {
+			t.Fatalf("progress message carries more than control data: %v", msg)
+		}
+		if _, ok := msg["transfer_id"].(string); !ok {
+			t.Fatalf("progress message has no transfer id: %v", msg)
+		}
+		bytes, ok := msg["bytes"].(float64)
+		if !ok {
+			t.Fatalf("progress message has no byte count: %v", msg)
+		}
+		if bytes <= last || bytes > 16 {
+			t.Fatalf("progress %v is not monotonic and bounded after %v", bytes, last)
+		}
+		last = bytes
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// A helper that stays alive but stops writing is bounded by the watchdog: the
+// transfer is cancelled within its bound and returns a network-eligible stall,
+// never a cancellation.
+func TestXetClientStallWatchdogCancelsAndIsNetworkEligible(t *testing.T) {
+	client, marker := newFakeXetClient(t, "progress_stall", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 100 * time.Millisecond
+		o.CancelTimeout = 2 * time.Second
+	})
+	start := time.Now()
+	err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+	elapsed := time.Since(start)
+	var stallErr *xetStallError
+	if !errors.As(err, &stallErr) {
+		t.Fatalf("transfer error = %v, want the stall outcome", err)
+	}
+	if !errors.Is(err, errXetStall) || !isXetHTTPFallbackEligible(err) {
+		t.Fatalf("stall error %v is not network-eligible", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("stall error %v was masked as a cancellation", err)
+	}
+	if elapsed < 100*time.Millisecond || elapsed > 10*time.Second {
+		t.Fatalf("watchdog outcome after %s, want it bounded by the 100ms stall timeout", elapsed)
+	}
+	waitXetMarker(t, marker, "cancel-received")
+	// The helper acknowledged the cancel, so no escalation killed it.
+	client.mu.Lock()
+	process := client.proc
+	client.mu.Unlock()
+	select {
+	case <-process.waitDone:
+		t.Fatal("the helper was killed although it acknowledged the cancel")
+	default:
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// An explicit zero disables the watchdog: the same silent helper is only
+// stopped by the caller's own cancellation.
+func TestXetClientZeroStallTimeoutDisablesTheWatchdog(t *testing.T) {
+	client, _ := newFakeXetClient(t, "progress_stall", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 0
+		o.CancelTimeout = 2 * time.Second
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	errs := make(chan error, 1)
+	go func() { errs <- client.Transfer(ctx, fakeXetTransferRequest(t), func(xetUnit) error { return nil }) }()
+	// Longer than the stall timeout of the armed tests: nothing may fire.
+	time.Sleep(250 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-errs:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("transfer error = %v, want the caller's cancellation", err)
+		}
+		if errors.Is(err, errXetStall) {
+			t.Fatalf("a disabled watchdog produced %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transfer did not return after cancellation")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A caller cancellation with the watchdog armed stays a cancellation: it is
+// never relabelled as a stall.
+func TestXetClientUserCancellationIsNotAMaskedStall(t *testing.T) {
+	client, _ := newFakeXetClient(t, "progress_stall", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 5 * time.Second // armed, cannot fire before the cancel
+		o.CancelTimeout = 2 * time.Second
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	errs := make(chan error, 1)
+	go func() { errs <- client.Transfer(ctx, fakeXetTransferRequest(t), func(xetUnit) error { return nil }) }()
+	time.Sleep(150 * time.Millisecond) // past the fake's heartbeats
+	cancel()
+	select {
+	case err := <-errs:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("transfer error = %v, want the caller's cancellation", err)
+		}
+		if errors.Is(err, errXetStall) {
+			t.Fatalf("the watchdog masked the caller's cancellation with %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transfer did not return after cancellation")
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// A malformed heartbeat - missing fields, negative or over-size bytes, or a
+// value that does not advance - is a protocol violation, never a silent
+// continue and never an HTTP fallback.
+func TestXetClientMalformedProgressIsRejected(t *testing.T) {
+	for _, variant := range []string{"missing_transfer", "missing_bytes", "negative", "oversize", "repeat", "regress"} {
+		t.Run(variant, func(t *testing.T) {
+			client, _ := newFakeXetClient(t, "bad_progress", func(o *xetHelperClientOptions) {
+				o.Env = append(o.Env, xetFakeProgressEnv+"="+variant)
+			})
+			err := client.Transfer(context.Background(), fakeXetTransferRequest(t), func(xetUnit) error { return nil })
+			if !errors.Is(err, errXetHelperProtocol) {
+				t.Fatalf("transfer error = %v, want a classified protocol error", err)
+			}
+			if isXetHTTPFallbackEligible(err) {
+				t.Fatalf("protocol error %v must not authorize the HTTP fallback", err)
+			}
+			if err := client.Close(context.Background()); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			assertXetClientStopped(t, client)
+		})
+	}
+}
+
+// A heartbeat for a transfer that already reached its terminal event (or
+// returned) is late: it is ignored and never signals activity.
+func TestXetClientProgressAfterTerminalIsIgnored(t *testing.T) {
+	client := newBareXetClient(t)
+	transfer := &xetTransferState{
+		id:       "t-1",
+		size:     16,
+		finished: true,
+		events:   make(chan xetTransferEvent, 2),
+		progress: make(chan struct{}, 1),
+	}
+	client.transfers["t-1"] = transfer
+	bytes := int64(16)
+	if !client.routeProgress(xetHelperMessage{Type: "progress", TransferID: "t-1", Bytes: &bytes}) {
+		t.Fatal("a late progress report was not ignored")
+	}
+	select {
+	case <-transfer.progress:
+		t.Fatal("a late progress report signalled activity")
+	default:
+	}
+	// A report for a transfer that already returned is late in the same way.
+	if !client.routeProgress(xetHelperMessage{Type: "progress", TransferID: "t-gone", Bytes: &bytes}) {
+		t.Fatal("an unknown transfer's progress report was not ignored")
+	}
+}
+
+// A stalled Xet transfer is network-eligible: the item finishes over HTTP, the
+// Xet pair is preserved for a later Xet resume, and the download does not fail.
+func TestDownloadFallsBackToHTTPAfterAStall(t *testing.T) {
+	payload := []byte("xet stall fallback payload")
+	metadata := http.Header{}
+	setXetMetadataHeaders(metadata, xetTestFileID, xetTestCommit, int64(len(payload)), xetTestAuthRoute)
+	server, counters := newXetDownloadHub(t, payload, metadata)
+	out := t.TempDir()
+
+	client, marker := newFakeXetClient(t, "progress_stall", func(o *xetHelperClientOptions) {
+		o.StallTimeout = 100 * time.Millisecond
+		o.CancelTimeout = 2 * time.Second
+	})
+	transport := &xetTransport{probe: client.probe, driver: client}
+	if err := runXetDownload(t, server.URL, out, transport); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	waitXetMarker(t, marker, "cancel-received")
+	if counters.resolveGet.Load() == 0 {
+		t.Fatal("the file was not finished over HTTP after the stall")
+	}
+	final := filepath.Join(out, "owner", "repo", "model.bin")
+	assertExactFile(t, final, payload)
+	assertXetPairPresent(t, final+".incomplete")
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// write is accepted by the owned writer and still pending at its deadline, so
+// the client's single control writer is provably blocked in the OS write. The
+// fake helper must have stopped reading stdin (the "stop_reading" mode): with
+// the pipe full, an accepted write can then never complete. A completed write
+// returns nil; a timeout without the handoff only means an earlier line is the
+// one in flight.
 // blockXetControlWriter fills the helper's stdin pipe until one supervised
 // write is accepted by the owned writer and still pending at its deadline, so
 // the client's single control writer is provably blocked in the OS write. The

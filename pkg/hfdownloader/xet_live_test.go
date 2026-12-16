@@ -487,7 +487,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 	// The transport is built here, from the same selection Download would use,
 	// so this test owns the run's helper process and can check its
 	// process-completion signal the moment Download returns.
-	tr := newInstalledXetTransport(ctx, helperDir, nil)
+	tr := newInstalledXetTransport(ctx, helperDir, nil, 0)
 	if tr == nil {
 		t.Fatal("the installed helper was not resolved")
 	}

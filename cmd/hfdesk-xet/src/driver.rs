@@ -292,6 +292,25 @@ impl TransferSession {
 
     fn on_worker(&mut self, event: WorkerEvent) -> Vec<HelperMessage> {
         match event {
+            WorkerEvent::Progress { transfer_id, bytes } => {
+                let suppressed = self.shutting_down
+                    || self
+                        .workers
+                        .get(&transfer_id)
+                        .is_none_or(|entry| entry.cancel_requested || entry.silent);
+                if suppressed {
+                    // A cancelled or shutting-down transfer never reports
+                    // activity; its bytes stay on disk for a later resume.
+                    return Vec::new();
+                }
+                match self.helper.report_progress(&transfer_id, bytes) {
+                    Ok(message) => vec![message],
+                    // Advisory activity only: an invalid heartbeat can never
+                    // affect durable state, so it is dropped instead of
+                    // failing the transfer.
+                    Err(_) => Vec::new(),
+                }
+            }
             WorkerEvent::CompletedUnit { transfer_id, unit } => {
                 let Some(entry) = self.workers.get(&transfer_id) else {
                     return Vec::new();
@@ -690,7 +709,8 @@ mod tests {
             let event = session.recv_timeout(remaining).expect("worker event");
             let is_done = matches!(&event, Event::Worker(WorkerEvent::Done { .. }));
             let transfer_id = match &event {
-                Event::Worker(WorkerEvent::CompletedUnit { transfer_id, .. })
+                Event::Worker(WorkerEvent::Progress { transfer_id, .. })
+                | Event::Worker(WorkerEvent::CompletedUnit { transfer_id, .. })
                 | Event::Worker(WorkerEvent::Done { transfer_id, .. }) => Some(transfer_id.clone()),
                 _ => None,
             };
@@ -706,6 +726,26 @@ mod tests {
             }
         }
         replies_by_transfer
+    }
+
+    /// Drops advisory progress heartbeats, which any running transfer may emit.
+    fn without_progress(replies: &[HelperMessage]) -> Vec<&HelperMessage> {
+        replies
+            .iter()
+            .filter(|reply| !matches!(reply, HelperMessage::Progress(_)))
+            .collect()
+    }
+
+    /// Next event that is not an advisory progress heartbeat.
+    fn next_non_progress(session: &mut TransferSession) -> Event {
+        loop {
+            let event = session
+                .recv_timeout(Duration::from_secs(10))
+                .expect("worker event");
+            if !matches!(event, Event::Worker(WorkerEvent::Progress { .. })) {
+                return event;
+            }
+        }
     }
 
     // ── Tests ──────────────────────────────────────────────────────────
@@ -726,10 +766,13 @@ mod tests {
         );
         let replies = pump_until_done(&mut session, 1);
         let replies = &replies["t-1"];
-        assert!(matches!(
-            replies.as_slice(),
-            [HelperMessage::CompletedUnit(_), HelperMessage::Success(_)]
-        ));
+        assert!(
+            matches!(
+                without_progress(replies).as_slice(),
+                [HelperMessage::CompletedUnit(_), HelperMessage::Success(_)]
+            ),
+            "{replies:?}"
+        );
         // Exact bytes were written to the assigned unit.
         let bytes = std::fs::read(&staging).expect("payload");
         assert_eq!(&bytes[..13], &[0x11; 13]);
@@ -856,7 +899,7 @@ mod tests {
             })]
         ));
         assert!(matches!(
-            replies["complete-1"].as_slice(),
+            without_progress(&replies["complete-1"]).as_slice(),
             [HelperMessage::CompletedUnit(_), HelperMessage::Success(_)]
         ));
     }
@@ -881,9 +924,7 @@ mod tests {
             Step::Continue(Vec::new())
         );
         assert!(session.is_shutting_down());
-        let event = session
-            .recv_timeout(Duration::from_secs(10))
-            .expect("worker done");
+        let event = next_non_progress(&mut session);
         assert_eq!(
             session.step(event),
             Step::Stop {
@@ -922,9 +963,7 @@ mod tests {
 
         let mut session = session_with_blocking(&staging);
         assert_eq!(session.step(Event::Eof), Step::Continue(Vec::new()));
-        let event = session
-            .recv_timeout(Duration::from_secs(10))
-            .expect("worker done");
+        let event = next_non_progress(&mut session);
         assert!(matches!(
             session.step(event),
             Step::Stop { code: 0, replies } if replies.is_empty()
@@ -1037,6 +1076,51 @@ mod tests {
             ),
             "{:?}",
             replies["fail-1"]
+        );
+    }
+
+    #[test]
+    fn progress_is_validated_and_suppressed_after_cancel() {
+        let scratch = Scratch::new("progress");
+        let staging = scratch.staged("payload.incomplete", 16);
+        let mut session = session_with_blocking(&staging);
+
+        let forward = |session: &mut TransferSession, bytes: u64| -> Vec<HelperMessage> {
+            replies_of(session.step(Event::Worker(WorkerEvent::Progress {
+                transfer_id: "block-1".to_string(),
+                bytes,
+            })))
+        };
+        assert!(
+            matches!(
+                forward(&mut session, 4).as_slice(),
+                [HelperMessage::Progress(_)]
+            ),
+            "a valid heartbeat is forwarded"
+        );
+        // Repeated, regressed and out-of-range reports are dropped.
+        assert!(forward(&mut session, 4).is_empty());
+        assert!(forward(&mut session, 2).is_empty());
+        assert!(forward(&mut session, 17).is_empty());
+        assert!(matches!(
+            forward(&mut session, 8).as_slice(),
+            [HelperMessage::Progress(_)]
+        ));
+
+        // Once cancelled, the transfer never reports activity again.
+        session.step(Event::Line(cancel_line("block-1")));
+        assert!(forward(&mut session, 12).is_empty());
+        let replies = pump_until_done(&mut session, 1);
+        assert!(
+            matches!(
+                replies["block-1"].as_slice(),
+                [HelperMessage::Error(ErrorReport {
+                    class: ErrorClass::Cancelled,
+                    ..
+                })]
+            ),
+            "{:?}",
+            replies["block-1"]
         );
     }
 

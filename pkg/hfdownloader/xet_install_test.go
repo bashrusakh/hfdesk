@@ -120,7 +120,7 @@ func installStaleFakeXetHelper(t *testing.T, dir string, payload []byte) (path, 
 
 func TestInstalledXetTransportAbsent(t *testing.T) {
 	withEmbeddedXetFiles(t, fstest.MapFS{})
-	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil, 0); tr != nil {
 		t.Fatalf("transport = %+v, want nil for an absent helper", tr)
 	}
 }
@@ -132,7 +132,7 @@ func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(dir, xetHelperExecutableName()), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
+		if tr := newInstalledXetTransport(context.Background(), dir, nil, 0); tr != nil {
 			t.Fatalf("transport = %+v, want nil for a directory", tr)
 		}
 	})
@@ -144,7 +144,7 @@ func TestInstalledXetTransportRejectsUnusableFiles(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, xetHelperExecutableName()), []byte("#!/bin/sh\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
+		if tr := newInstalledXetTransport(context.Background(), dir, nil, 0); tr != nil {
 			t.Fatalf("transport = %+v, want nil for a non-executable file", tr)
 		}
 	})
@@ -159,7 +159,7 @@ func TestInstalledXetTransportIncompatibleIsACapabilityMiss(t *testing.T) {
 	dir := t.TempDir()
 	_, marker := installFakeXetHelper(t, dir, "mismatch")
 
-	if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), dir, nil, 0); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
@@ -185,7 +185,7 @@ func TestInstalledXetTransportSpawnFailureFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), dir, nil, 0); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
@@ -208,7 +208,7 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 	_, marker := installFakeXetHelper(t, pathDir, "success")
 	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil, 0); tr != nil {
 		_ = tr.close()
 		t.Fatalf("transport = %+v, want nil: PATH must never be searched", tr)
 	}
@@ -217,7 +217,7 @@ func TestInstalledXetTransportNeverSearchesPath(t *testing.T) {
 	}
 
 	// Control: the same fake is used when its own directory is passed.
-	tr := newInstalledXetTransport(context.Background(), pathDir, nil)
+	tr := newInstalledXetTransport(context.Background(), pathDir, nil, 0)
 	if tr == nil {
 		t.Fatal("the fake helper in its explicit directory was not used")
 	}
@@ -348,7 +348,7 @@ func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
 	withEmbeddedXetFiles(t, fstest.MapFS{})
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "partial_crash")
-	tr := newInstalledXetTransport(context.Background(), dir, nil)
+	tr := newInstalledXetTransport(context.Background(), dir, nil, 0)
 	if tr == nil {
 		t.Fatal("the installed helper was not resolved")
 	}
@@ -368,6 +368,28 @@ func TestInstalledXetTransportProbeIsAMissAfterSessionFailure(t *testing.T) {
 	}
 }
 
+// The run's resolved stall timeout reaches the installed client: the same
+// Settings.StallTimeout the HTTP body watchdog uses bounds the helper's data
+// plane through its progress heartbeats.
+func TestInstalledXetTransportCarriesTheStallTimeout(t *testing.T) {
+	clearXetProxyEnv(t)
+	withEmbeddedXetFiles(t, fstest.MapFS{})
+	dir := t.TempDir()
+	installFakeXetHelper(t, dir, "success")
+	tr := newInstalledXetTransport(context.Background(), dir, nil, 7*time.Second)
+	if tr == nil {
+		t.Fatal("the installed helper was not resolved")
+	}
+	t.Cleanup(func() { _ = tr.close() })
+	client, ok := tr.driver.(*xetHelperClient)
+	if !ok {
+		t.Fatalf("driver = %T, want the helper client", tr.driver)
+	}
+	if client.opts.StallTimeout != 7*time.Second {
+		t.Fatalf("stall timeout = %s, want the configured 7s", client.opts.StallTimeout)
+	}
+}
+
 // A helper start interrupted by the item's own context is not a verdict for
 // the run: the next item re-attempts instead of inheriting the context error.
 func TestXetTransportResolverRetriesAfterCancelledStart(t *testing.T) {
@@ -376,7 +398,7 @@ func TestXetTransportResolverRetriesAfterCancelledStart(t *testing.T) {
 	helperDir := t.TempDir()
 	installFakeXetHelper(t, helperDir, "success")
 	start := func(ctx context.Context) *xetTransport {
-		return newInstalledXetTransport(ctx, helperDir, nil)
+		return newInstalledXetTransport(ctx, helperDir, nil, 0)
 	}
 
 	resolver := newXetTransportResolver(nil)
@@ -449,7 +471,7 @@ func TestInstalledXetTransportLaunchesVerifiedCopyNotMatchingExternalHelper(t *t
 	dir := t.TempDir()
 	external, _ := installFakeXetHelper(t, dir, "success")
 
-	tr := newInstalledXetTransport(context.Background(), dir, nil)
+	tr := newInstalledXetTransport(context.Background(), dir, nil, 0)
 	if tr == nil {
 		t.Fatal("the embedded helper was not used")
 	}
@@ -481,7 +503,7 @@ func TestInstalledXetTransportIgnoresStaleExternalHelper(t *testing.T) {
 	dir := t.TempDir()
 	external, _ := installStaleFakeXetHelper(t, dir, payload)
 
-	tr := newInstalledXetTransport(context.Background(), dir, nil)
+	tr := newInstalledXetTransport(context.Background(), dir, nil, 0)
 	if tr == nil {
 		t.Fatal("the embedded helper was not used")
 	}
@@ -510,7 +532,7 @@ func TestInstalledXetTransportStaleExternalWithFailedExtractionKeepsHTTP(t *test
 	dir := t.TempDir()
 	_, marker := installStaleFakeXetHelper(t, dir, payload)
 
-	if tr := newInstalledXetTransport(context.Background(), dir, nil); tr != nil {
+	if tr := newInstalledXetTransport(context.Background(), dir, nil, 0); tr != nil {
 		if tr.close != nil {
 			_ = tr.close()
 		}
@@ -530,7 +552,7 @@ func TestInstalledXetTransportAcceptsUnverifiedExternalHelper(t *testing.T) {
 	dir := t.TempDir()
 	external, marker := installFakeXetHelper(t, dir, "success")
 
-	tr := newInstalledXetTransport(context.Background(), dir, nil)
+	tr := newInstalledXetTransport(context.Background(), dir, nil, 0)
 	if tr == nil {
 		t.Fatal("the adjacent helper was not used without an embedded payload")
 	}

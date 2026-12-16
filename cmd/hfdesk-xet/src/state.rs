@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crate::protocol::{
     AuthDescriptor, Cancel, ClientMessage, CompletedUnit, ContinueTransfer, ErrorClass,
-    ErrorReport, Handshake, Hello, HelperMessage, MAX_TRANSFERS, PROTOCOL_VERSION, StartTransfer,
-    Success, Unit, valid_staging_path, valid_transfer_id, valid_unit_batch, valid_units,
-    valid_xet_file_id,
+    ErrorReport, Handshake, Hello, HelperMessage, MAX_TRANSFERS, PROTOCOL_VERSION, Progress,
+    StartTransfer, Success, Unit, valid_staging_path, valid_transfer_id, valid_unit_batch,
+    valid_units, valid_xet_file_id,
 };
 
 /// Handshake phase of one helper instance.
@@ -34,6 +34,9 @@ pub struct TransferState {
     size: i64,
     assigned: BTreeSet<Unit>,
     completed: BTreeSet<Unit>,
+    /// Last accepted cumulative write progress. Advisory only: it never
+    /// advances coverage.
+    progress: u64,
     staging: PathBuf,
     /// Held for the CAS session. Never exposed, never formatted.
     #[allow(dead_code)]
@@ -101,6 +104,7 @@ impl PendingTransfer {
             size: self.size,
             assigned: self.assigned,
             completed: BTreeSet::new(),
+            progress: 0,
             staging: self.staging,
             auth: self.auth,
         }
@@ -286,6 +290,7 @@ impl Helper {
                     size: start.size,
                     assigned,
                     completed: BTreeSet::new(),
+                    progress: 0,
                     staging: PathBuf::from(start.staging_path),
                     auth: start.auth,
                 },
@@ -418,6 +423,36 @@ impl Helper {
             transfer_id: transfer_id.to_string(),
             start: unit.start,
             end: unit.end,
+        }))
+    }
+
+    /// Reports cumulative written bytes for one active transfer.
+    ///
+    /// Advisory activity only: it never changes coverage and the supervisor
+    /// treats its absence as a stall, never its presence as completion. The
+    /// report is accepted only for an active transfer and only when it
+    /// strictly advances within the expected size; a late report (the
+    /// transfer already finished, failed or was cancelled) is
+    /// [`ErrorClass::UnknownTransfer`] and a repeated or out-of-range value is
+    /// [`ErrorClass::Protocol`].
+    pub fn report_progress(
+        &mut self,
+        transfer_id: &str,
+        bytes: u64,
+    ) -> Result<HelperMessage, ErrorClass> {
+        if self.phase != Phase::Ready {
+            return Err(ErrorClass::HandshakeRequired);
+        }
+        let Some(transfer) = self.transfers.get_mut(transfer_id) else {
+            return Err(ErrorClass::UnknownTransfer);
+        };
+        if bytes <= transfer.progress || bytes > transfer.size as u64 {
+            return Err(ErrorClass::Protocol);
+        }
+        transfer.progress = bytes;
+        Ok(HelperMessage::Progress(Progress {
+            transfer_id: transfer_id.to_string(),
+            bytes,
         }))
     }
 
@@ -697,6 +732,60 @@ mod tests {
             }))
         );
         assert_eq!(helper.active_transfers(), 0);
+    }
+
+    #[test]
+    fn progress_is_validated_monotonic_and_bounded() {
+        let mut helper = ready();
+        assert_eq!(
+            helper.report_progress("t-1", 4),
+            Err(ErrorClass::UnknownTransfer)
+        );
+        send(&mut helper, &start_line("t-1", 16, &[(0, 7), (12, 15)]));
+        assert_eq!(
+            helper.report_progress("t-1", 4),
+            Ok(HelperMessage::Progress(Progress {
+                transfer_id: "t-1".to_string(),
+                bytes: 4,
+            }))
+        );
+        // A repeated or regressed value carries no new bytes.
+        assert_eq!(helper.report_progress("t-1", 4), Err(ErrorClass::Protocol));
+        assert_eq!(helper.report_progress("t-1", 2), Err(ErrorClass::Protocol));
+        // Bounded by the assignment's expected size.
+        assert_eq!(helper.report_progress("t-1", 17), Err(ErrorClass::Protocol));
+        assert_eq!(
+            helper.report_progress("t-1", 16),
+            Ok(HelperMessage::Progress(Progress {
+                transfer_id: "t-1".to_string(),
+                bytes: 16,
+            }))
+        );
+        // Advisory only: full progress is not coverage.
+        assert_eq!(
+            helper.finish_transfer("t-1"),
+            Err(ErrorClass::CoverageIncomplete)
+        );
+        // A terminal transfer is gone, so a late report is unknown.
+        for unit in [(0, 7), (12, 15)] {
+            helper
+                .report_completed_unit(
+                    "t-1",
+                    Unit {
+                        start: unit.0,
+                        end: unit.1,
+                    },
+                )
+                .expect("report");
+        }
+        assert!(matches!(
+            helper.finish_transfer("t-1"),
+            Ok(HelperMessage::Success(_))
+        ));
+        assert_eq!(
+            helper.report_progress("t-1", 16),
+            Err(ErrorClass::UnknownTransfer)
+        );
     }
 
     #[test]

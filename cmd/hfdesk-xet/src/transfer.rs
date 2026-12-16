@@ -29,6 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use xet::XetError;
 use xet::xet_session::{
@@ -36,6 +37,12 @@ use xet::xet_session::{
 };
 
 use crate::protocol::{AuthDescriptor, ErrorClass, Unit};
+
+/// Minimum spacing of `progress` heartbeats from the write loop. It only bounds
+/// control traffic: the supervisor sees a transfer's activity within this
+/// interval instead of only at unit completion, and the durable checkpoint
+/// remains the only authority on completed work.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The supervisor-assigned staging payload, opened read-write without
 /// create/truncate.
@@ -464,6 +471,9 @@ pub enum WorkerOutcome {
 /// Worker-to-driver events, in order. `Done` is always last.
 #[derive(Debug)]
 pub enum WorkerEvent {
+    /// Cumulative bytes written so far. Advisory activity only: coalesced by
+    /// time in the write loop and never a substitute for a completed unit.
+    Progress { transfer_id: String, bytes: u64 },
     /// One assigned unit is fully written and synced.
     CompletedUnit { transfer_id: String, unit: Unit },
     /// The worker stopped; no further event follows.
@@ -554,6 +564,10 @@ fn run_units(
     events: &(impl Fn(WorkerEvent) + ?Sized),
 ) -> WorkerOutcome {
     let is_cancelled = || cancelled.load(Ordering::SeqCst);
+    // Cumulative bytes written for this transfer and the last heartbeat. The
+    // check runs in the existing write loop: no extra thread, no timer.
+    let mut written: u64 = 0;
+    let mut last_heartbeat: Option<Instant> = None;
     for unit in units {
         if is_cancelled() {
             return WorkerOutcome::Cancelled;
@@ -577,6 +591,25 @@ fn run_units(
                 Ok(Some((offset, data))) => {
                     if let Err(class) = writer.write_chunk(offset, &data) {
                         return WorkerOutcome::Failed(class);
+                    }
+                    if data.is_empty() {
+                        continue;
+                    }
+                    written += data.len() as u64;
+                    // At most one heartbeat per interval, only when bytes
+                    // advanced, and never after this loop returned (so never
+                    // after the transfer completed, failed or was cancelled).
+                    let now = Instant::now();
+                    let due = match last_heartbeat {
+                        Some(last) => now.duration_since(last) >= PROGRESS_INTERVAL,
+                        None => true,
+                    };
+                    if due {
+                        events(WorkerEvent::Progress {
+                            transfer_id: transfer_id.to_string(),
+                            bytes: written,
+                        });
+                        last_heartbeat = Some(now);
                     }
                 }
                 Ok(None) => break,
@@ -906,6 +939,128 @@ mod tests {
         }
     }
 
+    // ── Progress heartbeats ─────────────────────────────────────────────
+
+    /// Backend whose one unit yields one-byte chunks with a pause between them.
+    struct PacedBackend {
+        chunks: u64,
+        pause: Duration,
+    }
+
+    impl TransferBackend for PacedBackend {
+        fn start_unit(&self, unit: Unit) -> Result<Box<dyn UnitStream>, ErrorClass> {
+            assert_eq!(unit.length() as u64, self.chunks);
+            Ok(Box::new(PacedStream {
+                remaining: self.chunks,
+                pause: self.pause,
+                offset: 0,
+            }))
+        }
+
+        fn cancel(&self) {}
+    }
+
+    struct PacedStream {
+        remaining: u64,
+        pause: Duration,
+        offset: u64,
+    }
+
+    impl UnitStream for PacedStream {
+        fn next_chunk(&mut self) -> Result<Option<(u64, Vec<u8>)>, ErrorClass> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            if self.offset > 0 {
+                std::thread::sleep(self.pause);
+            }
+            self.remaining -= 1;
+            let offset = self.offset;
+            self.offset += 1;
+            Ok(Some((offset, vec![0x33])))
+        }
+    }
+
+    fn progress_values(events: &[WorkerEvent]) -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkerEvent::Progress { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_paced_worker(tag: &str, chunks: u64, pause: Duration) -> Vec<WorkerEvent> {
+        let scratch = Scratch::new(tag);
+        let path = scratch.0.join("payload.incomplete");
+        let file = staged(&path, chunks as usize, 0xAA);
+        let (tx, rx) = mpsc::channel();
+        let _worker = spawn_worker(
+            format!("t-{tag}"),
+            vec![Unit {
+                start: 0,
+                end: chunks as i64 - 1,
+            }],
+            file,
+            Arc::new(PacedBackend { chunks, pause }),
+            sink(&tx),
+        )
+        .expect("spawn worker");
+        drain_until_done(&rx, &[&format!("t-{tag}")])
+            .remove(&format!("t-{tag}"))
+            .expect("worker events")
+    }
+
+    #[test]
+    fn progress_is_coalesced_to_one_heartbeat_per_interval() {
+        // A fast burst of 64 writes is one heartbeat, not 64 messages.
+        let events = run_paced_worker("coalesced", 64, Duration::ZERO);
+        assert_eq!(progress_values(&events), vec![1], "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(WorkerEvent::Done {
+                outcome: WorkerOutcome::Complete,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn progress_is_monotonic_bounded_and_absent_after_the_end() {
+        let events = run_paced_worker(
+            "monotonic",
+            3,
+            PROGRESS_INTERVAL + Duration::from_millis(50),
+        );
+        let progress = progress_values(&events);
+        if progress.len() < 2 {
+            panic!("expected spaced heartbeats, got {events:?}");
+        }
+        let mut last = 0;
+        for value in &progress {
+            assert!(*value > last, "progress regressed: {progress:?}");
+            assert!(
+                *value <= 3,
+                "progress exceeded the assignment: {progress:?}"
+            );
+            last = *value;
+        }
+        // Nothing follows the worker's terminal event, and no heartbeat is
+        // emitted once it returned.
+        let done_at = events
+            .iter()
+            .position(|event| matches!(event, WorkerEvent::Done { .. }))
+            .expect("Done");
+        assert_eq!(done_at, events.len() - 1, "{events:?}");
+        assert!(
+            !events[done_at..]
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::Progress { .. })),
+            "{events:?}"
+        );
+    }
+
     // ── Worker cancellation ─────────────────────────────────────────────
 
     /// Gate that blocks a stream until its backend is cancelled.
@@ -1047,7 +1202,8 @@ mod tests {
 
     fn event_transfer_id(event: &WorkerEvent) -> Option<String> {
         match event {
-            WorkerEvent::CompletedUnit { transfer_id, .. }
+            WorkerEvent::Progress { transfer_id, .. }
+            | WorkerEvent::CompletedUnit { transfer_id, .. }
             | WorkerEvent::Done { transfer_id, .. } => Some(transfer_id.clone()),
         }
     }

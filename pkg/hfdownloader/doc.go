@@ -84,10 +84,23 @@ next to the running executable. The installed helper is the capability gate:
 without it every transfer keeps the HTTP path, and a helper failure never
 fails a download that has not started: a rejection before the helper starts a
 worker retries that same file over HTTP. An in-flight transfer that fails with
-a NETWORK or INTEGRITY (reconstruction) class also finishes that file over
-HTTP with its Xet resume pair preserved, and the run selects Xet for no
-further file; every other in-flight class keeps its own deterministic error
-(see "Resume identity" for the staging rules).
+a NETWORK or INTEGRITY (reconstruction) class, or that the stall watchdog ends,
+also finishes that file over HTTP with its Xet resume pair preserved, and the
+run selects Xet for no further file; every other in-flight class keeps its own
+deterministic error (see "Resume identity" for the staging rules).
+
+The helper reports cumulative write progress for an active transfer over the
+control channel: at most once per ~500 ms, only while bytes advance, and never
+after the transfer completed, failed or was cancelled. `Settings.StallTimeout`
+therefore bounds a hung Xet data plane the way it bounds an HTTP body read:
+when no heartbeat arrives for the whole timeout, the transfer takes the same
+bounded cancel-then-escalate path as any Xet cancellation (a helper that does
+not acknowledge is killed, which also ends its sibling transfers
+deterministically) and the file is finished over HTTP. The heartbeat carries no
+payload and never advances durable coverage - the resume record keeps only
+units the checkpoint committed - so it cannot fabricate network speed or ETA.
+`"0"` disables the watchdog; `MaxSpeed` still does not bound the helper's
+transfer.
 
 The auth route named by the pinned resolve metadata is used only when it is
 same-origin with the resolve request that produced it: same scheme, host and
@@ -180,8 +193,9 @@ layout of tiny units cannot flood the channel and always carrying the latest
 value. These events never set `ReadBytes`, `LastReadAt` or `LastLocalWriteAt`,
 so they cannot imply network speed or ETA, and a unit the driver wrote without
 a durable checkpoint is never reported. The last event before success always
-carries full coverage. `MaxSpeed` and `StallTimeout` do not bound the helper's
-transfer; that remains an explicit gap of the Xet transport.
+carries full coverage. `MaxSpeed` does not bound the helper's transfer;
+`StallTimeout` bounds it through the helper's own progress heartbeats (see
+"Native Xet transport"), never through these checkpoint-derived events.
 
 # Filter Matching
 
@@ -1218,7 +1232,9 @@ delivering data. `BackoffInitial` and `BackoffMax` default to 400ms and 10s. A
 `Retry-After` header or the Hub `RateLimit` header raises the wait to the larger
 server-requested time, capped at 5 minutes. `Settings.StallTimeout` defaults to
 20s: it aborts a body read that delivers no bytes for the configured duration
-and retries from the current on-disk offset; `"0"` disables it. A stall or
+and retries from the current on-disk offset; `"0"` disables it. The Xet
+transport applies the same resolved timeout to its helper's write-progress
+heartbeats instead of a body read. A stall or
 truncated-body retry runs on a client whose transport is cloned from the shared
 client and starts with an empty connection pool, so the retry cannot reuse the
 pooled HTTP/2 connection even while sibling streams keep it active on the shared

@@ -40,7 +40,11 @@ const (
 	// else; the client handshake repeats it. Version 2 delivers one transfer
 	// assignment in bounded batches: start_transfer carries the first batch
 	// and the assignment's total unit count, continue_transfer the rest.
-	xetControlProtocolVersion = 2
+	// Version 3 adds the helper's progress heartbeat: cumulative written
+	// bytes of an active transfer, which bounds a hung data plane with the
+	// configured stall timeout. A peer of any other version is a capability
+	// miss (HTTP fallback), never a partially understood stream.
+	xetControlProtocolVersion = 3
 
 	// Wire bounds, mirroring the helper's protocol module. The line bound is
 	// the framing limit of one JSON message without its terminator; it bounds
@@ -304,7 +308,9 @@ func xetBatchUnits(units []xetUnit, transferID string, size int64, staging strin
 // distinguish an absent required value from a zero one; unknown fields are
 // ignored so a same-version helper may add diagnostics. PreStart is the
 // additive protocol-1 marker of a rejection issued before any worker started;
-// a helper that predates it omits the field and it reads as false.
+// a helper that predates it omits the field and it reads as false. Bytes is
+// the additive protocol-3 progress heartbeat: cumulative written bytes of one
+// transfer, never payload.
 type xetHelperMessage struct {
 	Type          string `json:"type"`
 	Protocol      *int   `json:"protocol"`
@@ -313,6 +319,7 @@ type xetHelperMessage struct {
 	TransferID    string `json:"transfer_id"`
 	Start         *int64 `json:"start"`
 	End           *int64 `json:"end"`
+	Bytes         *int64 `json:"bytes"`
 	Class         string `json:"class"`
 	Fatal         bool   `json:"fatal"`
 	PreStart      bool   `json:"pre_start"`
@@ -377,7 +384,25 @@ var (
 	// the write handoff whether nothing was sent or the assignment became
 	// ambiguous, and returns the context error either way.
 	errXetCallerCanceled = errors.New("xet control write ended by the caller")
+
+	// errXetStall is the base of the stall watchdog's outcome: a helper that
+	// stayed alive while its data plane delivered no write progress for the
+	// whole stall timeout. It is network-eligible for the HTTP fallback and
+	// never a cancellation.
+	errXetStall = errors.New("xet helper transfer stalled")
 )
+
+// xetStallError is the bounded no-activity outcome of one transfer. It is
+// classified network-eligible (isXetHTTPFallbackEligible): the durable
+// checkpoint stays valid, the pair is preserved for a later Xet resume, and the
+// independent HTTP transport may finish the same file.
+type xetStallError struct{ timeout time.Duration }
+
+func (e *xetStallError) Error() string {
+	return fmt.Sprintf("%s: no write progress for %s", errXetStall.Error(), e.timeout)
+}
+
+func (e *xetStallError) Unwrap() error { return errXetStall }
 
 // xetWriteDeadlineError is the outcome of a supervised write that the local
 // deadline ended after its line was handed to the writer. It unwraps to
@@ -509,13 +534,18 @@ func isXetAuthError(err error) bool {
 // terminal outcome of a transfer that may have started and whose class the
 // independent HTTP transport may finish: NETWORK (transport, timeout or
 // upstream availability) or INTEGRITY (reconstruction or verification of the
-// assigned units). Both leave the durable checkpoint valid and say nothing
-// permanent about the file itself. It reads the fixed wire vocabulary, never
-// message text. Auth, cancelled, local_io, protocol and every other class stay
+// assigned units), or this client's own bounded stall outcome (no write
+// progress for the whole stall timeout, which is a network timeout in the same
+// sense). All leave the durable checkpoint valid and say nothing permanent
+// about the file itself. It reads the fixed wire vocabulary, never message
+// text. Auth, cancelled, local_io, protocol and every other class stay
 // deterministic: auth needs a credential decision, cancellation is the
 // caller's outcome, local I/O is this host's disk, and a protocol violation
 // must stay visible instead of being retried over another transport.
 func isXetHTTPFallbackEligible(err error) bool {
+	if errors.Is(err, errXetStall) {
+		return true
+	}
 	var helperErr *xetHelperError
 	if !errors.As(err, &helperErr) {
 		return false
@@ -564,6 +594,12 @@ type xetHelperClientOptions struct {
 	ShutdownTimeout  time.Duration
 	KillTimeout      time.Duration
 	WriteTimeout     time.Duration
+	// StallTimeout bounds how long a started transfer may go without a write
+	// progress heartbeat from the helper before the bounded cancellation runs
+	// and the transfer returns a network-eligible stall error (so the HTTP
+	// fallback applies). It is the same resolved Settings.StallTimeout the
+	// HTTP path uses; zero disables the watchdog and is never defaulted.
+	StallTimeout time.Duration
 	// MaxLineBytes bounds one control line in both directions.
 	MaxLineBytes int
 	// StderrLimit bounds the redacted stderr capture.
@@ -593,8 +629,9 @@ type xetTransferEvent struct {
 	err  error
 }
 
-// xetTransferState is one active assignment. assigned/completed are guarded by
-// the client mutex; events is a bounded queue read by the Transfer caller.
+// xetTransferState is one active assignment. assigned/completed/lastProgress
+// are guarded by the client mutex; events is a bounded queue read by the
+// Transfer caller and progress is its coalesced activity signal.
 type xetTransferState struct {
 	id        string
 	fileID    string
@@ -606,6 +643,15 @@ type xetTransferState struct {
 	completed map[xetUnit]bool
 	finished  bool
 	events    chan xetTransferEvent
+
+	// lastProgress is the last accepted cumulative byte count of the helper's
+	// progress heartbeat. lastActivity is its UnixNano timestamp (also set at
+	// transfer start), read by the stall watchdog without the client mutex.
+	lastProgress int64
+	lastActivity atomic.Int64
+	// progress carries one coalesced wake-up per accepted heartbeat; it is
+	// buffered so the reader never blocks on a busy transfer.
+	progress chan struct{}
 }
 
 // xetWriteRequest is one framed control line handed to the owned writer
@@ -1307,6 +1353,8 @@ func (c *xetHelperClient) routeHelperMessage(msg xetHelperMessage) bool {
 		}
 	}
 	switch msg.Type {
+	case "progress":
+		return c.routeProgress(msg)
 	case "completed_unit":
 		return c.routeCompletedUnit(msg)
 	case "success":
@@ -1316,6 +1364,38 @@ func (c *xetHelperClient) routeHelperMessage(msg xetHelperMessage) bool {
 	default:
 		return c.failProtocol(newXetProtocolError("unexpected helper message type"))
 	}
+}
+
+// routeProgress validates one helper progress heartbeat and turns it into
+// activity for its transfer. It is advisory only: it never reports a unit,
+// never advances durable coverage, and never feeds network speed or ETA (the
+// checkpoint's OnCommit events remain the only progress source). A report for a
+// transfer that already returned is late and ignored, like a stale error; a
+// malformed one - missing fields, a negative or over-size count, or a value that
+// does not strictly advance - is a protocol violation.
+func (c *xetHelperClient) routeProgress(msg xetHelperMessage) bool {
+	if msg.TransferID == "" || msg.Bytes == nil {
+		return c.failProtocol(newXetProtocolError("progress is missing its transfer or byte count"))
+	}
+	bytes := *msg.Bytes
+	c.mu.Lock()
+	t := c.transfers[msg.TransferID]
+	if t == nil || t.finished {
+		c.mu.Unlock()
+		return true
+	}
+	if bytes <= t.lastProgress || bytes > t.size {
+		c.mu.Unlock()
+		return c.failProtocol(newXetProtocolError("progress is out of range, repeated or not advancing"))
+	}
+	t.lastProgress = bytes
+	c.mu.Unlock()
+	t.lastActivity.Store(time.Now().UnixNano())
+	select {
+	case t.progress <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 // routeCompletedUnit validates a unit report against the assignment before it
@@ -1590,6 +1670,11 @@ func (c *xetHelperClient) recordedSessionFailure() error {
 // checkpoint's report path (payload sync, durable record, claim recheck). The
 // transfer succeeds only on the helper's success message, which the checkpoint
 // then revalidates against its durable layout.
+//
+// While the assignment runs, the helper's progress heartbeat feeds a stall
+// watchdog when a stall timeout is configured: a helper that stays alive but
+// stops writing is bounded-cancelled and reported as a network-eligible stall,
+// never as a cancellation.
 func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
 	if completed == nil {
 		return errors.New("xet helper client: no completed callback")
@@ -1667,11 +1752,38 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 	}
 	defer c.removeTransfer(t.id)
 
+	// Activity watchdog: the helper heartbeats cumulative write progress from
+	// its reconstruction loop, so silence - not legitimate long unit work -
+	// bounds a hung data plane. Zero disables it.
+	stall := c.opts.StallTimeout
+	var stallTimer *time.Timer
+	var stallC <-chan time.Time
+	resetStall := func() {}
+	if stall > 0 {
+		stallTimer = time.NewTimer(stall)
+		defer stallTimer.Stop()
+		stallC = stallTimer.C
+		resetStall = func() {
+			if !stallTimer.Stop() {
+				select {
+				case <-stallTimer.C:
+				default:
+				}
+			}
+			stallTimer.Reset(stall)
+		}
+	}
+
 	for {
 		// Already-buffered protocol events win over a concurrently signalled
 		// session failure: a unit the helper reported before it died is still
 		// checkpointed, so a retry can reuse it. If the failure select wins
 		// instead, failAfterSession drains the same queue before failing.
+		select {
+		case <-t.progress:
+			resetStall()
+		default:
+		}
 		select {
 		case ev := <-t.events:
 			if err := c.applyTransferEvent(t, ev, completed); err != nil || ev.kind != xetEventUnit {
@@ -1681,6 +1793,30 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		default:
 		}
 		select {
+		case <-t.progress:
+			resetStall()
+		case <-stallC:
+			// The helper may have advanced while this loop was in the
+			// checkpoint callback, or its wake-up may still be queued: only
+			// genuine silence is a stall.
+			if idle := time.Since(time.Unix(0, t.lastActivity.Load())); idle < stall {
+				stallTimer.Reset(stall - idle)
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				// A caller cancellation that raced the watchdog stays a
+				// cancellation.
+				return c.cancelTransfer(t, ctx, nil)
+			}
+			select {
+			case <-c.sessionDone:
+				// The session failed at the watchdog's edge (the helper
+				// died): its own classified outcome is more precise than a
+				// stall and must keep its deterministic classification.
+				return c.failAfterSession(t, completed)
+			default:
+			}
+			return c.stallTransfer(t, ctx)
 		case <-ctx.Done():
 			return c.cancelTransfer(t, ctx, nil)
 		case <-c.sessionDone:
@@ -1799,7 +1935,11 @@ func (c *xetHelperClient) newTransfer(req xetTransferRequest) (*xetTransferState
 		// One unit report per assigned unit plus one terminal message always
 		// fits; the reader rejects anything beyond the assignment first.
 		events: make(chan xetTransferEvent, len(req.Units)+2),
+		// One coalesced activity wake-up; the watchdog timestamp is the
+		// authoritative activity record, the channel only avoids polling.
+		progress: make(chan struct{}, 1),
 	}
+	t.lastActivity.Store(time.Now().UnixNano())
 	for _, u := range req.Units {
 		t.assigned[u] = true
 	}
@@ -1902,10 +2042,12 @@ func (c *xetHelperClient) learnAuthSecrets(auth xetAuthDescriptor) {
 
 // cancelTransfer asks the helper to cancel, waits a bounded time for its
 // terminal acknowledgement and escalates to kill+reap on timeout. It returns
-// the caller's cancellation error either way. A non-nil keep receives every
-// unit report that arrives before the acknowledgement, so a transfer stopped
-// in the ambiguous start-write window keeps its durable progress; the ordinary
-// in-loop cancel passes nil and leaves those units to the next run.
+// the caller's cancellation error when that context is done; a live caller
+// context (the stall watchdog) gets nil and decides the outcome itself. A
+// non-nil keep receives every unit report that arrives before the
+// acknowledgement, so a transfer stopped in the ambiguous start-write window
+// keeps its durable progress; the ordinary in-loop cancel passes nil and leaves
+// those units to the next run.
 //
 // One budget covers the cancel line and the acknowledgement wait: the timer
 // starts before the supervised write, so a helper that stopped reading stdin
@@ -1963,6 +2105,20 @@ func (c *xetHelperClient) cancelTransferQuiet(t *xetTransferState) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.opts.CancelTimeout)
 	defer cancel()
 	_ = c.cancelTransfer(t, ctx, nil)
+}
+
+// stallTransfer ends a transfer whose helper delivered no write progress for
+// the whole stall timeout. The bounded cancellation runs first (with the
+// documented blast radius of its escalation), then the watchdog's own
+// network-eligible outcome is returned so the caller may finish the file over
+// HTTP with the Xet pair preserved. A caller cancellation that raced the
+// watchdog stays a cancellation.
+func (c *xetHelperClient) stallTransfer(t *xetTransferState, ctx context.Context) error {
+	_ = c.cancelTransfer(t, ctx, nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return &xetStallError{timeout: c.opts.StallTimeout}
 }
 
 // escalate asks the control writer to close the helper's input, kills it and

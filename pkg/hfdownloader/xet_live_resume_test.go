@@ -247,7 +247,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	secondTracker := startLiveHelperTracker(t, marker)
 	// The existing injection seam lets the real installed-helper driver be
 	// wrapped for observation without a product change.
-	transport := newInstalledXetTransport(secondCtx, helperDir, nil)
+	transport := newInstalledXetTransport(secondCtx, helperDir, nil, 0)
 	if transport == nil || transport.driver == nil {
 		t.Fatalf("the real installed helper transport was not created for the second run")
 	}

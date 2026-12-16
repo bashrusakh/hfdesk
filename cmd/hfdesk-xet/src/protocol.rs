@@ -26,9 +26,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// `start_transfer` carries the first unit batch and the assignment's total
 /// unit count, and `continue_transfer` carries the remaining batches. Every
 /// message of a transfer is validated in order and the worker starts only
-/// after the last batch. A version-1 peer is a capability miss (HTTP
-/// fallback), never a partially understood assignment.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// after the last batch. Version 3 adds the `progress` heartbeat: the helper
+/// reports cumulative written bytes for an active transfer so the supervisor
+/// can bound a hung data plane with its stall timeout. Both messages are
+/// additive to the versioned stream, so any other version is a capability
+/// miss (HTTP fallback), never a partially understood assignment.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum bytes of one JSON line, excluding its line terminator.
 ///
@@ -263,6 +266,7 @@ pub struct Shutdown {}
 pub enum HelperMessage {
     Hello(Hello),
     HandshakeOk(HandshakeOk),
+    Progress(Progress),
     CompletedUnit(CompletedUnit),
     Success(Success),
     Error(ErrorReport),
@@ -283,6 +287,21 @@ pub struct Hello {
 #[serde(rename_all = "snake_case")]
 pub struct HandshakeOk {
     pub protocol: u32,
+}
+
+/// Cumulative write progress of one active transfer.
+///
+/// Advisory activity only: it carries no payload and no file data, and it never
+/// advances the transfer's coverage. `bytes` is the cumulative number of bytes
+/// the reconstruction wrote for the transfer, strictly increasing between
+/// reports and never above the assignment's expected size. A supervisor uses
+/// its absence to bound a hung data plane; the durable checkpoint remains the
+/// only authority on completed work.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Progress {
+    pub transfer_id: String,
+    pub bytes: u64,
 }
 
 /// One assigned unit finished, written and synced by the helper.
@@ -555,6 +574,10 @@ mod tests {
             HelperMessage::HandshakeOk(HandshakeOk {
                 protocol: PROTOCOL_VERSION,
             }),
+            HelperMessage::Progress(Progress {
+                transfer_id: "t-1".to_string(),
+                bytes: 1234,
+            }),
             HelperMessage::CompletedUnit(CompletedUnit {
                 transfer_id: "t-1".to_string(),
                 start: 0,
@@ -814,6 +837,23 @@ mod tests {
         for (class, want) in cases {
             assert_eq!(serde_json::to_value(class).expect("serialize"), want);
         }
+    }
+
+    #[test]
+    fn progress_carries_only_its_identity_and_count() {
+        let message = HelperMessage::Progress(Progress {
+            transfer_id: "t-1".to_string(),
+            bytes: 4096,
+        });
+        let value = serde_json::to_value(&message).expect("serialize");
+        let object = value.as_object().expect("object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        // Control data only: no payload, no file path, no auth.
+        assert_eq!(keys, ["bytes", "transfer_id", "type"]);
+        assert_eq!(object["type"], serde_json::json!("progress"));
+        assert_eq!(object["transfer_id"], serde_json::json!("t-1"));
+        assert_eq!(object["bytes"], serde_json::json!(4096));
     }
 
     #[test]
