@@ -640,21 +640,26 @@ the slowdown is repeated per-unit metadata work, not extra payload transfer.
 On a remote CAS each unit adds its own request latency on top. A finer default
 layout (a unit-size cap or a larger fixed count) is therefore not justified;
 the fresh layout stays `Concurrency` units whenever they fit. A matching
-persisted record keeps its units exactly, unless the layout cannot be framed:
-it is then compacted pairwise on resume - a merged unit is Done only when both
-halves were, so it may be re-requested whole - keeping the pair usable at
-coarser resume granularity instead of never being assignable. If even one unit
-cannot be framed, the transfer fails with its own error and never falls back to
-HTTP. None of this changes the helper's internal adaptive range concurrency.
+persisted record keeps its exact units and Done flags whatever their count:
+the record is the authoritative work contract and is never merged, dropped or
+rewritten coarser. The assignment for one transfer is instead delivered in
+bounded frames - `start_transfer` carries the first batch and the assignment's
+total unit count, `continue_transfer` the remaining batches under the same
+transfer id - and the helper validates every batch in order against the
+previous one, accumulating them until the last arrived before any worker
+starts. The control-line bound therefore applies to every message without ever
+bounding what a persisted layout may contain. A fresh layout that cannot frame
+even one unit fails with its own error and never falls back to HTTP. None of
+this changes the helper's internal adaptive range concurrency.
 
 A rejection the helper issues before any worker starts - staging open, backend
 construction or worker creation - is a distinct PRE-START outcome, as is a
 helper session that ends before `start_transfer` is written. It is carried by
-an additive `pre_start` flag on the protocol-1 error report: the protocol
-version is unchanged, an older client ignores the unknown field and keeps the
-same classified terminal error (never a success), and a newer client with an
-older helper never sees the flag and behaves exactly as before. On a pre-start
-outcome the same file retries over HTTP on the single-request path: the Xet
+an additive `pre_start` flag on the error report: an older client ignores the
+unknown field and keeps the same classified terminal error (never a success),
+and a newer client with an older helper never sees the flag and behaves
+exactly as before. On a pre-start outcome the same file retries over HTTP on
+the single-request path: the Xet
 pair is preserved (it may hold committed units) and is not discarded by the
 fallback, no Xet unit is inherited, and Xet bytes are never published as HTTP.
 A transfer whose `start_transfer` may already have reached the helper keeps

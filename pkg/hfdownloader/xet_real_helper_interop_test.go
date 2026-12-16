@@ -306,6 +306,44 @@ func runXetRealHelperProtocolInterop(t *testing.T, helper string) {
 	}
 	t.Logf("real helper classified the empty-CAS assignment: class=%s fatal=%v error=%v", helperErr.class, helperErr.fatal, transferErr)
 
+	// 2b. A persisted layout may hold more units than one control line can
+	// carry. The client delivers such an assignment in bounded batches under
+	// one transfer id; the real helper must accumulate them in order and start
+	// its worker only after the last one. Its data-plane error - never a
+	// framing or unit-validation error - proves the two sides agree on the
+	// extension.
+	batchedStaging := filepath.Join(scratch, "batched.bin.incomplete")
+	const batchedSize int64 = 4096
+	batchedSentinel := bytes.Repeat([]byte{0xA5}, int(batchedSize))
+	if err := os.WriteFile(batchedStaging, batchedSentinel, 0o644); err != nil {
+		t.Fatalf("create the batched staging payload: %v", err)
+	}
+	batchedUnits := make([]xetUnit, batchedSize)
+	for i := range batchedUnits {
+		batchedUnits[i] = xetUnit{Start: int64(i), End: int64(i)}
+	}
+	if batches, ok := xetBatchUnits(batchedUnits, "t-interop", batchedSize, batchedStaging, auth, xetControlMaxLineBytes); !ok || len(batches) < 2 {
+		t.Fatalf("the %d-unit assignment was not split into batches: ok=%v batches=%d", len(batchedUnits), ok, len(batches))
+	}
+	batchedErr := client.Transfer(transferCtx, xetTransferRequest{
+		Descriptor: xetFileDescriptor{fileID: xetTestFileID, size: batchedSize, commit: xetTestCommit},
+		Staging:    batchedStaging,
+		Size:       batchedSize,
+		Units:      batchedUnits,
+		Auth:       auth,
+	}, func(xetUnit) error { return nil })
+	var batchedHelperErr *xetHelperError
+	if !errors.As(batchedErr, &batchedHelperErr) {
+		t.Fatalf("batched transfer error = %v (%T), want a classified helper error: a framing mismatch would mean the two sides disagree on the batched assignment", batchedErr, batchedErr)
+	}
+	if errors.Is(batchedErr, errXetHelperProtocol) || batchedHelperErr.fatal || !xetInteropDataPlaneClass(batchedHelperErr.class) {
+		t.Fatalf("batched assignment: class=%q fatal=%v error=%v; want a non-fatal data-plane class", batchedHelperErr.class, batchedHelperErr.fatal, batchedErr)
+	}
+	if written, err := os.ReadFile(batchedStaging); err != nil || !bytes.Equal(written, batchedSentinel) {
+		t.Fatalf("the failed batched reconstruction changed its staging payload: %v", err)
+	}
+	t.Logf("real helper accepted the %d-unit assignment in batches: class=%s", len(batchedUnits), batchedHelperErr.class)
+
 	// 3. Shutdown: bounded exit and reap of the real process. (A cancel after
 	// the failed transfer has no registered assignment left, so shutdown is
 	// the lifecycle path that proves the same orderly stop.)

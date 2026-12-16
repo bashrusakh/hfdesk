@@ -83,6 +83,7 @@ fn start_transfer(staging: &Path, size: i64) -> String {
             "xet_file_id": "c".repeat(64),
             "size": size,
             "units": [{"start": 0, "end": 7}],
+            "unit_total": 1,
             "staging_path": staging.to_string_lossy(),
             "auth": {
                 "cas_url": "https://cas.example.test/xet",
@@ -99,7 +100,7 @@ fn handshake_rejected_start_cancel_shutdown_never_echoes_the_token() {
     let missing = scratch.path("missing.incomplete");
     let input = format!(
         "{handshake}{start}{cancel}{shutdown}",
-        handshake = handshake(1),
+        handshake = handshake(hfdesk_xet::protocol::PROTOCOL_VERSION),
         start = start_transfer(&missing, 8),
         cancel = "{\"type\":\"cancel\",\"transfer_id\":\"t-1\"}\n",
         shutdown = "{\"type\":\"shutdown\"}\n",
@@ -110,7 +111,10 @@ fn handshake_rejected_start_cancel_shutdown_never_echoes_the_token() {
 
     let messages = lines(&stdout);
     assert_eq!(messages[0]["type"], "hello");
-    assert_eq!(messages[0]["protocol"], 1);
+    assert_eq!(
+        messages[0]["protocol"],
+        hfdesk_xet::protocol::PROTOCOL_VERSION
+    );
     assert!(messages[0]["hf_xet_version"].is_string());
     assert_eq!(messages[1]["type"], "handshake_ok");
     // The staging path does not exist: the assignment is refused, and the
@@ -142,7 +146,7 @@ fn staging_must_be_an_exact_regular_file() {
     for (path, size) in cases {
         let input = format!(
             "{handshake}{start}{shutdown}",
-            handshake = handshake(1),
+            handshake = handshake(hfdesk_xet::protocol::PROTOCOL_VERSION),
             start = start_transfer(&path, size),
             shutdown = "{\"type\":\"shutdown\"}\n",
         );
@@ -179,7 +183,7 @@ fn staging_symlink_is_refused() {
 
     let input = format!(
         "{handshake}{start}{shutdown}",
-        handshake = handshake(1),
+        handshake = handshake(hfdesk_xet::protocol::PROTOCOL_VERSION),
         start = start_transfer(&link, 8),
         shutdown = "{\"type\":\"shutdown\"}\n",
     );
@@ -221,7 +225,7 @@ fn oversize_line_is_rejected() {
 
 #[test]
 fn eof_without_shutdown_exits_cleanly() {
-    let (code, stdout) = run_helper(handshake(1).as_bytes());
+    let (code, stdout) = run_helper(handshake(hfdesk_xet::protocol::PROTOCOL_VERSION).as_bytes());
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(lines(&stdout)[1]["type"], "handshake_ok");
 }

@@ -563,24 +563,33 @@ func TestXetFreshLayoutIsBoundedByTheStartFrame(t *testing.T) {
 	}
 }
 
-// A record persisted before the bound can hold a layout that never fits one
-// control line. It is compacted deterministically on resume: the exact tiling
-// is preserved, a merged unit is Done only when both halves were, and the
-// rewritten record can be framed.
-func TestXetPersistedOversizedLayoutIsCompacted(t *testing.T) {
-	const size = 16 << 20
+// A persisted Xet layout is the authoritative work contract, even when it
+// cannot be assigned in one control line: resuming keeps the record exactly
+// (same units, same Done flags, byte-identical record file) and every missing
+// unit is requested exactly once (the client delivers the assignment in
+// bounded batches).
+func TestXetPersistedOversizedLayoutIsPreserved(t *testing.T) {
+	const size = 8192
+	full := rangedTestPayload(size)
 	staging := newXetCheckpointTestPair(t)
-	if err := os.WriteFile(staging, nil, 0o644); err != nil {
+	if err := os.WriteFile(staging, full, 0o644); err != nil {
 		t.Fatalf("create the staging payload: %v", err)
 	}
-	if err := os.Truncate(staging, size); err != nil {
-		t.Fatalf("size the staging payload: %v", err)
-	}
-	units := buildRangeLayout(size, 2048)
-	for i := 0; i < 2; i++ {
+	units := buildRangeLayout(size, 4096)
+	for i := range units {
 		units[i].Done = true
 		units[i].Committed = units[i].End - units[i].Start + 1
 	}
+	var wantMissing []xetUnit
+	for _, i := range []int{100, 3000} {
+		units[i].Done = false
+		units[i].Committed = 0
+		wantMissing = append(wantMissing, xetUnit{Start: units[i].Start, End: units[i].End})
+	}
+
+	// Seed the record exactly as this run's claim would rewrite it, so a
+	// rewrite of any field is observable as a byte difference.
+	domain := acquireTestDomain(t, strings.TrimSuffix(staging, ".incomplete"))
 	meta := IncompleteMeta{
 		PID:          os.Getpid(),
 		Instance:     processInstanceToken,
@@ -595,31 +604,49 @@ func TestXetPersistedOversizedLayoutIsCompacted(t *testing.T) {
 		Path:         "model.bin",
 		XetUnits:     units,
 	}
+	setStagingCurrentFence(&meta, domain)
 	if err := writeStagingMetaFile(staging+".meta", &meta); err != nil {
 		t.Fatalf("write the oversized record: %v", err)
 	}
+	if xetStartFrameFits(size, staging, xetAuthDescriptor{}, units) {
+		t.Fatalf("the fixture must exceed one start_transfer line: %d units", len(units))
+	}
+	before, err := os.ReadFile(staging + ".meta")
+	if err != nil {
+		t.Fatalf("read the oversized record: %v", err)
+	}
 
 	c := openTestXetCheckpoint(t, staging, xetCheckpointTestItem(size), 4)
+	after, err := os.ReadFile(staging + ".meta")
+	if err != nil {
+		t.Fatalf("read the resumed record: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("resume rewrote the authoritative record: %d bytes before, %d after", len(before), len(after))
+	}
 	record := readXetRecord(t, staging)
-	if len(record.XetUnits) >= 2048 {
-		t.Fatalf("resumed layout still has %d units, want it compacted", len(record.XetUnits))
+	if !slices.Equal(record.XetUnits, units) {
+		t.Fatalf("resumed units differ: %d units, want the exact %d persisted", len(record.XetUnits), len(units))
 	}
-	if _, ok := newXetLayout(record.XetUnits, size); !ok {
-		t.Fatalf("compacted layout is not an exact tiling: %d units", len(record.XetUnits))
+	if done := doneXetUnits(record.XetUnits); len(done) != len(units)-len(wantMissing) {
+		t.Fatalf("durable units = %d, want %d", len(done), len(units)-len(wantMissing))
 	}
-	if !xetStartFrameFits(size, staging, c.opts.Auth, record.XetUnits) {
-		t.Fatalf("compacted layout of %d units still cannot be framed", len(record.XetUnits))
+
+	// Every missing unit is requested, exactly once, in order.
+	driver := &fakeXetDriver{payload: full}
+	if err := c.run(context.Background(), driver, xetTestDescriptor(size)); err != nil {
+		t.Fatalf("run: %v", err)
 	}
-	// The first two units were durable together, so their merged unit stays
-	// Done; every other merged unit mixed durable and missing work and is
-	// re-requested whole.
-	done := doneXetUnits(record.XetUnits)
-	if len(done) != 1 || done[0].Start != 0 || done[0].End != units[1].End {
-		t.Fatalf("durable units after compaction = %v, want only the merged first pair", done)
+	if len(driver.requests) != 1 || !slices.Equal(driver.requests[0], wantMissing) {
+		t.Fatalf("driver requests = %v, want exactly %v", driver.requests, wantMissing)
+	}
+	if err := c.finish(); err != nil {
+		t.Fatalf("finish: %v", err)
 	}
 	if err := c.close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+	assertExactFile(t, staging, full)
 }
 
 // The layout bound is defined for the extremes too: a tiny payload, a

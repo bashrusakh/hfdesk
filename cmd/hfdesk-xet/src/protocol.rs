@@ -21,9 +21,20 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Current control-protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 delivers one transfer assignment in several bounded messages:
+/// `start_transfer` carries the first unit batch and the assignment's total
+/// unit count, and `continue_transfer` carries the remaining batches. Every
+/// message of a transfer is validated in order and the worker starts only
+/// after the last batch. A version-1 peer is a capability miss (HTTP
+/// fallback), never a partially understood assignment.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum bytes of one JSON line, excluding its line terminator.
+///
+/// This bound applies to every message in both directions, including each
+/// assignment batch: a large unit layout is split into several messages
+/// instead of raising this limit.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// Maximum transfer IDs the helper tracks at once.
@@ -161,16 +172,24 @@ impl Unit {
 /// ascending and non-overlapping. Gaps are allowed: units are the complement of
 /// durable coverage, not a full tiling.
 pub fn valid_units(size: i64, units: &[Unit]) -> bool {
+    valid_unit_batch(size, units, 0)
+}
+
+/// Validates one batch of an assignment that may arrive over several
+/// messages: like [`valid_units`], but the first unit must also start at or
+/// after `next_start`, the end of the units already accumulated. A batch is
+/// never empty, so a continuation always makes progress.
+pub fn valid_unit_batch(size: i64, units: &[Unit], next_start: i64) -> bool {
     if size <= 0 || units.is_empty() {
         return false;
     }
-    let mut next_start = 0i64;
+    let mut next = next_start;
     for unit in units {
-        if !unit.valid_within(size) || unit.start < next_start {
+        if !unit.valid_within(size) || unit.start < next {
             return false;
         }
         // `end < size <= i64::MAX`, so this cannot overflow.
-        next_start = unit.end + 1;
+        next = unit.end + 1;
     }
     true
 }
@@ -181,6 +200,7 @@ pub fn valid_units(size: i64, units: &[Unit]) -> bool {
 pub enum ClientMessage {
     Handshake(Handshake),
     StartTransfer(StartTransfer),
+    ContinueTransfer(ContinueTransfer),
     Cancel(Cancel),
     Shutdown(Shutdown),
 }
@@ -194,7 +214,13 @@ pub struct Handshake {
     pub client_version: Option<String>,
 }
 
-/// Assigns one transfer to the helper.
+/// Starts one transfer assignment with its first unit batch.
+///
+/// `unit_total` is the total number of units of the complete assignment:
+/// `units` plus every later [`ContinueTransfer`] batch of the same transfer.
+/// When `units.len() == unit_total` the assignment is complete in this one
+/// message; otherwise the helper accumulates the batches and starts no worker
+/// until the last one arrived.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct StartTransfer {
@@ -202,8 +228,21 @@ pub struct StartTransfer {
     pub xet_file_id: String,
     pub size: i64,
     pub units: Vec<Unit>,
+    pub unit_total: usize,
     pub staging_path: String,
     pub auth: AuthDescriptor,
+}
+
+/// Continues one pending transfer assignment with the next unit batch.
+///
+/// The units are validated against the accumulated assignment: each within
+/// `[0, size)`, strictly ascending after the previous batch, never overlapping
+/// it, and never exceeding the total declared by the start message.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct ContinueTransfer {
+    pub transfer_id: String,
+    pub units: Vec<Unit>,
 }
 
 /// Cancels one active transfer.
@@ -398,7 +437,7 @@ pub fn parse_client_message(line: &[u8]) -> Result<ClientMessage, ErrorClass> {
         .and_then(serde_json::Value::as_str)
         .ok_or(ErrorClass::MalformedMessage)?;
     match kind {
-        "handshake" | "start_transfer" | "cancel" | "shutdown" => {}
+        "handshake" | "start_transfer" | "continue_transfer" | "cancel" | "shutdown" => {}
         _ => return Err(ErrorClass::UnknownMessage),
     }
     serde_json::from_value(value).map_err(|_| ErrorClass::MalformedMessage)
@@ -494,6 +533,7 @@ mod tests {
             "xet_file_id": "a".repeat(64),
             "size": 16,
             "units": [{"start": 0, "end": 7}, {"start": 12, "end": 15}],
+            "unit_total": 2,
             "staging_path": absolute_staging_path("staging.incomplete"),
             "auth": {
                 "cas_url": "https://cas.example.test/xet",
@@ -545,9 +585,12 @@ mod tests {
 
     #[test]
     fn client_messages_parse() {
-        match parse_client_message(br#"{"type":"handshake","protocol":1,"client_version":"0.1.0"}"#)
-        {
-            Ok(ClientMessage::Handshake(h)) => assert_eq!(h.protocol, 1),
+        let handshake = format!(
+            r#"{{"type":"handshake","protocol":{},"client_version":"0.1.0"}}"#,
+            PROTOCOL_VERSION
+        );
+        match parse_client_message(handshake.as_bytes()) {
+            Ok(ClientMessage::Handshake(h)) => assert_eq!(h.protocol, PROTOCOL_VERSION),
             other => panic!("unexpected {other:?}"),
         }
         match parse_client_message(start_transfer_line(SYNTHETIC_TOKEN).as_bytes()) {
@@ -555,6 +598,17 @@ mod tests {
                 assert_eq!(s.transfer_id, "t-1");
                 assert_eq!(s.size, 16);
                 assert_eq!(s.units.len(), 2);
+                assert_eq!(s.unit_total, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // A continuation carries only the transfer and its next batch.
+        match parse_client_message(
+            br#"{"type":"continue_transfer","transfer_id":"t-1","units":[{"start":8,"end":11}]}"#,
+        ) {
+            Ok(ClientMessage::ContinueTransfer(c)) => {
+                assert_eq!(c.transfer_id, "t-1");
+                assert_eq!(c.units, vec![Unit { start: 8, end: 11 }]);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -645,6 +699,14 @@ mod tests {
         ));
         assert!(!valid_units(0, &[Unit { start: 0, end: 0 }]));
         assert!(!valid_units(-1, &[Unit { start: 0, end: 0 }]));
+
+        // A continuation batch must stay after the units already accumulated
+        // (gaps are fine) and is never empty.
+        assert!(valid_unit_batch(size, &[Unit { start: 12, end: 15 }], 8));
+        assert!(valid_unit_batch(size, &[Unit { start: 8, end: 11 }], 8));
+        assert!(!valid_unit_batch(size, &[Unit { start: 7, end: 11 }], 8));
+        assert!(!valid_unit_batch(size, &[], 8));
+        assert!(!valid_unit_batch(size, &[Unit { start: 8, end: 32 }], 8));
     }
 
     #[test]
@@ -686,9 +748,8 @@ mod tests {
         let bad = line.replace("\"end\":15", "\"end\":99");
         let message = parse_client_message(bad.as_bytes()).expect("parse");
         let mut helper = crate::state::Helper::new();
-        helper.handle(
-            parse_client_message(br#"{"type":"handshake","protocol":1}"#).expect("handshake"),
-        );
+        let handshake = format!(r#"{{"type":"handshake","protocol":{PROTOCOL_VERSION}}}"#);
+        helper.handle(parse_client_message(handshake.as_bytes()).expect("handshake"));
         let outcome = helper.handle(message);
         assert!(matches!(
             outcome.replies.as_slice(),

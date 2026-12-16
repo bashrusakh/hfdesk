@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::protocol::{
-    AuthDescriptor, Cancel, ClientMessage, CompletedUnit, ErrorClass, ErrorReport, Handshake,
-    Hello, HelperMessage, MAX_TRANSFERS, PROTOCOL_VERSION, StartTransfer, Success, Unit,
-    valid_staging_path, valid_transfer_id, valid_units, valid_xet_file_id,
+    AuthDescriptor, Cancel, ClientMessage, CompletedUnit, ContinueTransfer, ErrorClass,
+    ErrorReport, Handshake, Hello, HelperMessage, MAX_TRANSFERS, PROTOCOL_VERSION, StartTransfer,
+    Success, Unit, valid_staging_path, valid_transfer_id, valid_unit_batch, valid_units,
+    valid_xet_file_id,
 };
 
 /// Handshake phase of one helper instance.
@@ -69,6 +70,40 @@ impl TransferState {
     /// the authenticated stream group and never formats it.
     pub fn auth(&self) -> &AuthDescriptor {
         &self.auth
+    }
+}
+
+/// One assignment whose units are still arriving in batches.
+///
+/// The worker starts only when the last batch turned it into a
+/// [`TransferState`]. It holds exactly what the start message carried, plus
+/// the units accumulated so far, so a rejected or abandoned continuation can
+/// be dropped whole.
+#[derive(Debug)]
+struct PendingTransfer {
+    xet_file_id: String,
+    size: i64,
+    unit_total: usize,
+    assigned: BTreeSet<Unit>,
+    /// One past the end of the last accumulated unit: the next batch must
+    /// start at or after it.
+    next_start: i64,
+    staging: PathBuf,
+    auth: AuthDescriptor,
+}
+
+impl PendingTransfer {
+    /// Completes the assignment: the accumulated units become one active
+    /// transfer with no unit reported yet.
+    fn into_transfer(self) -> TransferState {
+        TransferState {
+            xet_file_id: self.xet_file_id,
+            size: self.size,
+            assigned: self.assigned,
+            completed: BTreeSet::new(),
+            staging: self.staging,
+            auth: self.auth,
+        }
     }
 }
 
@@ -129,11 +164,13 @@ impl Outcome {
     }
 }
 
-/// One helper instance: handshake phase plus bounded active transfers.
+/// One helper instance: handshake phase plus bounded active transfers and
+/// assignments whose unit batches are still arriving.
 #[derive(Debug)]
 pub struct Helper {
     phase: Phase,
     transfers: BTreeMap<String, TransferState>,
+    pending: BTreeMap<String, PendingTransfer>,
 }
 
 impl Default for Helper {
@@ -148,6 +185,7 @@ impl Helper {
         Self {
             phase: Phase::AwaitingHandshake,
             transfers: BTreeMap::new(),
+            pending: BTreeMap::new(),
         }
     }
 
@@ -159,6 +197,11 @@ impl Helper {
     /// Number of active transfers.
     pub fn active_transfers(&self) -> usize {
         self.transfers.len()
+    }
+
+    /// Number of assignments whose unit batches are still arriving.
+    pub fn pending_transfers(&self) -> usize {
+        self.pending.len()
     }
 
     /// The state of one active transfer, if any.
@@ -180,6 +223,7 @@ impl Helper {
         match message {
             ClientMessage::Handshake(handshake) => self.handshake(handshake),
             ClientMessage::StartTransfer(start) => self.start_transfer(start),
+            ClientMessage::ContinueTransfer(cont) => self.continue_transfer(cont),
             ClientMessage::Cancel(cancel) => self.cancel(cancel),
             ClientMessage::Shutdown(_) => self.shutdown(),
         }
@@ -206,10 +250,10 @@ impl Helper {
             return Outcome::reject(ErrorClass::InvalidTransfer, None);
         }
         let transfer_id = start.transfer_id;
-        if self.transfers.contains_key(&transfer_id) {
+        if self.transfers.contains_key(&transfer_id) || self.pending.contains_key(&transfer_id) {
             return Outcome::reject(ErrorClass::DuplicateTransfer, Some(transfer_id));
         }
-        if self.transfers.len() >= MAX_TRANSFERS {
+        if self.transfers.len() + self.pending.len() >= MAX_TRANSFERS {
             return Outcome::reject(ErrorClass::TooManyTransfers, Some(transfer_id));
         }
         if start.size <= 0 || !valid_xet_file_id(&start.xet_file_id) || start.units.is_empty() {
@@ -218,23 +262,91 @@ impl Helper {
         if !valid_units(start.size, &start.units) {
             return Outcome::reject(ErrorClass::InvalidUnit, Some(transfer_id));
         }
+        // Every unit is at least one byte of a non-overlapping assignment
+        // within [0, size), so a count above the size can never be completed;
+        // a first batch larger than the declared total is already over-delivery.
+        if start.unit_total < start.units.len() || start.unit_total as u64 > start.size as u64 {
+            return Outcome::reject(ErrorClass::InvalidUnit, Some(transfer_id));
+        }
         if !valid_staging_path(&start.staging_path) {
             return Outcome::reject(ErrorClass::InvalidStagingPath, Some(transfer_id));
         }
         if !start.auth.usable() {
             return Outcome::reject(ErrorClass::InvalidAuth, Some(transfer_id));
         }
-        self.transfers.insert(
-            transfer_id,
-            TransferState {
-                xet_file_id: start.xet_file_id,
-                size: start.size,
-                assigned: start.units.into_iter().collect(),
-                completed: BTreeSet::new(),
-                staging: PathBuf::from(start.staging_path),
-                auth: start.auth,
-            },
-        );
+        let next_start = start.units.last().expect("units are non-empty").end + 1;
+        let assigned: BTreeSet<Unit> = start.units.into_iter().collect();
+        if assigned.len() == start.unit_total {
+            // The whole assignment arrived at once: exactly the single-message
+            // behavior, so the worker starts immediately.
+            self.transfers.insert(
+                transfer_id,
+                TransferState {
+                    xet_file_id: start.xet_file_id,
+                    size: start.size,
+                    assigned,
+                    completed: BTreeSet::new(),
+                    staging: PathBuf::from(start.staging_path),
+                    auth: start.auth,
+                },
+            );
+        } else {
+            self.pending.insert(
+                transfer_id,
+                PendingTransfer {
+                    xet_file_id: start.xet_file_id,
+                    size: start.size,
+                    unit_total: start.unit_total,
+                    assigned,
+                    next_start,
+                    staging: PathBuf::from(start.staging_path),
+                    auth: start.auth,
+                },
+            );
+        }
+        Outcome::silent()
+    }
+
+    /// Appends one batch to a pending assignment. A rejected batch drops the
+    /// whole pending assignment: its accumulated units are no longer a valid
+    /// contract, and keeping them would let a later batch complete a wrong one.
+    fn continue_transfer(&mut self, cont: ContinueTransfer) -> Outcome {
+        if self.phase != Phase::Ready {
+            return Outcome::fatal(ErrorClass::HandshakeRequired, None);
+        }
+        if !valid_transfer_id(&cont.transfer_id) {
+            return Outcome::reject(ErrorClass::InvalidTransfer, None);
+        }
+        let transfer_id = cont.transfer_id;
+        let Some(pending) = self.pending.get(&transfer_id) else {
+            return Outcome::reject(ErrorClass::UnknownTransfer, Some(transfer_id));
+        };
+        let fits_total = pending
+            .assigned
+            .len()
+            .checked_add(cont.units.len())
+            .is_some_and(|count| count <= pending.unit_total);
+        if !fits_total || !valid_unit_batch(pending.size, &cont.units, pending.next_start) {
+            self.pending.remove(&transfer_id);
+            return Outcome::reject(ErrorClass::InvalidUnit, Some(transfer_id));
+        }
+        let mut pending = self
+            .pending
+            .remove(&transfer_id)
+            .expect("pending was just read");
+        for unit in cont.units {
+            pending.assigned.insert(unit);
+        }
+        pending.next_start = pending
+            .assigned
+            .last()
+            .map(|unit| unit.end + 1)
+            .unwrap_or(pending.next_start);
+        if pending.assigned.len() == pending.unit_total {
+            self.transfers.insert(transfer_id, pending.into_transfer());
+        } else {
+            self.pending.insert(transfer_id, pending);
+        }
         Outcome::silent()
     }
 
@@ -245,7 +357,11 @@ impl Helper {
         if !valid_transfer_id(&cancel.transfer_id) {
             return Outcome::reject(ErrorClass::InvalidTransfer, None);
         }
-        if self.transfers.remove(&cancel.transfer_id).is_none() {
+        // A pending assignment has no worker yet: dropping it and its auth
+        // descriptor is the whole cancellation.
+        if self.pending.remove(&cancel.transfer_id).is_none()
+            && self.transfers.remove(&cancel.transfer_id).is_none()
+        {
             return Outcome::reject(ErrorClass::UnknownTransfer, Some(cancel.transfer_id));
         }
         // A transfer with a running worker is cancelled by the driver, which
@@ -257,15 +373,20 @@ impl Helper {
 
     /// Removes an assignment without emitting a message. The data plane uses
     /// it when a transfer cannot be launched; the caller reports the failure.
+    /// A pending assignment is removed too, so no batch state outlives its
+    /// rejection.
     pub fn discard_transfer(&mut self, transfer_id: &str) -> bool {
-        self.transfers.remove(transfer_id).is_some()
+        let removed_pending = self.pending.remove(transfer_id).is_some();
+        let removed_active = self.transfers.remove(transfer_id).is_some();
+        removed_pending || removed_active
     }
 
     fn shutdown(&mut self) -> Outcome {
         // The driver calls shutdown only after every transfer worker stopped,
         // so there is no upstream work or writer left; dropping the
-        // assignments releases their auth values.
+        // assignments (and any pending batch state) releases their auth values.
         self.transfers.clear();
+        self.pending.clear();
         Outcome {
             replies: Vec::new(),
             stop: Stop::Clean,
@@ -339,6 +460,15 @@ mod tests {
     }
 
     fn start_line(transfer_id: &str, size: i64, units: &[(i64, i64)]) -> Vec<u8> {
+        start_line_with_total(transfer_id, size, units, units.len())
+    }
+
+    fn start_line_with_total(
+        transfer_id: &str,
+        size: i64,
+        units: &[(i64, i64)],
+        unit_total: usize,
+    ) -> Vec<u8> {
         let units = units
             .iter()
             .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
@@ -349,12 +479,27 @@ mod tests {
             "xet_file_id": "b".repeat(64),
             "size": size,
             "units": units,
+            "unit_total": unit_total,
             "staging_path": staging_path(transfer_id),
             "auth": {
                 "cas_url": "https://cas.example.test/xet",
                 "access_token": format!("token-{transfer_id}"),
                 "expires_at": 1700000000u64,
             },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn continue_line(transfer_id: &str, units: &[(i64, i64)]) -> Vec<u8> {
+        let units = units
+            .iter()
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "type": "continue_transfer",
+            "transfer_id": transfer_id,
+            "units": units,
         })
         .to_string()
         .into_bytes()
@@ -462,6 +607,7 @@ mod tests {
             "xet_file_id": "abc",
             "size": 8,
             "units": [{"start": 0, "end": 7}],
+            "unit_total": 1,
             "staging_path": staging_path("t-auth"),
             "auth": {
                 "cas_url": "https://cas.example.test",
@@ -477,7 +623,7 @@ mod tests {
             (&start_line("t-1", 16, &[]), ErrorClass::InvalidTransfer),
             (&start_line("t-1", 0, &[(0, 0)]), ErrorClass::InvalidTransfer),
             (
-                br#"{"type":"start_transfer","transfer_id":"t-1","xet_file_id":"abc","size":8,"units":[{"start":0,"end":7}],"staging_path":"relative","auth":{"cas_url":"https://cas.example.test","access_token":"x","expires_at":1}}"#,
+                br#"{"type":"start_transfer","transfer_id":"t-1","xet_file_id":"abc","size":8,"units":[{"start":0,"end":7}],"unit_total":1,"staging_path":"relative","auth":{"cas_url":"https://cas.example.test","access_token":"x","expires_at":1}}"#,
                 ErrorClass::InvalidStagingPath,
             ),
             (&invalid_auth, ErrorClass::InvalidAuth),
@@ -551,6 +697,211 @@ mod tests {
             }))
         );
         assert_eq!(helper.active_transfers(), 0);
+    }
+
+    #[test]
+    fn batched_assignment_is_held_until_the_last_batch() {
+        let mut helper = ready();
+        let first = send(&mut helper, &start_line_with_total("t-1", 24, &[(0, 7)], 3));
+        assert_eq!(first.stop, Stop::Continue);
+        assert!(first.replies.is_empty());
+        // The first batch alone is not an active transfer: no worker may see
+        // a partial assignment.
+        assert_eq!(helper.active_transfers(), 0);
+        assert_eq!(helper.pending_transfers(), 1);
+
+        let second = send(&mut helper, &continue_line("t-1", &[(8, 15)]));
+        assert!(second.replies.is_empty());
+        assert_eq!(helper.active_transfers(), 0);
+        assert_eq!(helper.pending_transfers(), 1);
+
+        let last = send(&mut helper, &continue_line("t-1", &[(16, 23)]));
+        assert!(last.replies.is_empty());
+        assert_eq!(helper.active_transfers(), 1);
+        assert_eq!(helper.pending_transfers(), 0);
+        let transfer = helper.transfer("t-1").expect("transfer");
+        assert_eq!(
+            transfer.assigned_units().collect::<Vec<_>>(),
+            vec![
+                Unit { start: 0, end: 7 },
+                Unit { start: 8, end: 15 },
+                Unit { start: 16, end: 23 },
+            ]
+        );
+        // The completed assignment goes through the ordinary exact-coverage
+        // path.
+        for unit in [(0, 7), (8, 15), (16, 23)] {
+            helper
+                .report_completed_unit(
+                    "t-1",
+                    Unit {
+                        start: unit.0,
+                        end: unit.1,
+                    },
+                )
+                .expect("report");
+        }
+        assert!(matches!(
+            helper.finish_transfer("t-1"),
+            Ok(HelperMessage::Success(_))
+        ));
+    }
+
+    #[test]
+    fn a_rejected_continuation_drops_the_pending_assignment() {
+        // Overlapping with the accumulated units.
+        let mut helper = ready();
+        send(&mut helper, &start_line_with_total("t-1", 24, &[(0, 7)], 2));
+        let overlap = send(&mut helper, &continue_line("t-1", &[(7, 15)]));
+        assert!(matches!(
+            overlap.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::InvalidUnit,
+                ..
+            })]
+        ));
+        assert_eq!(helper.pending_transfers(), 0);
+        let after = send(&mut helper, &continue_line("t-1", &[(16, 23)]));
+        assert!(matches!(
+            after.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::UnknownTransfer,
+                ..
+            })]
+        ));
+
+        // More units than the declared total.
+        let mut helper = ready();
+        send(&mut helper, &start_line_with_total("t-1", 24, &[(0, 7)], 2));
+        let over = send(&mut helper, &continue_line("t-1", &[(8, 15), (16, 23)]));
+        assert!(matches!(
+            over.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::InvalidUnit,
+                ..
+            })]
+        ));
+        assert_eq!(helper.pending_transfers(), 0);
+
+        // A continuation after the assignment completed has nothing to join.
+        let mut helper = ready();
+        send(&mut helper, &start_line("t-1", 16, &[(0, 7)]));
+        let extra = send(&mut helper, &continue_line("t-1", &[(8, 15)]));
+        assert!(matches!(
+            extra.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::UnknownTransfer,
+                ..
+            })]
+        ));
+        assert_eq!(helper.active_transfers(), 1);
+    }
+
+    #[test]
+    fn unit_total_is_validated_with_the_assignment() {
+        for (units, total) in [
+            (&[(0, 7), (8, 15)][..], 1), // fewer than the first batch
+            (&[(0, 7)][..], 17),         // more units than the size can hold
+        ] {
+            let mut helper = ready();
+            let outcome = send(&mut helper, &start_line_with_total("t-1", 16, units, total));
+            assert!(
+                matches!(
+                    outcome.replies.as_slice(),
+                    [HelperMessage::Error(ErrorReport {
+                        class: ErrorClass::InvalidUnit,
+                        ..
+                    })]
+                ),
+                "{units:?}/{total}: {:?}",
+                outcome.replies
+            );
+            assert_eq!(helper.pending_transfers() + helper.active_transfers(), 0);
+        }
+    }
+
+    #[test]
+    fn cancel_and_shutdown_drop_pending_assignments() {
+        let mut helper = ready();
+        send(&mut helper, &start_line_with_total("t-1", 16, &[(0, 7)], 2));
+        let cancelled = send(&mut helper, br#"{"type":"cancel","transfer_id":"t-1"}"#);
+        assert!(matches!(
+            cancelled.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::Cancelled,
+                ..
+            })]
+        ));
+        assert_eq!(helper.pending_transfers(), 0);
+
+        send(&mut helper, &start_line_with_total("t-2", 16, &[(0, 7)], 2));
+        assert_eq!(helper.pending_transfers(), 1);
+        let shutdown = send(&mut helper, br#"{"type":"shutdown"}"#);
+        assert_eq!(shutdown.stop, Stop::Clean);
+        assert_eq!(helper.pending_transfers(), 0);
+    }
+
+    #[test]
+    fn pending_assignments_count_toward_capacity_and_reject_duplicates() {
+        let mut helper = ready();
+        for i in 0..MAX_TRANSFERS {
+            let id = format!("t-{i}");
+            send(&mut helper, &start_line_with_total(&id, 16, &[(0, 7)], 2));
+        }
+        assert_eq!(helper.pending_transfers(), MAX_TRANSFERS);
+        let over = send(
+            &mut helper,
+            &start_line_with_total("t-over", 16, &[(0, 7)], 2),
+        );
+        assert!(matches!(
+            over.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::TooManyTransfers,
+                ..
+            })]
+        ));
+        let duplicate = send(&mut helper, &start_line_with_total("t-0", 16, &[(0, 7)], 2));
+        assert!(matches!(
+            duplicate.replies.as_slice(),
+            [HelperMessage::Error(ErrorReport {
+                class: ErrorClass::DuplicateTransfer,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn a_huge_assignment_accumulates_batch_by_batch() {
+        // Thousands of units arrive in bounded batches; the accumulated
+        // assignment is exactly the delivered sequence.
+        const UNITS: usize = 5000;
+        let size = (UNITS * 4) as i64;
+        let mut helper = ready();
+        let batch = |i: usize| -> (i64, i64) { ((i * 4) as i64, (i * 4 + 3) as i64) };
+        send(
+            &mut helper,
+            &start_line_with_total("t-1", size, &[batch(0)], UNITS),
+        );
+        for i in 1..UNITS {
+            let outcome = send(&mut helper, &continue_line("t-1", &[batch(i)]));
+            assert!(
+                outcome.replies.is_empty(),
+                "batch {i}: {:?}",
+                outcome.replies
+            );
+        }
+        assert_eq!(helper.pending_transfers(), 0);
+        let transfer = helper.transfer("t-1").expect("transfer");
+        let assigned: Vec<Unit> = transfer.assigned_units().collect();
+        assert_eq!(assigned.len(), UNITS);
+        assert_eq!(assigned.first(), Some(&Unit { start: 0, end: 3 }));
+        assert_eq!(
+            assigned.last(),
+            Some(&Unit {
+                start: batch(UNITS - 1).0,
+                end: batch(UNITS - 1).1,
+            })
+        );
     }
 
     #[test]

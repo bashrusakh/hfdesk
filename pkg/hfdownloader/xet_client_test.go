@@ -55,6 +55,7 @@ type fakeXetClientMessage struct {
 	XetFileID   string        `json:"xet_file_id"`
 	Size        int64         `json:"size"`
 	Units       []xetWireUnit `json:"units"`
+	UnitTotal   int           `json:"unit_total"`
 	StagingPath string        `json:"staging_path"`
 	Auth        xetWireAuth   `json:"auth"`
 }
@@ -65,6 +66,11 @@ type fakeXetHelper struct {
 	marker string
 	mode   string
 	active int
+	// batchUnits and batchTotal accumulate one batched assignment in the
+	// batch_success mode; the transfer is completed only when every declared
+	// unit arrived.
+	batchUnits []xetWireUnit
+	batchTotal int
 }
 
 // send writes one framed helper message.
@@ -110,6 +116,9 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 		_, _ = fmt.Fprintf(os.Stderr, "auth:%s|%s\n", msg.Auth.AccessToken, msg.Auth.CASURL)
 	}
 	switch h.mode {
+	case "batch_success":
+		h.batchTotal = msg.UnitTotal
+		h.completeBatch(msg)
 	case "record_auth":
 		// Record the framed CAS session so a test can assert it arrived over
 		// the control pipe, then complete the transfer like success.
@@ -200,6 +209,43 @@ func (h *fakeXetHelper) start(msg *fakeXetClientMessage, starts int) (int, bool)
 		}
 	}
 	return 0, false
+}
+
+// cont reacts to one continue_transfer: it appends the batch to the pending
+// assignment exactly like the real helper's state machine.
+func (h *fakeXetHelper) cont(msg *fakeXetClientMessage) (int, bool) {
+	units, _ := json.Marshal(msg.Units)
+	h.record("continue:%s", units)
+	if h.mode == "batch_success" {
+		h.completeBatch(msg)
+	}
+	return 0, false
+}
+
+// completeBatch accumulates one batch of the batched-assignment scenario and
+// completes the transfer only once every declared unit arrived: the fake never
+// reports a unit the client did not assign. The payload is written once at the
+// end (one open, one sync): this scenario proves the framing and ordering of a
+// batched assignment, not per-unit durability, which the checkpoint tests own.
+func (h *fakeXetHelper) completeBatch(msg *fakeXetClientMessage) {
+	h.batchUnits = append(h.batchUnits, msg.Units...)
+	h.record("batch:%d/%d", len(h.batchUnits), h.batchTotal)
+	if len(h.batchUnits) != h.batchTotal {
+		return
+	}
+	if f, err := os.OpenFile(msg.StagingPath, os.O_RDWR, 0o644); err == nil {
+		for _, u := range h.batchUnits {
+			if u.End >= u.Start {
+				_, _ = f.WriteAt(bytes.Repeat([]byte{0x5A}, int(u.End-u.Start+1)), u.Start)
+			}
+		}
+		_ = f.Sync()
+		_ = f.Close()
+	}
+	for _, u := range h.batchUnits {
+		h.send(map[string]any{"type": "completed_unit", "transfer_id": msg.TransferID, "start": u.Start, "end": u.End})
+	}
+	h.send(map[string]any{"type": "success", "transfer_id": msg.TransferID})
 }
 
 // cancel reacts to one cancel message.
@@ -319,10 +365,17 @@ func runXetFakeHelper() int {
 		if json.Unmarshal(line, &msg) != nil {
 			continue
 		}
+		if msg.Type == "start_transfer" || msg.Type == "continue_transfer" {
+			h.record("line-len:%d", len(line))
+		}
 		switch msg.Type {
 		case "start_transfer":
 			starts++
 			if code, stop := h.start(&msg, starts); stop {
+				return code
+			}
+		case "continue_transfer":
+			if code, stop := h.cont(&msg); stop {
 				return code
 			}
 		case "cancel":
@@ -959,6 +1012,161 @@ func TestXetClientTransferSuccess(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 	assertXetClientStopped(t, client)
+}
+
+// fakeHugeXetTransferRequest is an assignment of count one-byte units over a
+// payload of exactly count bytes, so the frame cost grows with the unit count.
+func fakeHugeXetTransferRequest(t *testing.T, count int) xetTransferRequest {
+	t.Helper()
+	staging := filepath.Join(t.TempDir(), "model.bin.incomplete")
+	if err := os.WriteFile(staging, make([]byte, count), 0o644); err != nil {
+		t.Fatalf("create the staging payload: %v", err)
+	}
+	units := make([]xetUnit, count)
+	for i := range units {
+		units[i] = xetUnit{Start: int64(i), End: int64(i)}
+	}
+	return xetTransferRequest{
+		Descriptor: xetFileDescriptor{
+			fileID:        xetTestFileID,
+			size:          int64(count),
+			commit:        xetTestCommit,
+			authRoute:     xetTestAuthRoute,
+			resolveOrigin: xetOrigin(xetTestResolveURL),
+		},
+		Staging: staging,
+		Size:    int64(count),
+		Units:   units,
+	}
+}
+
+// TestXetClientDeliversAHugeAssignmentInBoundedBatches drives an assignment far
+// beyond one control line through the fake helper: every message stays within
+// the line bound, the batches concatenate to the exact assignment in order, and
+// the helper completes the transfer only after the last batch.
+func TestXetClientDeliversAHugeAssignmentInBoundedBatches(t *testing.T) {
+	const count = 5000
+	client, marker := newFakeXetClient(t, "batch_success", nil)
+	req := fakeHugeXetTransferRequest(t, count)
+	var reported []xetUnit
+	if err := client.Transfer(context.Background(), req, func(u xetUnit) error {
+		reported = append(reported, u)
+		return nil
+	}); err != nil {
+		t.Fatalf("Transfer: %v", err)
+	}
+	if !slices.Equal(reported, req.Units) {
+		t.Fatalf("reported %d units, want the exact %d-unit assignment", len(reported), count)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read the marker: %v", err)
+	}
+	var batches [][]xetWireUnit
+	var lineLens []int
+	var declaredTotal int
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case strings.HasPrefix(line, "start:"), strings.HasPrefix(line, "continue:"):
+			raw := line[strings.IndexByte(line, ':')+1:]
+			var units []xetWireUnit
+			if err := json.Unmarshal([]byte(raw), &units); err != nil {
+				t.Fatalf("parse %q: %v", line, err)
+			}
+			batches = append(batches, units)
+		case strings.HasPrefix(line, "line-len:"):
+			n, _ := strconv.Atoi(strings.TrimPrefix(line, "line-len:"))
+			lineLens = append(lineLens, n)
+		case strings.HasPrefix(line, "batch:"):
+			var got, total int
+			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "batch:"), "%d/%d", &got, &total); err == nil {
+				declaredTotal = total
+			}
+		}
+	}
+	if len(batches) < 2 {
+		t.Fatalf("assignment was sent in %d message(s), want it batched", len(batches))
+	}
+	if declaredTotal != count {
+		t.Fatalf("declared unit total = %d, want %d", declaredTotal, count)
+	}
+	var seen []xetWireUnit
+	for i, batch := range batches {
+		if len(batch) == 0 {
+			t.Fatalf("batch %d is empty", i)
+		}
+		seen = append(seen, batch...)
+	}
+	if !slices.Equal(wireUnits(seen), req.Units) {
+		t.Fatalf("batches cover %d units, want the exact %d-unit assignment in order", len(seen), count)
+	}
+	if len(lineLens) != len(batches) {
+		t.Fatalf("recorded %d line lengths for %d assignment messages", len(lineLens), len(batches))
+	}
+	for i, n := range lineLens {
+		if n > xetControlMaxLineBytes {
+			t.Fatalf("assignment message %d is %d bytes, over the %d-byte line bound", i, n, xetControlMaxLineBytes)
+		}
+	}
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertXetClientStopped(t, client)
+}
+
+// TestXetBatchUnitsRespectsTheLineBoundAtTheWireBounds packs a worst-case
+// assignment - maximum auth values, a long staging path and offsets near the
+// int64 range - and re-encodes every produced batch: each message must stay
+// within the line bound and the batches must cover the assignment exactly.
+func TestXetBatchUnitsRespectsTheLineBoundAtTheWireBounds(t *testing.T) {
+	const casPrefix = "https://cas.example.test/"
+	auth := xetAuthDescriptor{
+		casURL:    casPrefix + strings.Repeat("c", xetControlMaxCASURL-len(casPrefix)),
+		token:     strings.Repeat("k", xetControlMaxAuthToken),
+		expiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	staging := filepath.Join(t.TempDir(), strings.Repeat("s", 256), "model.bin.incomplete")
+	const size = int64(1) << 62
+	const count = 4000
+	units := make([]xetUnit, count)
+	for i := range units {
+		start := int64(i) * (size / count)
+		units[i] = xetUnit{Start: start, End: start + 1023}
+	}
+	transferID := strings.Repeat("t", xetControlMaxTransferID)
+	batches, ok := xetBatchUnits(units, transferID, size, staging, auth, xetControlMaxLineBytes)
+	if !ok || len(batches) < 2 {
+		t.Fatalf("batches = %d, ok = %v; want a bounded split", len(batches), ok)
+	}
+	var seen []xetUnit
+	for i, batch := range batches {
+		seen = append(seen, batch...)
+		var line []byte
+		var err error
+		if i == 0 {
+			line, err = json.Marshal(xetWireStartTransfer{
+				Type:        "start_transfer",
+				TransferID:  transferID,
+				XetFileID:   strings.Repeat("f", xetControlMaxFileID),
+				Size:        size,
+				Units:       xetWireUnits(batch),
+				UnitTotal:   count,
+				StagingPath: staging,
+				Auth:        xetWireAuth{CASURL: auth.casURL, AccessToken: auth.token, ExpiresAt: auth.expiresAt},
+			})
+		} else {
+			line, err = json.Marshal(xetWireContinueTransfer{Type: "continue_transfer", TransferID: transferID, Units: xetWireUnits(batch)})
+		}
+		if err != nil {
+			t.Fatalf("encode batch %d: %v", i, err)
+		}
+		if len(line) > xetControlMaxLineBytes {
+			t.Fatalf("batch %d is %d bytes, over the %d-byte line bound", i, len(line), xetControlMaxLineBytes)
+		}
+	}
+	if !slices.Equal(seen, units) {
+		t.Fatalf("batches cover %d units, want the exact %d in order", len(seen), count)
+	}
 }
 
 func TestXetClientConcurrentTransfers(t *testing.T) {

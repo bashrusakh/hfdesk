@@ -161,7 +161,10 @@ impl Helper {
 
     fn handshake(&mut self) {
         assert_eq!(self.read()["type"], "hello");
-        self.send(r#"{"type":"handshake","protocol":1}"#);
+        self.send(&format!(
+            r#"{{"type":"handshake","protocol":{}}}"#,
+            hfdesk_xet::protocol::PROTOCOL_VERSION
+        ));
         assert_eq!(self.read()["type"], "handshake_ok");
     }
 
@@ -217,6 +220,7 @@ fn start_transfer(
             .iter()
             .map(|(start, end)| json!({"start": start, "end": end}))
             .collect::<Vec<_>>(),
+        "unit_total": units.len(),
         "staging_path": staging.to_str().expect("UTF-8 staging path"),
         "auth": {
             "cas_url": cas_url,

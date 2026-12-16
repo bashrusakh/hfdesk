@@ -26,8 +26,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use crate::protocol::{
-    Cancel, ClientMessage, ErrorClass, ErrorReport, HelperMessage, StartTransfer, Unit,
-    parse_client_message,
+    Cancel, ClientMessage, ContinueTransfer, ErrorClass, ErrorReport, HelperMessage, StartTransfer,
+    Unit, parse_client_message,
 };
 use crate::state::{Helper, Stop};
 use crate::transfer::{
@@ -173,6 +173,7 @@ impl TransferSession {
                 self.from_outcome(outcome)
             }
             ClientMessage::StartTransfer(start) => self.start_transfer(start),
+            ClientMessage::ContinueTransfer(cont) => self.continue_transfer(cont),
             ClientMessage::Cancel(cancel) => self.cancel(cancel),
             ClientMessage::Shutdown(_) => {
                 self.begin_shutdown(0);
@@ -202,6 +203,22 @@ impl TransferSession {
             return self.from_outcome(outcome);
         }
         Step::Continue(self.begin_transfer(&transfer_id))
+    }
+
+    /// Appends one unit batch to a pending assignment. Only the batch that
+    /// completes the assignment activates it, and only then is its data plane
+    /// launched; a rejected batch is reported like any other transfer error.
+    fn continue_transfer(&mut self, cont: ContinueTransfer) -> Step {
+        let transfer_id = cont.transfer_id.clone();
+        let outcome = self.helper.handle(ClientMessage::ContinueTransfer(cont));
+        if outcome.stop != Stop::Continue || !outcome.replies.is_empty() {
+            return self.from_outcome(outcome);
+        }
+        if self.helper.transfer(&transfer_id).is_some() && !self.workers.contains_key(&transfer_id)
+        {
+            return Step::Continue(self.begin_transfer(&transfer_id));
+        }
+        Step::Continue(Vec::new())
     }
 
     /// Launches the data plane of an already validated transfer. A failure
@@ -577,6 +594,16 @@ mod tests {
     }
 
     fn start_line(transfer_id: &str, size: i64, staging: &Path, units: &[(i64, i64)]) -> Vec<u8> {
+        start_line_with_total(transfer_id, size, staging, units, units.len())
+    }
+
+    fn start_line_with_total(
+        transfer_id: &str,
+        size: i64,
+        staging: &Path,
+        units: &[(i64, i64)],
+        unit_total: usize,
+    ) -> Vec<u8> {
         let units = units
             .iter()
             .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
@@ -589,12 +616,27 @@ mod tests {
             "xet_file_id": "a".repeat(64),
             "size": size,
             "units": units,
+            "unit_total": unit_total,
             "staging_path": staging.to_string_lossy(),
             "auth": {
                 "cas_url": "https://cas.example.test/xet",
                 "access_token": "synthetic-token",
                 "expires_at": 1700000000u64,
             },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn continue_line(transfer_id: &str, units: &[(i64, i64)]) -> Vec<u8> {
+        let units = units
+            .iter()
+            .map(|(start, end)| serde_json::json!({"start": start, "end": end}))
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "type": "continue_transfer",
+            "transfer_id": transfer_id,
+            "units": units,
         })
         .to_string()
         .into_bytes()
@@ -692,6 +734,45 @@ mod tests {
         let bytes = std::fs::read(&staging).expect("payload");
         assert_eq!(&bytes[..13], &[0x11; 13]);
         assert_eq!(&bytes[13..], &[0x22; 3]);
+        assert_eq!(session.active_workers(), 0);
+    }
+
+    #[test]
+    fn batched_start_launches_the_worker_only_after_the_last_batch() {
+        let scratch = Scratch::new("batched");
+        let staging = scratch.staged("payload.incomplete", 16);
+        let mut session = session();
+        session.step(Event::Line(handshake_line()));
+
+        // The first batch is held: no worker may see a partial assignment.
+        assert_eq!(
+            session.step(Event::Line(start_line_with_total(
+                "t-1",
+                16,
+                &staging,
+                &[(0, 7)],
+                2
+            ))),
+            Step::Continue(Vec::new())
+        );
+        assert_eq!(session.active_workers(), 0);
+
+        // The last batch completes it and launches the worker.
+        assert_eq!(
+            session.step(Event::Line(continue_line("t-1", &[(8, 15)]))),
+            Step::Continue(Vec::new())
+        );
+        let replies = pump_until_done(&mut session, 1);
+        let completed = replies["t-1"]
+            .iter()
+            .filter(|reply| matches!(reply, HelperMessage::CompletedUnit(_)))
+            .count();
+        assert_eq!(completed, 2, "{:?}", replies["t-1"]);
+        assert!(
+            matches!(replies["t-1"].last(), Some(HelperMessage::Success(_))),
+            "{:?}",
+            replies["t-1"]
+        );
         assert_eq!(session.active_workers(), 0);
     }
 

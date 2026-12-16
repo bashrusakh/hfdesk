@@ -37,11 +37,15 @@ import (
 const (
 	// xetControlProtocolVersion is the only control-protocol version this
 	// client speaks. The helper announces its own in hello before anything
-	// else; the client handshake repeats it.
-	xetControlProtocolVersion = 1
+	// else; the client handshake repeats it. Version 2 delivers one transfer
+	// assignment in bounded batches: start_transfer carries the first batch
+	// and the assignment's total unit count, continue_transfer the rest.
+	xetControlProtocolVersion = 2
 
 	// Wire bounds, mirroring the helper's protocol module. The line bound is
-	// the framing limit of one JSON message without its terminator.
+	// the framing limit of one JSON message without its terminator; it bounds
+	// every message, including each assignment batch, so a large unit layout
+	// is split instead of raising it.
 	xetControlMaxLineBytes   = 64 * 1024
 	xetControlMaxTransferID  = 128
 	xetControlMaxFileID      = 256
@@ -165,14 +169,26 @@ type xetWireUnit struct {
 	End   int64 `json:"end"`
 }
 
+// xetWireStartTransfer starts one assignment with its first unit batch.
+// UnitTotal is the total number of units of the whole assignment; the helper
+// accumulates further batches from xetWireContinueTransfer and starts the
+// worker only when the last one arrived.
 type xetWireStartTransfer struct {
 	Type        string        `json:"type"`
 	TransferID  string        `json:"transfer_id"`
 	XetFileID   string        `json:"xet_file_id"`
 	Size        int64         `json:"size"`
 	Units       []xetWireUnit `json:"units"`
+	UnitTotal   int           `json:"unit_total"`
 	StagingPath string        `json:"staging_path"`
 	Auth        xetWireAuth   `json:"auth"`
+}
+
+// xetWireContinueTransfer appends the next unit batch to a pending assignment.
+type xetWireContinueTransfer struct {
+	Type       string        `json:"type"`
+	TransferID string        `json:"transfer_id"`
+	Units      []xetWireUnit `json:"units"`
 }
 
 type xetWireCancel struct {
@@ -182,6 +198,106 @@ type xetWireCancel struct {
 
 type xetWireShutdown struct {
 	Type string `json:"type"`
+}
+
+// xetWireUnits converts assigned units to their wire form. The result is never
+// nil, so an empty batch encodes as [] rather than null.
+func xetWireUnits(units []xetUnit) []xetWireUnit {
+	out := make([]xetWireUnit, len(units))
+	for i, u := range units {
+		out[i] = xetWireUnit{Start: u.Start, End: u.End}
+	}
+	return out
+}
+
+// xetWireRangeUnits converts layout ranges to their wire form.
+func xetWireRangeUnits(units []RangeProgress) []xetWireUnit {
+	out := make([]xetWireUnit, len(units))
+	for i, u := range units {
+		out[i] = xetWireUnit{Start: u.Start, End: u.End}
+	}
+	return out
+}
+
+// xetStartFrameLenFor returns the encoded length of the start_transfer line
+// carrying units for the given wire identities and real assignment fields.
+// Staging path and auth values go through JSON encoding, so their escaping is
+// accounted for exactly.
+func xetStartFrameLenFor(transferID, fileID string, size int64, staging string, auth xetAuthDescriptor, units []xetWireUnit) int {
+	wire := xetWireStartTransfer{
+		Type:        "start_transfer",
+		TransferID:  transferID,
+		XetFileID:   fileID,
+		Size:        size,
+		Units:       units,
+		StagingPath: staging,
+		Auth:        xetWireAuth{CASURL: auth.casURL, AccessToken: auth.token, ExpiresAt: auth.expiresAt},
+	}
+	line, err := json.Marshal(wire)
+	if err != nil {
+		// Every field is a string or an integer, so encoding cannot fail;
+		// treat an impossible failure as not fitting rather than trusting it.
+		return xetControlMaxLineBytes + 1
+	}
+	return len(line)
+}
+
+// xetContinueFrameLen returns the encoded length of one continuation line.
+func xetContinueFrameLen(transferID string, units []xetWireUnit) int {
+	line, err := json.Marshal(xetWireContinueTransfer{Type: "continue_transfer", TransferID: transferID, Units: units})
+	if err != nil {
+		return xetControlMaxLineBytes + 1
+	}
+	return len(line)
+}
+
+// xetUnitMemberLen returns the encoded length of one unit object inside a
+// units array.
+func xetUnitMemberLen(u xetUnit) int {
+	line, err := json.Marshal(xetWireUnit{Start: u.Start, End: u.End})
+	if err != nil {
+		return xetControlMaxLineBytes + 1
+	}
+	return len(line)
+}
+
+// xetBatchUnits splits one assignment into consecutive batches that each fit
+// max bytes: the first as the start_transfer frame of this assignment, the rest
+// as continuation frames under the same transfer id. Units keep their order,
+// so the helper validates every batch against the previous one. ok=false means
+// even a single unit cannot be framed, which a bounded assignment with a sane
+// line limit cannot reach.
+func xetBatchUnits(units []xetUnit, transferID string, size int64, staging string, auth xetAuthDescriptor, max int) ([][]xetUnit, bool) {
+	if len(units) == 0 {
+		return nil, false
+	}
+	startBase := xetStartFrameLenFor(strings.Repeat("t", xetControlMaxTransferID), strings.Repeat("f", xetControlMaxFileID), size, staging, auth, []xetWireUnit{})
+	contBase := xetContinueFrameLen(transferID, []xetWireUnit{})
+	var batches [][]xetUnit
+	current := make([]xetUnit, 0, len(units))
+	used := startBase
+	for _, u := range units {
+		memberLen := xetUnitMemberLen(u)
+		cost := memberLen
+		if len(current) > 0 {
+			cost++ // the separating comma
+		}
+		if used+cost > max {
+			if len(current) == 0 {
+				return nil, false
+			}
+			batches = append(batches, current)
+			current = make([]xetUnit, 0, len(units))
+			used = contBase
+			cost = memberLen
+			if used+cost > max {
+				return nil, false
+			}
+		}
+		current = append(current, u)
+		used += cost
+	}
+	return append(batches, current), true
 }
 
 // xetHelperMessage is the union of helper-to-client messages. Pointer fields
@@ -1718,12 +1834,18 @@ func (c *xetHelperClient) removeTransfer(id string) {
 	c.mu.Unlock()
 }
 
-// sendStart assigns the transfer. Auth values are serialized only here, and
-// only after the stderr capture learned them. The item context covers the
-// write exactly like the rest of the transfer - a cancelled item stops it -
-// and the generic write bound still caps a caller without a deadline.
-// handedOff reports whether the assignment line was handed to the control
-// writer.
+// sendStart assigns the transfer in bounded batches: the first message carries
+// the first unit batch and the assignment's total unit count, every later one a
+// continuation batch of the same transfer. The line bound applies to each
+// message, never to the assignment as a whole, so a persisted layout of any
+// unit count is delivered without being rewritten.
+//
+// Auth values are serialized only here, and only after the stderr capture
+// learned them. The item context covers every write exactly like the rest of
+// the transfer - a cancelled item stops it between batches - and the generic
+// write bound still caps a caller without a deadline. handedOff reports whether
+// any batch was handed to the control writer: once one was, the helper may hold
+// part of the assignment, so a later failure is never "nothing was sent".
 func (c *xetHelperClient) sendStart(ctx context.Context, t *xetTransferState) (handedOff bool, err error) {
 	auth := t.auth
 	if !auth.valid() {
@@ -1733,33 +1855,57 @@ func (c *xetHelperClient) sendStart(ctx context.Context, t *xetTransferState) (h
 		return false, errors.New("xet helper client: no usable CAS session for the transfer")
 	}
 	c.learnAuthSecrets(auth)
-	wire := xetWireStartTransfer{
-		Type:        "start_transfer",
-		TransferID:  t.id,
-		XetFileID:   t.fileID,
-		Size:        t.size,
-		StagingPath: t.staging,
-		Auth: xetWireAuth{
-			CASURL:      auth.casURL,
-			AccessToken: auth.token,
-			ExpiresAt:   auth.expiresAt,
-		},
+	batches, ok := xetBatchUnits(t.units, t.id, t.size, t.staging, auth, c.opts.MaxLineBytes)
+	if !ok {
+		return false, newXetProtocolError("the assignment cannot be framed within the line limit")
 	}
-	wire.Units = make([]xetWireUnit, len(t.units))
-	for i, u := range t.units {
-		wire.Units[i] = xetWireUnit{Start: u.Start, End: u.End}
+	authWire := xetWireAuth{
+		CASURL:      auth.casURL,
+		AccessToken: auth.token,
+		ExpiresAt:   auth.expiresAt,
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.opts.WriteTimeout)
-	defer cancel()
-	return c.sendMessageWith(wire, func(p *xetHelperProcess, line []byte) (bool, error) {
-		handedOff, werr := p.writeLineContext(writeCtx, line)
-		if werr != nil && ctx.Err() != nil {
-			// The caller ended the write, not the local bound: report that
-			// separately so an unsent line never fails the shared session.
-			return handedOff, fmt.Errorf("%w: %w", errXetCallerCanceled, ctx.Err())
+	for i, batch := range batches {
+		var message any
+		if i == 0 {
+			message = xetWireStartTransfer{
+				Type:        "start_transfer",
+				TransferID:  t.id,
+				XetFileID:   t.fileID,
+				Size:        t.size,
+				Units:       xetWireUnits(batch),
+				UnitTotal:   len(t.units),
+				StagingPath: t.staging,
+				Auth:        authWire,
+			}
+		} else {
+			message = xetWireContinueTransfer{
+				Type:       "continue_transfer",
+				TransferID: t.id,
+				Units:      xetWireUnits(batch),
+			}
 		}
-		return handedOff, werr
-	})
+		writeCtx, cancel := context.WithTimeout(ctx, c.opts.WriteTimeout)
+		sent, werr := c.sendMessageWith(message, func(p *xetHelperProcess, line []byte) (bool, error) {
+			handed, werr := p.writeLineContext(writeCtx, line)
+			if werr != nil && ctx.Err() != nil {
+				// The caller ended the write, not the local bound: report that
+				// separately so an unsent line never fails the shared session.
+				return handed, fmt.Errorf("%w: %w", errXetCallerCanceled, ctx.Err())
+			}
+			return handed, werr
+		})
+		cancel()
+		handedOff = handedOff || sent
+		if werr != nil {
+			return handedOff, werr
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			// The caller cancelled between batches: the assignment is
+			// partially sent, which the handoff already reports.
+			return handedOff, fmt.Errorf("%w: %w", errXetCallerCanceled, cerr)
+		}
+	}
+	return handedOff, nil
 }
 
 // learnAuthSecrets extends the stderr redaction capture with a transfer's auth
