@@ -174,10 +174,13 @@ The desktop build is intended for everyday Windows use; the console build is use
 terminals, scripts, and service commands. Keep the two executables from the **same release**
 beside each other when using the desktop app's service installation flow.
 
-The optional native Xet helper (`hfdesk-xet.exe`) is preferred beside the running
-executable: install it next to `hfdesk-desktop.exe` for desktop downloads and next to
-`hfdesk.exe` for the Windows service. The Windows release binaries also embed the
-Windows amd64 helper and fall back to it when no helper is installed.
+The Windows release binaries embed the Windows amd64 Xet helper and run its
+verified extracted copy from the private helper cache, even when `hfdesk-xet.exe`
+is installed beside the running executable; an adjacent helper is used only by
+builds without an embedded payload. If the embedded helper cannot be extracted
+or started, downloads keep the HTTP path. For a build without a payload, install
+`hfdesk-xet.exe` next to `hfdesk-desktop.exe` for desktop downloads and next to
+`hfdesk.exe` for the Windows service.
 
 The desktop app lives in the system tray. A left click opens the **Logs** window; the tray
 menu includes **Open HFDesk**, **Install service…**, service actions, and **Quit HFDesk**.

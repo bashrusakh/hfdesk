@@ -554,6 +554,7 @@ func TestDownloadXetAuthCarriesHubAuthorization(t *testing.T) {
 // The installed helper receives the exact seed over start_transfer, and the
 // seed appears in no log record.
 func TestInstalledXetHelperReceivesTheCASSeed(t *testing.T) {
+	clearXetProxyEnv(t)
 	rawLog := installRawLogger(t)
 	payload := []byte("installed helper seed payload")
 	server, counters := newXetDownloadHub(t, payload, xetMetadataHeader(payload))

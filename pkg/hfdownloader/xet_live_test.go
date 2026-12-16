@@ -84,11 +84,15 @@ func liveXetHelperPath(t *testing.T) string {
 // release helper would launch the embedded copy instead of the helper named by
 // HF_XET_HELPER (selection never uses the adjacent file when a payload exists),
 // and the live test would silently exercise a different binary than the one it
-// was pointed at. The selection is asserted both by path and by file identity.
+// was pointed at. The selection is asserted by path and, when the helper could
+// be linked, by file identity; a copied helper is a different file, so its
+// content is compared instead.
 func installLiveHelper(t *testing.T, dir, helper string) {
 	t.Helper()
 	link := filepath.Join(dir, xetHelperExecutableName())
+	linked := true
 	if err := os.Symlink(helper, link); err != nil {
+		linked = false
 		// Platforms without symlink support copy the helper instead.
 		in, err := os.Open(helper)
 		if err != nil {
@@ -116,6 +120,20 @@ func installLiveHelper(t *testing.T, dir, helper string) {
 	want := filepath.Join(dir, xetHelperExecutableName())
 	if selected != want {
 		t.Fatalf("helper selection = %q, want the installed helper at %q", selected, want)
+	}
+	if !linked {
+		installed, err := os.ReadFile(selected)
+		if err != nil {
+			t.Fatalf("read the installed helper: %v", err)
+		}
+		reference, err := os.ReadFile(helper)
+		if err != nil {
+			t.Fatalf("read HF_XET_HELPER: %v", err)
+		}
+		if sha256.Sum256(installed) != sha256.Sum256(reference) {
+			t.Fatalf("the installed helper copy differs from HF_XET_HELPER %q", helper)
+		}
+		return
 	}
 	selectedInfo, err := os.Stat(selected)
 	if err != nil {
@@ -227,14 +245,20 @@ type liveHelperTracker struct {
 	stop   chan struct{}
 	done   chan struct{}
 
+	// stopOnce makes the stop-and-join idempotent: assertReaped and the
+	// registered cleanup may both run.
+	stopOnce sync.Once
+
 	mu         sync.Mutex
 	seen       map[liveHelperProcess]bool
 	observable bool
 }
 
 // startLiveHelperTracker begins observing the helper processes of one run. The
-// caller must call assertReaped after that run's Download returns.
-func startLiveHelperTracker(marker string) *liveHelperTracker {
+// caller must call assertReaped after that run's Download returns; a test that
+// fails before it does still stops and joins the observer through its cleanup.
+func startLiveHelperTracker(t *testing.T, marker string) *liveHelperTracker {
+	t.Helper()
 	tr := &liveHelperTracker{
 		marker: marker,
 		stop:   make(chan struct{}),
@@ -254,7 +278,18 @@ func startLiveHelperTracker(marker string) *liveHelperTracker {
 			}
 		}
 	}()
+	t.Cleanup(tr.stopTracking)
 	return tr
+}
+
+// stopTracking stops the observer and waits for its goroutine and ticker to
+// exit. It is idempotent so the success-path assertion and the cleanup can both
+// call it.
+func (tr *liveHelperTracker) stopTracking() {
+	tr.stopOnce.Do(func() {
+		close(tr.stop)
+		<-tr.done
+	})
 }
 
 func (tr *liveHelperTracker) scan() {
@@ -295,8 +330,7 @@ func helperProcessDone(tr *xetTransport) <-chan struct{} {
 // path match.
 func (tr *liveHelperTracker) assertReaped(t *testing.T, processDone <-chan struct{}) {
 	t.Helper()
-	close(tr.stop)
-	<-tr.done
+	tr.stopTracking()
 	tr.mu.Lock()
 	observable := tr.observable
 	seen := make([]liveHelperProcess, 0, len(tr.seen))
@@ -448,7 +482,7 @@ func TestDownloadXetLivePublicFile(t *testing.T) {
 
 	marker := newLiveHelperMarker(t)
 	t.Setenv(liveHelperMarkerEnv, marker)
-	tracker := startLiveHelperTracker(marker)
+	tracker := startLiveHelperTracker(t, marker)
 
 	// The transport is built here, from the same selection Download would use,
 	// so this test owns the run's helper process and can check its

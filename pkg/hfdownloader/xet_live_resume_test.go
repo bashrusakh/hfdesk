@@ -181,7 +181,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 
 	marker := newLiveHelperMarker(t)
 	t.Setenv(liveHelperMarkerEnv, marker)
-	firstTracker := startLiveHelperTracker(marker)
+	firstTracker := startLiveHelperTracker(t, marker)
 
 	firstErr := Download(runCtx, job, cfg, progress)
 	stopPoll()
@@ -244,7 +244,7 @@ func TestDownloadXetLiveResumeAfterCancel(t *testing.T) {
 	// transport's capability probe starts it before Download does.
 	marker = newLiveHelperMarker(t)
 	t.Setenv(liveHelperMarkerEnv, marker)
-	secondTracker := startLiveHelperTracker(marker)
+	secondTracker := startLiveHelperTracker(t, marker)
 	// The existing injection seam lets the real installed-helper driver be
 	// wrapped for observation without a product change.
 	transport := newInstalledXetTransport(secondCtx, helperDir, nil)

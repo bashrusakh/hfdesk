@@ -88,6 +88,7 @@ func (f xetRenewFixture) download(ctx context.Context) error {
 
 func newXetRenewFixture(t *testing.T, payload []byte, authHandler http.HandlerFunc, mode string) xetRenewFixture {
 	t.Helper()
+	clearXetProxyEnv(t)
 	srv, counters := newXetDownloadHubAuth(t, payload, xetMetadataHeader(payload), authHandler)
 	helperDir := t.TempDir()
 	_, marker := installFakeXetHelper(t, helperDir, mode)

@@ -584,6 +584,7 @@ func installEmbeddedFakeXetHelper(t *testing.T, mode string) (marker string) {
 
 // Without an external helper the embedded one is extracted and started.
 func TestInstalledXetTransportFallsBackToEmbeddedHelper(t *testing.T) {
+	clearXetProxyEnv(t)
 	marker := installEmbeddedFakeXetHelper(t, "success")
 
 	tr := newInstalledXetTransport(context.Background(), t.TempDir(), nil)
@@ -600,6 +601,7 @@ func TestInstalledXetTransportFallsBackToEmbeddedHelper(t *testing.T) {
 // Without an embedded payload the installed helper is used: no embedded
 // extraction is attempted.
 func TestInstalledXetTransportPrefersExternalHelper(t *testing.T) {
+	clearXetProxyEnv(t)
 	withEmbeddedXetFiles(t, fstest.MapFS{})
 	dir := t.TempDir()
 	installFakeXetHelper(t, dir, "success")
@@ -621,6 +623,7 @@ func TestInstalledXetTransportPrefersExternalHelper(t *testing.T) {
 // A failed extraction is a capability miss with a warning: the HTTP transport
 // stays available and no path reaches the log.
 func TestInstalledXetTransportEmbeddedExtractionFailureKeepsHTTP(t *testing.T) {
+	clearXetProxyEnv(t)
 	cache := withEmbeddedXetPayload(t, []byte("payload"))
 	if err := os.WriteFile(filepath.Join(cache, xetHelperCacheOwner), []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
