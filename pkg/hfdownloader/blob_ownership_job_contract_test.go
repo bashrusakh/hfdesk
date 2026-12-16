@@ -28,9 +28,10 @@ func ownershipContractSettings(cacheDir, endpoint, threshold string) Settings {
 }
 
 type ownershipContractOutcome struct {
-	err   error
-	skips []string
-	done  []string
+	err      error
+	skips    []string
+	done     []string
+	warnings []string
 }
 
 func runOwnershipContractDownload(ctx context.Context, cfg Settings) ownershipContractOutcome {
@@ -45,6 +46,10 @@ func runOwnershipContractDownload(ctx context.Context, cfg Settings) ownershipCo
 		case ev.Event == "file_done":
 			mu.Lock()
 			out.done = append(out.done, ev.Path)
+			mu.Unlock()
+		case ev.Event == "warning":
+			mu.Lock()
+			out.warnings = append(out.warnings, ev.Message)
 			mu.Unlock()
 		}
 	})

@@ -125,12 +125,16 @@ func formatRangelessResumeNotice(paths []string) string {
 		n, noun, noun, strings.Join(shown, ", "), more)
 }
 
-// formatXetSpeedLimitNotice renders the one per-download warning for a run
-// whose active speed limit keeps new Xet selections on the HTTP transport. The
-// helper's transfer is not bounded by MaxSpeed (see doc.go), so the limit and
-// the Xet transport cannot both apply to one transfer.
-func formatXetSpeedLimitNotice() string {
-	return "speed limit is active; keeping new transfers on HTTP because the native Xet transport is not bounded by the speed limit"
+// formatXetFallbackNotice renders the bounded job warning for a file that the
+// HTTP transport finished after a started Xet transfer failed. It names the
+// helper's fixed error class, never message text, a path or a session value.
+func formatXetFallbackNotice(err error) string {
+	class := "unknown"
+	var helperErr *xetHelperError
+	if errors.As(err, &helperErr) {
+		class = xetSafeErrorClass(helperErr.class)
+	}
+	return fmt.Sprintf("native Xet transfer failed after it started (%s); the file was completed over HTTP", class)
 }
 
 // Download scans and downloads repository files into the HF cache by default.
@@ -199,18 +203,6 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 		}
 	}
 
-	// A speed limit paces only HFDesk's own HTTP transfers; the Xet helper's
-	// transfer is not bounded by it (see doc.go). A new Xet selection is
-	// therefore not activated while a limit is active: the file stays on the
-	// paced HTTP path and one bounded warning per run explains it. MaxSpeed
-	// keeps its established API meaning: empty or "0" (or any value parsing to
-	// zero) is unlimited. A run that already disabled Xet performs no Xet work
-	// at all, so the gate and its warning apply only when Xet is otherwise
-	// enabled. The gate is evaluated before a transport is chosen for a file,
-	// so it never interrupts a transfer that already started.
-	xetBlockedBySpeedLimit := !cfg.DisableXet && ParseSize(cfg.MaxSpeed) > 0
-	var xetSpeedLimitWarning sync.Once
-
 	// The installed Xet helper is resolved lazily, at the first file that
 	// actually reaches Xet selection: planning, a dry run, a cache hit and an
 	// all-HTTP plan never start it. The resolver starts it once per run no
@@ -232,7 +224,7 @@ func Download(ctx context.Context, job Job, cfg Settings, progress ProgressFunc)
 					"reason", "the directory of the running executable is unknown")
 				return nil
 			}
-			return newInstalledXetTransport(ctx, dir, cfg.Proxy, stallTimeout(cfg))
+			return newInstalledXetTransport(ctx, dir, cfg.Proxy)
 		})
 	}
 
@@ -783,11 +775,7 @@ LOOP:
 					// #140 invariant: a valid HTTP v4 pair keeps its HTTP resume
 					// for that file; never switch transports and destroy
 					// committed progress.
-					if xetBlockedBySpeedLimit {
-						xetSpeedLimitWarning.Do(func() {
-							emit(ProgressEvent{Level: "warn", Event: "warning", Message: formatXetSpeedLimitNotice()})
-						})
-					} else if xet := resolveXet(fileCtx); xet != nil {
+					if xet := resolveXet(fileCtx); xet != nil {
 						backend, desc, xerr := chooseXetBackend(fileCtx, httpc, cfg.Token, itForIO.URL, plan.Commit, it.Size, xet.probe)
 						switch {
 						case xerr != nil:
@@ -889,6 +877,13 @@ LOOP:
 							singleOpts{Commit: plan.Commit, CommitPinned: plan.CommitPinned, Domain: domain}, emit)
 					}
 				}
+			}
+			if xetFallbackErr != nil && (dlErr == nil || errors.Is(dlErr, errBlobAlreadyComplete)) {
+				// The HTTP transport finished a file whose started Xet transfer
+				// failed (or found its blob already complete). The file
+				// succeeded, but the Xet failure must stay visible as one
+				// bounded warning instead of disappearing.
+				emit(ProgressEvent{Level: "warn", Event: "warning", Message: formatXetFallbackNotice(xetFallbackErr)})
 			}
 			if blobDirect && multipartRan && !directBlobPublished {
 				// Unknown size fell back to the single-path temp-and-store route.

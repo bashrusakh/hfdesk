@@ -22,28 +22,17 @@ import (
 
 // xetProgressInterval bounds the rate of Xet file_progress events: the first
 // sample is reported immediately, later ones at most once per interval with the
-// latest values. A layout of tiny units or a fast heartbeat stream therefore
+// latest value. A layout of tiny units or a fast heartbeat stream therefore
 // cannot flood the job's progress channel, and a coalesced event is never
-// stale: every field only ever moves forward.
+// stale: the value only ever moves forward.
 const xetProgressInterval = 200 * time.Millisecond
 
-// xetProgressSample is one coalesced progress observation. readAt is the
-// instant the newest reconstructed bytes were reported, so it stays zero until
-// the helper sends a heartbeat.
-type xetProgressSample struct {
-	downloaded int64
-	readBytes  int64
-	readAt     time.Time
-}
-
-// xetProgressEmitter turns Xet progress samples into rate-bounded
+// xetProgressEmitter turns Xet reconstruction progress into rate-bounded
 // file_progress events. Downloaded comes from durable whole-unit coverage plus
-// the helper's heartbeat-reported bytes of the active unit, and ReadBytes from
-// the reconstructed byte activity of the run; neither is Go-side network
-// traffic, and the server's existing speed/ETA derivation is the only consumer
-// that may interpret ReadBytes as a rate. Values stay monotonic even when
-// samples arrive from several goroutines, because every field is merged with
-// its previous maximum.
+// the helper's heartbeat-reported bytes of the active unit; it is not Go-side
+// network traffic, and ReadBytes/LastReadAt are never set, so the server's
+// speed/ETA derivation has no Xet input. The value stays monotonic even when
+// samples arrive from several goroutines.
 type xetProgressEmitter struct {
 	emit     func(ProgressEvent)
 	path     string
@@ -53,10 +42,8 @@ type xetProgressEmitter struct {
 
 	mu             sync.Mutex
 	lastDownloaded int64
-	lastReadBytes  int64
-	lastReadAt     time.Time
 	lastAt         time.Time
-	pending        xetProgressSample
+	pending        int64
 	hasPending     bool
 }
 
@@ -64,16 +51,25 @@ func newXetProgressEmitter(path string, total int64, emit func(ProgressEvent)) *
 	return &xetProgressEmitter{emit: emit, path: path, total: total, interval: xetProgressInterval, now: time.Now}
 }
 
-// sample records one observability observation and emits it when the rate
-// bound allows; otherwise the latest values stay pending. Downloaded is capped
-// at Total and never moves back; ReadBytes never moves back and a genuinely
-// new value stamps LastReadAt.
-func (p *xetProgressEmitter) sample(downloaded, readBytes int64) {
+// sample records one reconstruction observation and emits it when the rate
+// bound allows; otherwise the latest value stays pending. Downloaded is capped
+// at Total and never moves back.
+func (p *xetProgressEmitter) sample(downloaded int64) {
 	p.mu.Lock()
-	if !p.noteLocked(downloaded, readBytes) {
+	if downloaded > p.total {
+		downloaded = p.total
+	}
+	if downloaded < p.lastDownloaded {
+		downloaded = p.lastDownloaded
+	}
+	if p.hasPending && downloaded < p.pending {
+		downloaded = p.pending
+	}
+	if downloaded == p.lastDownloaded {
 		p.mu.Unlock()
 		return
 	}
+	p.pending, p.hasPending = downloaded, true
 	now := p.now()
 	if !p.lastAt.IsZero() && now.Sub(p.lastAt) < p.interval {
 		p.mu.Unlock()
@@ -84,65 +80,14 @@ func (p *xetProgressEmitter) sample(downloaded, readBytes int64) {
 	p.emit(ev)
 }
 
-// committed records one durably checkpointed cumulative value with no new read
-// activity; it is the durable-only form of sample.
-func (p *xetProgressEmitter) committed(committed int64) {
-	p.mu.Lock()
-	readBytes := p.lastReadBytes
-	p.mu.Unlock()
-	p.sample(committed, readBytes)
-}
-
-// noteLocked merges one observation into the pending maximum and reports
-// whether it advanced anything. The caller holds p.mu.
-func (p *xetProgressEmitter) noteLocked(downloaded, readBytes int64) bool {
-	if downloaded > p.total {
-		downloaded = p.total
-	}
-	if downloaded < p.lastDownloaded {
-		downloaded = p.lastDownloaded
-	}
-	if p.hasPending && downloaded < p.pending.downloaded {
-		downloaded = p.pending.downloaded
-	}
-
-	// ReadBytes is reconstructed byte activity: it never moves back and is
-	// never reset. The instant belongs to the newest value: a genuinely new
-	// count is now, a coalesced older one keeps the instant it was reported.
-	readAt := p.lastReadAt
-	if p.hasPending && p.pending.readAt.After(readAt) {
-		readAt = p.pending.readAt
-	}
-	if readBytes > p.lastReadBytes {
-		readAt = p.now()
-	}
-	if p.hasPending && p.pending.readBytes > readBytes {
-		readBytes = p.pending.readBytes
-	}
-	if readBytes < p.lastReadBytes {
-		readBytes = p.lastReadBytes
-	}
-
-	if downloaded == p.lastDownloaded && readBytes == p.lastReadBytes {
-		return false
-	}
-	p.pending = xetProgressSample{downloaded: downloaded, readBytes: readBytes, readAt: readAt}
-	p.hasPending = true
-	return true
-}
-
-// takeLocked converts the pending sample into an event and advances the
-// emitted maxima. The caller holds p.mu and has a pending sample.
+// takeLocked converts the pending value into an event and advances the emitted
+// maximum. The caller holds p.mu and has a pending value.
 func (p *xetProgressEmitter) takeLocked(now time.Time) ProgressEvent {
-	s := p.pending
-	p.pending, p.hasPending = xetProgressSample{}, false
-	p.lastDownloaded = s.downloaded
-	p.lastReadBytes = s.readBytes
-	if s.readAt.After(p.lastReadAt) {
-		p.lastReadAt = s.readAt
-	}
+	value := p.pending
+	p.pending, p.hasPending = 0, false
+	p.lastDownloaded = value
 	p.lastAt = now
-	return p.event(s)
+	return p.event(value)
 }
 
 // flush emits the latest coalesced value, if it is newer than the last event.
@@ -163,23 +108,16 @@ func (p *xetProgressEmitter) flush() {
 // Downloaded is exactly Total.
 func (p *xetProgressEmitter) finish() {
 	p.mu.Lock()
-	p.pending, p.hasPending = xetProgressSample{}, false
+	p.pending, p.hasPending = 0, false
 	p.lastDownloaded = p.total
 	p.lastAt = p.now()
-	ev := p.event(xetProgressSample{downloaded: p.total, readBytes: p.lastReadBytes, readAt: p.lastReadAt})
+	ev := p.event(p.total)
 	p.mu.Unlock()
 	p.emit(ev)
 }
 
-func (p *xetProgressEmitter) event(s xetProgressSample) ProgressEvent {
-	return ProgressEvent{
-		Event:      "file_progress",
-		Path:       p.path,
-		Downloaded: s.downloaded,
-		Total:      p.total,
-		ReadBytes:  s.readBytes,
-		LastReadAt: s.readAt,
-	}
+func (p *xetProgressEmitter) event(downloaded int64) ProgressEvent {
+	return ProgressEvent{Event: "file_progress", Path: p.path, Downloaded: downloaded, Total: p.total}
 }
 
 // xetDownloadOpts is one assigned Xet transfer at the Download boundary.
@@ -223,10 +161,9 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 	emit(ProgressEvent{Event: "file_preparing", Path: it.RelativePath, Message: "preparing Xet staging file"})
 	// Progress is observability, never proof: Downloaded combines durable
 	// whole-unit coverage with at most the helper's heartbeat-reported bytes
-	// of the active unit, and ReadBytes carries reconstructed byte activity
-	// (not network traffic) for the server's existing speed derivation. A unit
-	// the driver wrote without a committed record never raises durable
-	// coverage.
+	// of the active unit. It never carries network-read fields, so the Xet
+	// transport cannot imply network speed or ETA. A unit the driver wrote
+	// without a committed record never raises durable coverage.
 	progress := newXetProgressEmitter(it.RelativePath, it.Size, emit)
 	ck, err := openXetCheckpoint(ctx, it, job, xetCheckpointOpts{
 		Staging:      opts.Staging,

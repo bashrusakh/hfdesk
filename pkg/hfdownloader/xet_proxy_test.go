@@ -199,7 +199,7 @@ func TestInstalledXetTransportProxyPolicy(t *testing.T) {
 			dir := t.TempDir()
 			_, marker := installFakeXetHelper(t, dir, "success")
 
-			tr := newInstalledXetTransport(context.Background(), dir, tc.proxy, 0)
+			tr := newInstalledXetTransport(context.Background(), dir, tc.proxy)
 			if !tc.wantXet {
 				if tr != nil {
 					_ = tr.close()

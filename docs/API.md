@@ -462,7 +462,7 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | Field | Meaning |
 |---|---|
 | `connections`, `maxActive` | Connections per file and concurrent-download limit. |
-| `multipartThreshold`, `maxSpeed` | Multipart threshold and optional speed cap. |
+| `multipartThreshold`, `maxSpeed` | Multipart threshold and optional speed cap. The cap applies to HTTP transfers; native Xet transfers are not throttled by it. |
 | `verify` | Post-download verification: `none`, `size` (default), `sha256`, `etag`. |
 | `retries` | Non-progress retry budget per file/part request. |
 | `stallTimeout` | Body-read watchdog duration; empty preserves, `0`/`0s` disables. |
@@ -471,7 +471,7 @@ Settings cover runtime paths, concurrency, verification, endpoint, proxy, cache/
 | `proxyRevision` | Opaque proxy revision returned by GET, including when `proxy` is omitted. When supplied with a POST `proxy`, the update is conditional on this revision. |
 | `token` | Display mask on GET; omission/null/`********…` preserves, nonempty string sets, empty clears. |
 | `availableRamBytes` | Optional GGUF recommendation RAM budget; `0`/absent unset, negative `400`. |
-| `xetEnabled` | Native Xet transport switch. Disabled by default (opt-in); the installed `hfdesk-xet` helper is the real capability gate. GET always reports the effective boolean; POST `true` enables, `false` disables, and omission preserves the current value. While a speed limit is active, new transfers stay on HTTP because the limit does not bound the helper's transfer (an already-running Xet transfer is unaffected). Disabling performs no Xet work: no helper probe, no Xet metadata request, no helper process; every transfer stays on HTTP. A no-op where no helper is installed. |
+| `xetEnabled` | Native Xet transport switch. Disabled by default (opt-in); the installed `hfdesk-xet` helper is the real capability gate. GET always reports the effective boolean; POST `true` enables, `false` disables, and omission preserves the current value. The speed limit applies to HTTP transfers and does not throttle native Xet transfers. Disabling performs no Xet work: no helper probe, no Xet metadata request, no helper process; every transfer stays on HTTP. A no-op where no helper is installed. |
 | `cacheDir`, `configuredCacheDir`, `effectiveHubDir`, `hubDirSource` | Effective app/friendly root, raw preference, exact Hub root, and Hub derivation source. |
 | `localDir`, `localScanDirs` | Flat download root and independent scan roots. |
 | `downloadRoutes` | Closed route-key map to destination folders. |

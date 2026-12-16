@@ -145,7 +145,7 @@ func openTestXetCheckpoint(t *testing.T, staging string, it PlanItem, concurrenc
 
 // openTestXetCheckpointProgress is openTestXetCheckpoint with the progress
 // observer wired before any driver runs.
-func openTestXetCheckpointProgress(t *testing.T, staging string, it PlanItem, concurrency int, onProgress func(downloaded, readBytes int64)) *xetCheckpoint {
+func openTestXetCheckpointProgress(t *testing.T, staging string, it PlanItem, concurrency int, onProgress func(downloaded int64)) *xetCheckpoint {
 	t.Helper()
 	domain := acquireTestDomain(t, strings.TrimSuffix(staging, ".incomplete"))
 	c, err := openXetCheckpoint(context.Background(), it, Job{Repo: "owner/repo"}, xetCheckpointOpts{
@@ -854,16 +854,16 @@ func (d *stallingXetDriver) Transfer(ctx context.Context, req xetTransferRequest
 
 // A helper heartbeat is surfaced between unit completions: Downloaded carries
 // the active unit's written bytes on top of durable coverage, stays monotonic
-// across a completion and bounded by the size, and ReadBytes only grows. A
-// callback that outlives its attempt is fenced.
+// across a completion and bounded by the size. A callback that outlives its
+// attempt is fenced.
 func TestXetCheckpointProgressSurfacesHeartbeats(t *testing.T) {
 	const size = 400
 	payload := rangedTestPayload(size)
 	staging := newXetCheckpointTestPair(t)
 	it := xetCheckpointTestItem(size)
-	var samples [][2]int64
-	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded, readBytes int64) {
-		samples = append(samples, [2]int64{downloaded, readBytes})
+	var samples []int64
+	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded int64) {
+		samples = append(samples, downloaded)
 	})
 	driver := &heartbeatXetDriver{
 		payload: payload,
@@ -876,16 +876,16 @@ func TestXetCheckpointProgressSurfacesHeartbeats(t *testing.T) {
 	if len(samples) == 0 {
 		t.Fatal("no progress samples")
 	}
-	var last [2]int64
+	var last int64
 	inUnitSeen := false
 	for i, s := range samples {
-		if s[0] < last[0] || s[1] < last[1] {
-			t.Fatalf("sample %d = %v moved backwards after %v", i, s, last)
+		if s < last {
+			t.Fatalf("sample %d = %d moved backwards after %d", i, s, last)
 		}
-		if s[0] > size {
-			t.Fatalf("sample %d = %v exceeds the size %d", i, s, size)
+		if s > size {
+			t.Fatalf("sample %d = %d exceeds the size %d", i, s, size)
 		}
-		if s[0] > 0 && s[0]%100 != 0 {
+		if s > 0 && s%100 != 0 {
 			inUnitSeen = true
 		}
 		last = s
@@ -893,11 +893,8 @@ func TestXetCheckpointProgressSurfacesHeartbeats(t *testing.T) {
 	if !inUnitSeen {
 		t.Fatalf("samples = %v, want heartbeat-derived bytes between unit completions", samples)
 	}
-	if last[0] != size {
-		t.Fatalf("last sample = %v, want full durable coverage", last)
-	}
-	if last[1] != 350 {
-		t.Fatalf("last reconstructed bytes = %d, want the heartbeat stream total", last[1])
+	if last != size {
+		t.Fatalf("last sample = %d, want full durable coverage", last)
 	}
 	before := len(samples)
 	driver.late(1 << 20)
@@ -912,9 +909,9 @@ func TestXetCheckpointProgressStopsWithTheHeartbeat(t *testing.T) {
 	const size = 400
 	staging := newXetCheckpointTestPair(t)
 	it := xetCheckpointTestItem(size)
-	samples := make(chan [2]int64, 16)
-	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded, readBytes int64) {
-		samples <- [2]int64{downloaded, readBytes}
+	samples := make(chan int64, 16)
+	c := openTestXetCheckpointProgress(t, staging, it, 4, func(downloaded int64) {
+		samples <- downloaded
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -924,15 +921,15 @@ func TestXetCheckpointProgressStopsWithTheHeartbeat(t *testing.T) {
 	}()
 	select {
 	case first := <-samples:
-		if first != [2]int64{50, 50} {
-			t.Fatalf("first sample = %v, want the heartbeat's in-unit bytes", first)
+		if first != 50 {
+			t.Fatalf("first sample = %d, want the heartbeat's in-unit bytes", first)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no heartbeat sample")
 	}
 	select {
 	case s := <-samples:
-		t.Fatalf("a stalled transfer advanced progress to %v", s)
+		t.Fatalf("a stalled transfer advanced progress to %d", s)
 	case <-time.After(100 * time.Millisecond):
 	}
 	cancel()
@@ -945,6 +942,6 @@ func TestXetCheckpointProgressStopsWithTheHeartbeat(t *testing.T) {
 		t.Fatal("run did not return after cancellation")
 	}
 	if len(samples) != 0 {
-		t.Fatalf("progress after the run returned: %v", <-samples)
+		t.Fatalf("progress after the run returned: %d", <-samples)
 	}
 }

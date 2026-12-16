@@ -84,25 +84,22 @@ next to the running executable. The installed helper is the capability gate:
 without it every transfer keeps the HTTP path, and a helper failure never
 fails a download that has not started: a rejection before the helper starts a
 worker retries that same file over HTTP. An in-flight transfer that fails with
-a NETWORK or INTEGRITY (reconstruction) class, or that the stall watchdog ends,
-also finishes that file over HTTP with its Xet resume pair preserved, and the
-run selects Xet for no further file; every other in-flight class keeps its own
-deterministic error (see "Resume identity" for the staging rules).
+a NETWORK or INTEGRITY (reconstruction) class also finishes that file over HTTP
+with its Xet resume pair preserved, the run selects Xet for no further file,
+and the failed Xet transfer stays visible as a bounded job warning naming its
+fixed error class; every other in-flight class keeps its own deterministic
+error (see "Resume identity" for the staging rules).
 
 The helper reports cumulative write progress for an active transfer over the
 control channel: at most once per ~500 ms, only while bytes advance, and never
-after the transfer completed, failed or was cancelled. `Settings.StallTimeout`
-therefore bounds a hung Xet data plane the way it bounds an HTTP body read:
-when no heartbeat arrives for the whole timeout, the transfer takes the same
-bounded cancel-then-escalate path as any Xet cancellation (a helper that does
-not acknowledge is killed, which also ends its sibling transfers
-deterministically) and the file is finished over HTTP. The heartbeat carries no
-payload and never advances durable coverage - the resume record keeps only
-units the checkpoint committed - and it is surfaced as reconstructed byte
-activity, never as network traffic: `ReadBytes` counts reconstructed bytes and
-`Downloaded` may include the active unit's heartbeat-reported bytes, while the
-durable coverage of the record stays whole units. `"0"` disables the watchdog;
-`MaxSpeed` still does not bound the helper's transfer.
+after the transfer completed, failed or was cancelled. The heartbeat carries no
+payload and never advances durable coverage or a checkpoint; it is surfaced
+only as reconstruction progress: `Downloaded` may include the active unit's
+heartbeat-reported bytes, while the record's durable coverage stays whole
+units. It is not network traffic, and the server derives no network speed or
+ETA from it. `MaxSpeed` does not throttle the helper's transfer, and
+`StallTimeout` does not bound it either: both apply to HFDesk's own HTTP
+transfers.
 
 The auth route named by the pinned resolve metadata is used only when it is
 same-origin with the resolve request that produced it: same scheme, host and
@@ -121,13 +118,8 @@ request and no helper process. Every file then runs the unchanged HTTP path.
 Its zero value keeps the capability-gated selection; the helper's presence,
 not this setting, decides whether Xet can run.
 
-A run with an active speed limit does not activate a new Xet selection either:
-`MaxSpeed` paces only HFDesk's own HTTP transfers and cannot bound the
-helper's, so an eligible file stays on the HTTP path and one bounded warning
-per run explains it. `"0"` and empty mean unlimited, the established API
-meaning of `MaxSpeed`, so both keep the capability-gated selection. The gate
-is evaluated before the helper is probed or any Xet metadata request is made;
-a transfer that already started is never interrupted.
+`MaxSpeed` paces HFDesk's own HTTP transfers only: it does not throttle a
+native Xet transfer, and a configured speed limit never changes Xet selection.
 
 The helper is a separate process and its HTTP stack resolves proxies
 differently from HFDesk's own client (an ambient `ALL_PROXY` fallback Go does
@@ -202,20 +194,19 @@ helper's advisory write heartbeats rather than from Go-side network reads:
 reported writing in the active unit, so for the Xet transport it may include
 heartbeat-reported bytes of the active unit while the record's durable coverage
 remains whole units. It never exceeds `Total` and never decreases across a unit
-completion. `Total` is the expected size. `ReadBytes` is the cumulative
-reconstructed byte activity of the run (monotonic, never reset by a completion
-or a renewed attempt) and `LastReadAt` the instant of its latest heartbeat:
-they describe reconstruction, not network traffic, and only the server's
-existing derivation may read them as a rate. Events are rate-bounded so a
-layout of tiny units or a fast heartbeat stream cannot flood the channel, and
-the latest value is never lost. `LocalWorkInFlight` and `LastLocalWriteAt` are
-never set by the Xet transport. A heartbeat never advances durable coverage or
-a checkpoint, and a unit the driver wrote without a durable checkpoint is never
-counted as durable coverage; the preallocated staging size is never proof of
-any byte. The last event before success always carries full coverage, and no
-progress is emitted after the transfer returns or is cancelled. `MaxSpeed` does
-not bound the helper's transfer; `StallTimeout` bounds it through the helper's
-own progress heartbeats (see "Native Xet transport").
+completion. `Total` is the expected size. This is reconstruction progress, not
+network traffic: the Xet transport never sets `ReadBytes` or `LastReadAt` (both
+stay zero), so the server derives no network speed or ETA from it.
+`LocalWorkInFlight` and `LastLocalWriteAt` are never set by the Xet transport
+either. Events are rate-bounded so a layout of tiny units or a fast heartbeat
+stream cannot flood the channel, and the latest value is never lost. A
+heartbeat never advances durable coverage or a checkpoint, and a unit the
+driver wrote without a durable checkpoint is never counted as durable
+coverage; the preallocated staging size is never proof of any byte. The last
+event before success always carries full coverage, and no progress is emitted
+after the transfer returns or is cancelled. `MaxSpeed` does not throttle the
+helper's transfer, and `StallTimeout` does not bound it (see "Native Xet
+transport").
 
 # Filter Matching
 

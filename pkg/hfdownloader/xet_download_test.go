@@ -630,7 +630,7 @@ func TestDownloadXetFinalizingPrecedesProofExactlyOnce(t *testing.T) {
 	}
 }
 
-// The emitter rate-bounds durable checkpoints but never loses the latest
+// The emitter rate-bounds reconstruction samples but never loses the latest
 // value: coalesced reports surface as one event with the newest cumulative
 // bytes, older reports never move the value back, and the success event always
 // covers the whole file.
@@ -640,19 +640,19 @@ func TestXetProgressEmitterCoalescesToTheLatestValue(t *testing.T) {
 	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev) })
 	p.now = func() time.Time { return clock }
 
-	p.committed(100) // the first checkpoint is reported immediately
+	p.sample(100) // the first sample is reported immediately
 	clock = clock.Add(10 * time.Millisecond)
-	p.committed(200) // coalesced
+	p.sample(200) // coalesced
 	clock = clock.Add(10 * time.Millisecond)
-	p.committed(300) // replaces the pending 200
-	p.committed(150) // an older report never moves the value back
+	p.sample(300) // replaces the pending 200
+	p.sample(150) // an older report never moves the value back
 	if len(got) != 1 {
 		t.Fatalf("events before the interval elapsed = %d, want only the first", len(got))
 	}
 	clock = clock.Add(xetProgressInterval)
-	p.committed(300) // the interval elapsed: report the latest, not 200
-	p.flush()        // nothing newer is pending
-	p.finish()       // full coverage precedes success
+	p.sample(300) // the interval elapsed: report the latest, not 200
+	p.flush()     // nothing newer is pending
+	p.finish()    // full coverage precedes success
 
 	var values []int64
 	for _, ev := range got {
@@ -676,8 +676,8 @@ func TestXetProgressEmitterFlushesPendingOnFailure(t *testing.T) {
 	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev.Downloaded) })
 	p.now = func() time.Time { return clock }
 
-	p.committed(400) // immediate
-	p.committed(500) // pending
+	p.sample(400) // immediate
+	p.sample(500) // pending
 	p.flush()
 
 	if want := []int64{400, 500}; !slices.Equal(got, want) {
@@ -685,30 +685,29 @@ func TestXetProgressEmitterFlushesPendingOnFailure(t *testing.T) {
 	}
 }
 
-// A heartbeat sample carries reconstructed byte activity into the event:
-// ReadBytes and LastReadAt advance with it, Downloaded stays monotonic and
-// bounded by the total, older values never move a coalesced event back, and
-// the durable-only form keeps the last read fields.
-func TestXetProgressEmitterHeartbeatSamples(t *testing.T) {
+// Heartbeat-derived reconstruction bytes advance Downloaded but never appear
+// as network read activity: ReadBytes and LastReadAt stay zero, the value is
+// monotonic and bounded by the total, and an older coalesced report never
+// moves it back.
+func TestXetProgressEmitterHeartbeatSamplesStayOffNetworkFields(t *testing.T) {
 	clock := time.Unix(0, 0)
 	var got []ProgressEvent
 	p := newXetProgressEmitter("model.bin", 1000, func(ev ProgressEvent) { got = append(got, ev) })
 	p.now = func() time.Time { return clock }
 
-	p.sample(100, 40) // the first sample is reported immediately
+	p.sample(100) // the first sample is reported immediately
 	clock = clock.Add(10 * time.Millisecond)
-	p.sample(150, 80) // coalesced
-	p.sample(120, 60) // older values never move the pending maximum back
+	p.sample(150) // coalesced
+	p.sample(120) // an older value never moves the pending maximum back
 	clock = clock.Add(xetProgressInterval)
-	p.committed(160) // a durable value keeps the latest read fields
+	p.sample(160)
 	clock = clock.Add(xetProgressInterval)
-	p.sample(2000, 120)
+	p.sample(2000) // capped at the total
 
 	if len(got) != 3 {
-		t.Fatalf("events = %d, want the immediate sample, the coalesced one and the durable one", len(got))
+		t.Fatalf("events = %d, want three rate-bounded samples", len(got))
 	}
 	wantDownloaded := []int64{100, 160, 1000}
-	wantRead := []int64{40, 80, 120}
 	for i, ev := range got {
 		if ev.Event != "file_progress" || ev.Path != "model.bin" || ev.Total != 1000 {
 			t.Errorf("event %d = %+v, want a complete file_progress envelope", i, ev)
@@ -716,21 +715,12 @@ func TestXetProgressEmitterHeartbeatSamples(t *testing.T) {
 		if ev.Downloaded != wantDownloaded[i] {
 			t.Errorf("event %d downloaded = %d, want %d", i, ev.Downloaded, wantDownloaded[i])
 		}
-		if ev.ReadBytes != wantRead[i] {
-			t.Errorf("event %d read bytes = %d, want %d", i, ev.ReadBytes, wantRead[i])
-		}
-		if ev.LastReadAt.IsZero() {
-			t.Errorf("event %d lost the heartbeat instant", i)
+		if ev.ReadBytes != 0 || !ev.LastReadAt.IsZero() {
+			t.Errorf("event %d derived network read fields from Xet progress: %+v", i, ev)
 		}
 		if ev.LastLocalWriteAt != (time.Time{}) || ev.LocalWorkInFlight {
 			t.Errorf("event %d invented local activity: %+v", i, ev)
 		}
-	}
-	if !got[0].LastReadAt.Before(got[1].LastReadAt) {
-		t.Errorf("read instants did not advance: %v then %v", got[0].LastReadAt, got[1].LastReadAt)
-	}
-	if got[2].LastReadAt.Before(got[1].LastReadAt) {
-		t.Errorf("read instants moved backwards: %v then %v", got[1].LastReadAt, got[2].LastReadAt)
 	}
 }
 
@@ -806,10 +796,12 @@ func TestDownloadXetProgressReportsDurableUnits(t *testing.T) {
 	}
 }
 
-// Heartbeat-reported bytes reach the job model: events carry reconstructed
-// ReadBytes and a read instant without ever exceeding the published total,
-// stay monotonic, and the final event is exact.
-func TestDownloadXetProgressCarriesReconstructedActivity(t *testing.T) {
+// Heartbeat-reported bytes reach the job model only as reconstruction
+// progress: Downloaded may include the active unit's bytes without ever
+// exceeding the published total, stays monotonic, and the final event is
+// exact. ReadBytes and LastReadAt stay zero, so the server derives no network
+// speed or ETA from a Xet transfer.
+func TestDownloadXetProgressDoesNotFeedNetworkSpeed(t *testing.T) {
 	if !ownershipOSLockAvailable {
 		t.Skip("this platform has no OS ownership lock primitive")
 	}
@@ -838,14 +830,17 @@ func TestDownloadXetProgressCarriesReconstructedActivity(t *testing.T) {
 	if len(progress) < 2 {
 		t.Fatalf("progress events = %d, want heartbeat activity and final coverage", len(progress))
 	}
-	var lastDownloaded, lastRead int64
-	sawActivity := false
+	var lastDownloaded int64
+	sawHeartbeatBytes := false
 	for _, ev := range progress {
 		if ev.Total != int64(len(payload)) {
 			t.Errorf("event total = %d, want %d", ev.Total, len(payload))
 		}
-		if ev.Downloaded < lastDownloaded || ev.ReadBytes < lastRead {
-			t.Errorf("event %+v moved backwards after %d/%d", ev, lastDownloaded, lastRead)
+		if ev.ReadBytes != 0 || !ev.LastReadAt.IsZero() {
+			t.Errorf("event %+v fed Xet reconstruction bytes into network speed fields", ev)
+		}
+		if ev.Downloaded < lastDownloaded {
+			t.Errorf("event %+v moved backwards after %d", ev, lastDownloaded)
 		}
 		if ev.Downloaded > ev.Total {
 			t.Errorf("event downloaded = %d exceeds the total %d", ev.Downloaded, ev.Total)
@@ -853,13 +848,13 @@ func TestDownloadXetProgressCarriesReconstructedActivity(t *testing.T) {
 		if ev.LocalWorkInFlight || !ev.LastLocalWriteAt.IsZero() {
 			t.Errorf("event %+v invented local work", ev)
 		}
-		if ev.ReadBytes > 0 && !ev.LastReadAt.IsZero() {
-			sawActivity = true
+		if ev.Downloaded%1024 != 0 {
+			sawHeartbeatBytes = true
 		}
-		lastDownloaded, lastRead = ev.Downloaded, ev.ReadBytes
+		lastDownloaded = ev.Downloaded
 	}
-	if !sawActivity {
-		t.Fatal("no event carried reconstructed byte activity")
+	if !sawHeartbeatBytes {
+		t.Fatal("no event carried heartbeat-reported bytes of the active unit")
 	}
 	if lastDownloaded != int64(len(payload)) {
 		t.Fatalf("last progress = %d, want the exact full coverage %d", lastDownloaded, len(payload))
@@ -950,9 +945,10 @@ func assertXetCacheEntry(t *testing.T, cacheDir, rel string) {
 
 // A started Xet transfer that fails with a NETWORK or INTEGRITY class finishes
 // the file over the independent HTTP transport: the Xet pair keeps its
-// committed unit, no Xet byte is inherited, and the HTTP request is a fresh
-// full fetch. Every other class keeps its deterministic error and never falls
-// back.
+// committed unit, no Xet byte is inherited, the HTTP request is a fresh full
+// fetch, and one bounded job warning keeps the Xet failure visible even though
+// the file succeeds. Every other class keeps its deterministic error, never
+// falls back and never reports an HTTP completion.
 func TestDownloadXetStartedFailureFallbackClasses(t *testing.T) {
 	if !ownershipOSLockAvailable {
 		t.Skip("this platform has no OS ownership lock primitive")
@@ -979,6 +975,12 @@ func TestDownloadXetStartedFailureFallbackClasses(t *testing.T) {
 
 			out := runXetCacheDownload(xetCacheSettings(cacheDir, srv.URL), xetTestTransport(driver))
 			staging := repo.IncompletePath(sha)
+			var xetWarning string
+			for _, w := range out.warnings {
+				if strings.Contains(w, "native Xet transfer failed") {
+					xetWarning = w
+				}
+			}
 			if tt.wantHTTP {
 				if out.err != nil {
 					t.Fatalf("Download: %v", out.err)
@@ -988,6 +990,14 @@ func TestDownloadXetStartedFailureFallbackClasses(t *testing.T) {
 				}
 				if counters.resolveGet.Load() == 0 {
 					t.Fatal("the file was not fetched over HTTP after the eligible Xet failure")
+				}
+				// The HTTP success never hides the Xet failure: one bounded
+				// job warning names its fixed class.
+				if xetWarning == "" {
+					t.Fatalf("warnings = %q, want the bounded Xet failure diagnostic", out.warnings)
+				}
+				if !strings.Contains(xetWarning, tt.class) || !strings.Contains(xetWarning, "completed over HTTP") {
+					t.Fatalf("warning = %q, want the %q class and the HTTP completion", xetWarning, tt.class)
 				}
 				// The addressing preflight's one-byte probe is the only Range a
 				// fresh single-request fallback may send; any other range would
@@ -1009,6 +1019,9 @@ func TestDownloadXetStartedFailureFallbackClasses(t *testing.T) {
 				}
 				if got := counters.resolveGet.Load(); got != 0 {
 					t.Fatalf("HTTP payload requests = %d; a non-eligible class must not fall back", got)
+				}
+				if xetWarning != "" {
+					t.Fatalf("warning = %q; a non-eligible class must not report an HTTP completion", xetWarning)
 				}
 				assertNoXetPublication(t, cacheDir, repo, sha)
 			}

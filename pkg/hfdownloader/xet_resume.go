@@ -340,12 +340,12 @@ type xetCheckpointOpts struct {
 	// OnProgress, when non-nil, receives monotonic observability samples of
 	// this file's Xet transfer: Downloaded is durable whole-unit coverage plus
 	// at most the active unit's heartbeat-reported bytes (never above the
-	// expected size), ReadBytes is the cumulative reconstructed byte activity
-	// of this run (heartbeats; never reset by a unit completion or a renewed
-	// attempt). A unit that was written without a durable checkpoint never
-	// raises Downloaded, and a heartbeat never raises durable coverage. It
-	// runs outside the checkpoint lock and never affects the transfer.
-	OnProgress func(downloaded, readBytes int64)
+	// expected size). It is reconstruction progress, not network traffic: no
+	// network-read field is derived from it. A unit that was written without a
+	// durable checkpoint never raises Downloaded, and a heartbeat never raises
+	// durable coverage. It runs outside the checkpoint lock and never affects
+	// the transfer.
+	OnProgress func(downloaded int64)
 }
 
 // xetCheckpoint owns one assigned Xet staging pair. It is the Go-side
@@ -369,22 +369,20 @@ type xetCheckpoint struct {
 	closed       bool
 
 	// Progress observability: durable unit commits and the helper's advisory
-	// heartbeats compose into monotonic samples for opts.OnProgress. It never
-	// touches the layout or the record. progressGen fences the callbacks of one
-	// driver attempt (runAttempt bumps it before and after Transfer), so a late
-	// heartbeat of a returned attempt is dropped even if a driver reports from
-	// another goroutine; progressAttemptAt is the durable baseline of the
-	// current attempt, which keeps the in-unit derivation meaningful on a
-	// resumed file.
+	// heartbeats compose into monotonic reconstruction samples for
+	// opts.OnProgress. It never touches the layout or the record.
+	// progressGen fences the callbacks of one driver attempt (runAttempt bumps
+	// it before and after Transfer), so a late heartbeat of a returned attempt
+	// is dropped even if a driver reports from another goroutine;
+	// progressAttemptAt is the durable baseline of the current attempt, which
+	// keeps the in-unit derivation meaningful on a resumed file.
 	progressMu         sync.Mutex
 	progressGen        uint64
 	progressClosed     bool
 	progressDurable    int64
 	progressNext       int64
 	progressAttemptAt  int64
-	progressBase       int64
 	progressSeen       int64
-	progressRead       int64
 	progressDownloaded int64
 }
 
@@ -854,9 +852,7 @@ func (c *xetCheckpoint) committedLocked() int64 {
 }
 
 // progressBeginAttempt starts the observability samples of one driver attempt.
-// The heartbeat maximum of the previous attempt is folded into the
-// reconstructed total so ReadBytes never resets across a renewed attempt, and
-// the durable baseline of this attempt keeps the in-unit derivation meaningful
+// The durable baseline of this attempt keeps the in-unit derivation meaningful
 // on a resumed file. It returns the generation that fences this attempt's
 // callbacks.
 func (c *xetCheckpoint) progressBeginAttempt(durable, next int64) uint64 {
@@ -866,7 +862,6 @@ func (c *xetCheckpoint) progressBeginAttempt(durable, next int64) uint64 {
 		c.progressDurable = durable
 	}
 	c.progressNext = next
-	c.progressBase += c.progressSeen
 	c.progressSeen = 0
 	c.progressAttemptAt = c.progressDurable
 	c.progressGen++
@@ -921,10 +916,10 @@ func (c *xetCheckpoint) progressClose() {
 	c.progressMu.Unlock()
 }
 
-// emitProgressLocked composes and reports one monotonic sample. Downloaded is
-// durable coverage plus at most the active unit's heartbeat-reported bytes
-// (never above the expected size); ReadBytes is the cumulative reconstructed
-// activity of the run. The caller holds progressMu.
+// emitProgressLocked composes and reports one monotonic reconstruction sample.
+// Downloaded is durable coverage plus at most the active unit's
+// heartbeat-reported bytes (never above the expected size); no network-read
+// field is derived from it. The caller holds progressMu.
 func (c *xetCheckpoint) emitProgressLocked() {
 	if c.opts.OnProgress == nil {
 		return
@@ -944,12 +939,7 @@ func (c *xetCheckpoint) emitProgressLocked() {
 		downloaded = c.progressDownloaded
 	}
 	c.progressDownloaded = downloaded
-	read := c.progressBase + c.progressSeen
-	if read < c.progressRead {
-		read = c.progressRead
-	}
-	c.progressRead = read
-	c.opts.OnProgress(downloaded, read)
+	c.opts.OnProgress(downloaded)
 }
 
 // finish requires exact live coverage, the expected payload size, the still-held

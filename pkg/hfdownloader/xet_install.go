@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
-	"time"
 )
 
 const (
@@ -178,9 +177,6 @@ func selectXetHelperExecutable(helperDir string) string {
 // newInstalledXetTransport builds the per-run transport for the helper
 // installed in helperDir, or returns nil when no usable helper is installed.
 //
-// stall is the run's resolved Settings.StallTimeout: it arms the client's
-// activity watchdog over the helper's progress heartbeats (zero disables it).
-//
 // proxy is the run's proxy policy (Settings.Proxy). The helper's HTTP stack
 // resolves proxies differently from HFDesk's own client (an ambient ALL_PROXY
 // fallback, the OS proxy configuration on Windows and macOS) and its
@@ -204,7 +200,7 @@ func selectXetHelperExecutable(helperDir string) string {
 //
 // The returned transport carries the per-run close owner: Download closes it
 // exactly once, after every item goroutine stopped.
-func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *ProxyConfig, stall time.Duration) *xetTransport {
+func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *ProxyConfig) *xetTransport {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -222,9 +218,8 @@ func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *Prox
 		return nil
 	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
-		Executable:   exe,
-		Env:          xetHelperDirectEnv(parentEnv),
-		StallTimeout: stall,
+		Executable: exe,
+		Env:        xetHelperDirectEnv(parentEnv),
 	})
 	if err != nil {
 		downloadLog.Warn("xet helper is not usable; keeping the HTTP transport",
