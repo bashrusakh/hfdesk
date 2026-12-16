@@ -290,8 +290,8 @@ jobs:
             GO_CACHE_SEED=${{ steps.go-cache.outputs.seed }}
           cache-from: |
             type=registry,ref=ghcr.io/bashrusakh/hfdesk:buildcache-${{ matrix.platform }}
-            type=gha,scope=hfdesk-ci-${{ matrix.platform }}
-          cache-to: type=gha,scope=hfdesk-ci-${{ matrix.platform }},mode=max,ignore-error=true
+            type=gha,scope=${{ matrix.platform == 'arm64' && 'hfdesk-ci-arm64' || 'hfdesk-ci' }}
+          cache-to: type=gha,scope=${{ matrix.platform == 'arm64' && 'hfdesk-ci-arm64' || 'hfdesk-ci' }},mode=max,ignore-error=true
 
       - name: Smoke-test entrypoint
         id: docker-smoke
