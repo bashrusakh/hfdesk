@@ -133,6 +133,10 @@ type xetDownloadOpts struct {
 	HTTPClient *http.Client
 }
 
+// xetPrePublishHook lets tests cancel in the window after the staging payload
+// is closed and before the pre-publication check. Production leaves it nil.
+var xetPrePublishHook func()
+
 // downloadXet runs one Xet transfer through the typed checkpoint and publishes
 // the result. Exact durable coverage, the expected payload size, the still-held
 // claim and the absence of another active writer are established by the
@@ -198,12 +202,24 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 	// exactly once, before the proof, and never again after publication.
 	emit(ProgressEvent{Event: "file_finalizing", Path: it.RelativePath, Message: "verifying"})
 
+	// cancelCleanup follows the explicit-cancel policy when a finalization step
+	// returns because the context is done, exactly as the transfer and proof
+	// phases do: an owned pair is removed under its claim, while a disabled
+	// policy, an internal abort, a pause or a foreign record preserves it. A
+	// non-cancellation error with a live context leaves the pair untouched.
+	cancelCleanup := func(err error) error {
+		if ctx.Err() != nil {
+			ck.applyCancelCleanup(cfg)
+		}
+		return err
+	}
+
 	// Xet completion is not permission to publish. The same proof the HTTP
 	// routes require still runs here, over the Xet staging payload, and the
 	// durable ProofPending gate covers a crash before it succeeds.
 	if ck.requiresPrePublicationProof(cfg) {
 		if err := ck.setProofPending(ctx); err != nil {
-			return false, err
+			return false, cancelCleanup(err)
 		}
 		sum, herr := computeSHA256Ctx(ctx, opts.Staging)
 		if herr != nil {
@@ -224,7 +240,7 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 			return false, fmt.Errorf("sha256 verify failed: %s: expected %s got %s", it.RelativePath, it.SHA256, sum)
 		}
 		if err := ck.clearProofPending(ctx); err != nil {
-			return false, err
+			return contentVerified, cancelCleanup(err)
 		}
 		contentVerified = true
 	}
@@ -232,9 +248,14 @@ func downloadXet(ctx context.Context, cfg Settings, job Job, it PlanItem, opts x
 	if err := closeCheckpoint(); err != nil {
 		return contentVerified, fmt.Errorf("close the Xet staging payload of %s before publication: %w", it.RelativePath, err)
 	}
-	// A cancellation before placement preserves the pair for resume; completed
-	// bytes are never published under a cancelled item.
+	if xetPrePublishHook != nil {
+		xetPrePublishHook()
+	}
+	// A cancellation before placement never publishes completed bytes. It
+	// follows the same explicit-cancel policy as any other cancelled stage;
+	// an internal abort or a pause preserves the pair for resume.
 	if err := ctx.Err(); err != nil {
+		ck.applyCancelCleanup(cfg)
 		return contentVerified, err
 	}
 

@@ -16,6 +16,25 @@ import (
 	"time"
 )
 
+// makeXetRecordForeign rewrites an owned Xet record so its owner can be proven
+// neither self nor dead from this process: another instance token, host and
+// PID, and no fence.
+func makeXetRecordForeign(t *testing.T, metaPath string) {
+	t.Helper()
+	meta, err := readStagingMeta(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Instance = "foreign-instance"
+	meta.Host = "foreign-host"
+	meta.PID = 1
+	meta.LockFenced = false
+	meta.OwnershipFence = ""
+	if err := writeStagingMeta(metaPath, meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCancelCleanupXetPairOwnership(t *testing.T) {
 	payload := []byte("xet cancel cleanup payload")
 	units := []RangeProgress{{Start: 0, End: int64(len(payload)) - 1}}
@@ -104,18 +123,7 @@ func TestDownloadXetCancelCleanupPolicy(t *testing.T) {
 				// The record of this live run carries the current fence, and an
 				// exact fence is ownership proof by design: clear it and the
 				// self identity to model a pair whose owner is unproven here.
-				meta, err := readStagingMeta(repo.IncompleteMetaPath(sha))
-				if err != nil {
-					t.Fatal(err)
-				}
-				meta.Instance = "foreign-instance"
-				meta.Host = "foreign-host"
-				meta.PID = 1
-				meta.LockFenced = false
-				meta.OwnershipFence = ""
-				if err := writeStagingMeta(repo.IncompleteMetaPath(sha), meta); err != nil {
-					t.Fatal(err)
-				}
+				makeXetRecordForeign(t, repo.IncompleteMetaPath(sha))
 			}
 			if tt.abort {
 				cancel(abortError(errors.New("injected internal abort")))
@@ -131,6 +139,108 @@ func TestDownloadXetCancelCleanupPolicy(t *testing.T) {
 				if preserved := err == nil; preserved != tt.preserved {
 					t.Errorf("%s preserved = %v, want %v (stat err %v)", filepath.Base(p), preserved, tt.preserved, err)
 				}
+			}
+		})
+	}
+}
+
+// cancelOnSuccessXetDriver cancels the run after a fully successful transfer,
+// modelling a cancellation that lands at the transfer/finalization boundary,
+// before the known-digest proof reads any content.
+type cancelOnSuccessXetDriver struct {
+	inner  xetTransferDriver
+	cancel func()
+}
+
+func (d *cancelOnSuccessXetDriver) Transfer(ctx context.Context, req xetTransferRequest, completed func(xetUnit) error) error {
+	err := d.inner.Transfer(ctx, req, completed)
+	if err == nil {
+		d.cancel()
+	}
+	return err
+}
+
+// A cancellation that lands at the finalization boundary - the transfer is
+// complete and the known-digest proof has not read content yet, or has just
+// been recorded - follows the same explicit-cancel policy as the transfer and
+// proof phases: the owned pair is removed with the policy enabled, and a
+// disabled policy, an internal abort or a foreign owner preserves it. Nothing
+// is published in any case.
+func TestDownloadXetFinalizationCancelCleanup(t *testing.T) {
+	if !ownershipOSLockAvailable {
+		t.Skip("this platform has no OS ownership lock primitive")
+	}
+	payload := rangedTestPayload(4096)
+	sha := singleTestSHA(payload)
+	tests := []struct {
+		name string
+		// cancelBeforeProof cancels right after the transfer instead of after
+		// the recorded proof, so the proof itself is interrupted.
+		cancelBeforeProof bool
+		policy            bool
+		abort             bool
+		foreign           bool
+		preserved         bool
+	}{
+		{name: "policy on removes an owned pair before the proof", cancelBeforeProof: true, policy: true},
+		{name: "policy on removes an owned pair after the proof", policy: true},
+		{name: "policy off preserves an owned pair", policy: false, preserved: true},
+		{name: "internal abort preserves an owned pair", policy: true, abort: true, preserved: true},
+		{name: "foreign pair is preserved", policy: true, foreign: true, preserved: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := newXetDownloadHub(t, payload, xetMetadataHeader(payload))
+			cacheDir := t.TempDir()
+			repo := ownershipContractRepo(t, cacheDir)
+			cfg := xetCacheSettings(cacheDir, srv.URL)
+			// A known digest under sha256 requires the pre-publication proof.
+			cfg.Verify = "sha256"
+			if tt.policy {
+				cfg.CleanupPartialsOnCancel = func() bool { return true }
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			driver := &fakeXetDriver{payload: payload}
+			reached := false
+			if tt.cancelBeforeProof {
+				cfg.xet = xetTestTransport(&cancelOnSuccessXetDriver{inner: driver, cancel: func() { cancel(nil) }})
+			} else {
+				metaPath := repo.IncompleteMetaPath(sha)
+				xetPrePublishHook = func() {
+					reached = true
+					if tt.foreign {
+						// Model a pair whose owner is unproven here: the exact
+						// fence and the self identity are cleared.
+						makeXetRecordForeign(t, metaPath)
+					}
+					if tt.abort {
+						cancel(abortError(errors.New("injected internal abort")))
+					} else {
+						cancel(nil)
+					}
+				}
+				t.Cleanup(func() { xetPrePublishHook = nil })
+				cfg.xet = xetTestTransport(driver)
+			}
+
+			hashPassCount.Store(0)
+			out := runOwnershipContractDownload(ctx, cfg)
+			if !tt.cancelBeforeProof && !reached {
+				t.Fatal("the cancellation never reached the pre-publication boundary")
+			}
+			if !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("Download error = %v, want cancellation", out.err)
+			}
+			if got := hashPassCount.Load(); got != 1 {
+				t.Errorf("known-digest proof passes = %d, want exactly one", got)
+			}
+			assertNoXetPublication(t, cacheDir, repo, sha)
+			staging := repo.IncompletePath(sha)
+			if tt.preserved {
+				assertXetPairPresent(t, staging)
+			} else {
+				assertXetPairGone(t, staging)
 			}
 		})
 	}
