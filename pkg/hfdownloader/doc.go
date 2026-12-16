@@ -103,17 +103,22 @@ request and no helper process. Every file then runs the unchanged HTTP path.
 Its zero value keeps the capability-gated selection; the helper's presence,
 not this setting, decides whether Xet can run.
 
-The helper is a separate process, so the run's proxy policy reaches it through
-that process's own environment, never through HFDesk's process environment: an
-explicit `Settings.Proxy` URL becomes the helper's HTTP/HTTPS proxy variables
-(with its credentials embedded only in that private child environment, never
-in a command line, a log record or a persisted file), its `NoProxy` (or the
-ambient `NO_PROXY` when unset) becomes the bypass list, and `NoEnvProxy` keeps
-ambient proxy variables out of the child. A policy the pinned helper cannot
-honor faithfully - a proxy scheme it cannot use, `InsecureSkipVerify`, or a
-CGI-marked environment whose HTTP stack ignores proxy variables - is a
-capability miss: the file keeps the HTTP transport and one bounded warning
-names the limitation, never a silent direct connection.
+The helper is a separate process and its HTTP stack resolves proxies
+differently from HFDesk's own client (an ambient `ALL_PROXY` fallback Go does
+not have, and the OS proxy configuration on Windows and macOS); its data-plane
+connections also span more destinations than the CAS endpoint. Native Xet is
+therefore selected only when the run's effective proxy policy is provably
+direct for the whole helper transport: no explicit `Settings.Proxy` URL, and
+no ambient `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` in effect unless
+`NoEnvProxy` disables them. In that direct mode the helper's private child
+environment drops every proxy variable and sets `NO_PROXY` to a list matching
+every destination, so reqwest's system matcher cannot use an OS-configured
+proxy either. Any active proxy policy - an explicit URL, or ambient proxy
+variables without `NoEnvProxy` - is a capability miss: the file keeps the HTTP
+transport and one bounded warning names the limitation. The child environment
+is built only for a helper that is actually used; HFDesk's own process
+environment is never changed, and the helper never receives a proxy URL or its
+credentials.
 
 A build can also carry the helper inside the HFDesk executable. The installed
 helper next to the executable is used only when it is the same release: its

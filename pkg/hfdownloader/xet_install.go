@@ -177,11 +177,16 @@ func selectXetHelperExecutable(helperDir string) string {
 // newInstalledXetTransport builds the per-run transport for the helper
 // installed in helperDir, or returns nil when no usable helper is installed.
 //
-// proxy is the run's explicit proxy policy (Settings.Proxy). It is applied to
-// the helper's private child environment, never to HFDesk's own environment: a
-// policy the pinned helper cannot honor is a capability miss with one bounded
-// warning, so the file keeps the HTTP transport instead of the helper silently
-// connecting directly.
+// proxy is the run's proxy policy (Settings.Proxy). The helper's HTTP stack
+// resolves proxies differently from HFDesk's own client (an ambient ALL_PROXY
+// fallback, the OS proxy configuration on Windows and macOS) and its
+// data-plane connections span more destinations than the CAS endpoint, so the
+// helper is used only when the effective policy is provably direct for the
+// whole transport. Any active proxy policy is a capability miss with one
+// bounded warning, decided before discovery: no helper is extracted or
+// started for it, and the warning names the limitation, never a proxy URL or
+// credential. The forced-direct child environment is built only for a helper
+// that is actually used, and HFDesk's own environment is never touched.
 //
 // The helper is started exactly once here and the protocol handshake is the
 // capability probe, so a returned transport already has a compatible helper
@@ -199,34 +204,22 @@ func newInstalledXetTransport(ctx context.Context, helperDir string, proxy *Prox
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	parentEnv := os.Environ()
+	if limitation := xetHelperProxyLimitation(proxy, parentEnv); limitation != "" {
+		downloadLog.Warn("xet helper cannot guarantee the configured proxy; keeping the HTTP transport",
+			"helper", xetHelperExecutableName(),
+			"reason", limitation)
+		return nil
+	}
 	// A build with an embedded payload starts only its verified extracted
 	// copy; without a payload the adjacent helper is used unverified.
 	exe := selectXetHelperExecutable(helperDir)
 	if exe == "" {
 		return nil
 	}
-	// The helper is a separate process: the proxy policy reaches it through
-	// its private environment only. An unrepresentable policy keeps the HTTP
-	// transport rather than letting the helper take a different route, and a
-	// CAS destination whose bypass decision cannot be expressed exactly is
-	// refused per transfer by the route check.
-	policy, limitation, proxyErr := xetHelperProxyPolicyFor(proxy, os.Environ())
-	switch {
-	case proxyErr != nil:
-		downloadLog.Warn("xet helper is not usable with the configured proxy; keeping the HTTP transport",
-			"helper", xetHelperExecutableName(),
-			"reason", ProxyErrorReason(proxyErr))
-		return nil
-	case limitation != "":
-		downloadLog.Warn("xet helper cannot honor the configured proxy; keeping the HTTP transport",
-			"helper", xetHelperExecutableName(),
-			"reason", limitation)
-		return nil
-	}
 	client, err := newXetHelperClient(xetHelperClientOptions{
 		Executable: exe,
-		Env:        policy.env,
-		CASRoute:   policy.routeDiverges,
+		Env:        xetHelperDirectEnv(parentEnv),
 	})
 	if err != nil {
 		downloadLog.Warn("xet helper is not usable; keeping the HTTP transport",

@@ -30,11 +30,11 @@ func withXetHelperSearchDir(t *testing.T, dir string) {
 }
 
 // clearXetProxyEnv gives a fixture that is not about proxy policy a neutral
-// ambient proxy environment. Otherwise the helper's ambient policy translation
-// runs against the developer's or CI's proxy variables: a bypass list it cannot
-// represent (for example a leading-dot NO_PROXY entry) is a capability miss, so
-// the transport is nil before the fake helper ever starts. Tests that exercise
-// the policy set their own values after this call.
+// ambient proxy environment. Any ambient proxy variable is a capability miss
+// for the helper (its transport is then nil before the fake helper ever
+// starts), so a test that expects a helper must not inherit the developer's or
+// CI's proxy. Tests that exercise the policy set their own values after this
+// call.
 func clearXetProxyEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{

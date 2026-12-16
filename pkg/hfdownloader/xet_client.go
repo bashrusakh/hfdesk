@@ -366,12 +366,6 @@ var (
 	// errXetHelperClosed means the client was closed.
 	errXetHelperClosed = errors.New("xet helper client is closed")
 
-	// errXetProxyRoute is the pre-start outcome of a CAS destination whose
-	// proxy bypass decision differs between the helper's matcher and HFDesk's.
-	// The file keeps HFDesk's HTTP transport instead. It names no host or URL:
-	// the CAS URL can embed credentials.
-	errXetProxyRoute = errors.New("the helper's proxy route differs from HFDesk's for the CAS host")
-
 	// errXetWriteTimeout is one control line the owned writer could not
 	// complete within its bound. It is a write failure like any other: the
 	// session is failed and the lifecycle proceeds to kill. The line may
@@ -536,17 +530,11 @@ type xetHelperClientOptions struct {
 	// Auth is the CAS session descriptor sent with every transfer.
 	Auth xetAuthDescriptor
 	// Env is the complete environment of the helper process; nil inherits
-	// the parent's environment unchanged. The run's proxy policy is applied
-	// to a private copy of the parent environment (xetHelperProxyEnv) and
-	// arrives here; tests use it to select a fake helper. Nothing in it is
-	// ever persisted.
+	// the parent's environment unchanged. The installed transport passes the
+	// forced-direct environment (xetHelperDirectEnv) of a run whose proxy
+	// policy is provably direct; tests use it to select a fake helper.
+	// Nothing in it is ever persisted.
 	Env []string
-	// CASRoute reports whether the helper's proxy matcher would take a
-	// different bypass decision than HFDesk's for the CAS endpoint URL of a
-	// transfer. A divergent destination is refused before the helper starts,
-	// so that file keeps HFDesk's HTTP transport; nil means the two matchers
-	// agree for every destination.
-	CASRoute func(casURL string) bool
 
 	HandshakeTimeout time.Duration
 	CancelTimeout    time.Duration
@@ -926,10 +914,6 @@ type xetHelperClient struct {
 	handshakeCh chan xetHelperMessage
 
 	nextTransferID atomic.Uint64
-
-	// routeWarnOnce bounds the diagnostic of a destination refused for a proxy
-	// route divergence: one fixed line per helper, never a host or URL.
-	routeWarnOnce sync.Once
 
 	closeOnce sync.Once
 	closeErr  error
@@ -1578,29 +1562,6 @@ func (c *xetHelperClient) recordedSessionFailure() error {
 	return c.sessionErr
 }
 
-// refuseDivergentCASRoute keeps a CAS destination off the helper when its proxy
-// bypass decision would differ between the helper's matcher and HFDesk's: the
-// helper must never route around the proxy HFDesk would use, or use one it
-// would not. The outcome is the standard pre-start rejection, so the file keeps
-// the HTTP transport. The error carries no host or URL: the CAS URL can embed
-// credentials.
-func (c *xetHelperClient) refuseDivergentCASRoute(auth xetAuthDescriptor) error {
-	if c.opts.CASRoute == nil {
-		return nil
-	}
-	if !auth.valid() {
-		auth = c.opts.Auth
-	}
-	if auth.casURL == "" || !c.opts.CASRoute(auth.casURL) {
-		return nil
-	}
-	c.routeWarnOnce.Do(func() {
-		downloadLog.Warn("xet helper would take a different proxy route than HFDesk; keeping that file on HTTP",
-			"helper", xetHelperExecutableName())
-	})
-	return &xetPreStartError{cause: errXetProxyRoute}
-}
-
 // Transfer implements xetTransferDriver over the control protocol. Completed
 // units are handed to the caller's callback in order; the callback runs the
 // checkpoint's report path (payload sync, durable record, claim recheck). The
@@ -1611,11 +1572,8 @@ func (c *xetHelperClient) Transfer(ctx context.Context, req xetTransferRequest, 
 		return errors.New("xet helper client: no completed callback")
 	}
 	// The caller's cancellation is its own outcome, exactly like after a start
-	// attempt; a route divergence is decided without touching the helper.
+	// attempt.
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := c.refuseDivergentCASRoute(req.Auth); err != nil {
 		return err
 	}
 	// A session that ended (or could not start) before start_transfer is
