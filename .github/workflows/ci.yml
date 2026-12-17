@@ -162,11 +162,6 @@ jobs:
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go build ./cmd/hfdesk
 
-      - name: Test
-        id: test
-        if: ${{ needs.changes.outputs.skip_app != 'true' }}
-        run: go test -count=1 ./...
-
       # The service mode adds process-global mutable state (the installed
       # runtime path model behind a lock, and the standard logger's output
       # being redirected by the service host), so the race detector must run
@@ -182,9 +177,9 @@ jobs:
       # never runs benchmarks, so without this step a contract drift in them
       # stays silent. One iteration per benchmark is enough to execute their
       # assertions. The verification read-pass budget is asserted by a test
-      # (TestCacheDownloadMeasurementBoundary, run by the Test step), not by
-      # these benchmarks: BenchmarkRangedFinalization only reports the
-      # read-pass metrics.
+      # (TestCacheDownloadMeasurementBoundary, run by the race-detector
+      # step), not by these benchmarks: BenchmarkRangedFinalization only
+      # reports the read-pass metrics.
       - name: Test contract benchmarks
         id: benchmarks
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
@@ -193,7 +188,7 @@ jobs:
           BENCHSIZE: "67108864"
         run: go test ./pkg/hfdownloader -run '^$' -bench '.' -benchtime=1x
       - name: Require actual Go checks
-        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.module-tidy.outcome != 'success' || steps.vet.outcome != 'success' || steps.build.outcome != 'success' || steps.test.outcome != 'success' || steps.race.outcome != 'success' || steps.benchmarks.outcome != 'success') }}
+        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.module-tidy.outcome != 'success' || steps.vet.outcome != 'success' || steps.build.outcome != 'success' || steps.race.outcome != 'success' || steps.benchmarks.outcome != 'success') }}
         run: exit 1
       - name: Validate populated Go CI cache
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
