@@ -5721,6 +5721,9 @@ async function loadRepositoryDetails(entry) {
     }
     const retries = parseInt($('#retries')?.value);
     const ramGb = parseFloat($('#availableRamGb')?.value);
+    // Search hints belong to the Hub endpoint that produced them: the same
+    // repository id can name a different model on another endpoint.
+    const previousEndpoint = String(state.settings?.endpoint || '').trim();
 
     // Build the route map by merging the labeled fields onto the currently
     // loaded map. Keys not surfaced by the UI (e.g. "llm") survive a dashboard
@@ -5841,6 +5844,7 @@ async function loadRepositoryDetails(entry) {
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
+      if (String(body.endpoint || '').trim() !== previousEndpoint) searchPipelineTags.clear();
       if (Object.prototype.hasOwnProperty.call(body, 'token')) {
         // Avoid retaining a raw replacement or replaying a clear if the
         // follow-up GET fails. The server remains the display source of truth.
@@ -7550,12 +7554,18 @@ async function loadRepositoryDetails(entry) {
   }
 
   // rememberSearchPipelineTags records the Hub's declared task for each model
-  // result so a later route prefill for that repository can use it. Datasets
-  // never offer a destination selector, so they are not recorded.
+  // result so a later route prefill for that repository can use it. A result
+  // returned without a tag is authoritative for that repository and drops a
+  // stale entry; repositories absent from this list keep theirs so history
+  // navigation can still use them. Datasets never offer a destination
+  // selector, so they are not recorded.
   function rememberSearchPipelineTags(items) {
     for (const item of items || []) {
-      if (item?.id && item.pipelineTag) {
+      if (!item?.id) continue;
+      if (item.pipelineTag) {
         searchPipelineTags.set(item.id, String(item.pipelineTag));
+      } else {
+        searchPipelineTags.delete(item.id);
       }
     }
   }
