@@ -5844,7 +5844,12 @@ async function loadRepositoryDetails(entry) {
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
-      if (String(body.endpoint || '').trim() !== previousEndpoint) searchPipelineTags.clear();
+      if (String(body.endpoint || '').trim() !== previousEndpoint) {
+        // Invalidate in-flight searches before clearing their endpoint-specific
+        // hints, so a completion from the old endpoint cannot repopulate them.
+        _modelsSearchEpoch++;
+        searchPipelineTags.clear();
+      }
       if (Object.prototype.hasOwnProperty.call(body, 'token')) {
         // Avoid retaining a raw replacement or replaying a clear if the
         // follow-up GET fails. The server remains the display source of truth.
@@ -7381,6 +7386,11 @@ async function loadRepositoryDetails(entry) {
   let _modelsInitialized = false;
   let _currentSelectedRow = null;
   let _syncModelsSearchClear = () => {};
+  // Every models search gets a sequence number and the endpoint generation it
+  // started in. A completion is current only when no newer search superseded it
+  // and the Hub endpoint did not change meanwhile.
+  let _modelsSearchSeq = 0;
+  let _modelsSearchEpoch = 0;
 
   function clearModelsSelection() {
     if (_currentSelectedRow) {
@@ -7524,21 +7534,30 @@ async function loadRepositoryDetails(entry) {
     if (isDs) params.set('datasets', 'true');
 
     // Results belong to the endpoint that served them: a completion arriving
-    // after the endpoint changed must neither render nor record route hints.
+    // after the endpoint changed must neither render nor record route hints,
+    // and a superseded completion must not hide a newer search's spinner. An
+    // endpoint still unknown at request time (cold start, before settings or
+    // health resolve) is not a change, so the initial list still renders.
+    const requestSeq = ++_modelsSearchSeq;
+    const requestEpoch = _modelsSearchEpoch;
     const requestEndpoint = configuredHfEndpointURL();
+    const completionIsCurrent = () =>
+      requestSeq === _modelsSearchSeq &&
+      requestEpoch === _modelsSearchEpoch &&
+      (!requestEndpoint || configuredHfEndpointURL() === requestEndpoint);
 
     if (spinner) spinner.style.display = '';
 
     try {
       const res  = await fetch('/api/search?' + params);
       const data = await res.json();
-      if (configuredHfEndpointURL() !== requestEndpoint) return;
+      if (!completionIsCurrent()) return;
       renderModelsResultList(data.results || [], q, isDs);
     } catch (e) {
-      if (configuredHfEndpointURL() !== requestEndpoint) return;
+      if (!completionIsCurrent()) return;
       list.innerHTML = `<div class="models-list-hint" style="color:var(--color-error)">Search error: ${escapeHtml(e.message)}</div>`;
     } finally {
-      if (spinner) spinner.style.display = 'none';
+      if (requestSeq === _modelsSearchSeq && spinner) spinner.style.display = 'none';
     }
   }
 
