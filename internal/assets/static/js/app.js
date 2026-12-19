@@ -91,15 +91,56 @@
       .map(r => ({ key: r.key, label: r.label }));
   }
 
+  // searchPipelineTags remembers the Hub pipeline tag reported for model
+  // repositories opened from search, keyed by repository id. /api/analyze does
+  // not carry the Hub's declared task, and the search result is the one place
+  // the UI already has it without another request. Keeping it by repo lets a
+  // refresh or history return to the same view keep the hint.
+  const searchPipelineTags = new Map();
+
+  // Audio Hub pipeline tags, mirroring the audio tasks smartdl recognizes.
+  // pipeline_tag is the Hub's declared task for the repository and the only
+  // audio signal available when the files alone do not identify an audio model.
+  const AUDIO_PIPELINE_TAGS = new Set([
+    'automatic-speech-recognition',
+    'audio-classification',
+    'text-to-speech',
+    'text-to-audio',
+    'audio-to-audio',
+    'voice-activity-detection'
+  ]);
+
+  // pipelineRouteKey maps a Hub pipeline_tag to a destination route for the
+  // cases where the analyzed type alone is ambiguous. Returns '' when the tag
+  // adds no routing signal.
+  function pipelineRouteKey(pipelineTag) {
+    const tag = String(pipelineTag || '').trim().toLowerCase();
+    if (AUDIO_PIPELINE_TAGS.has(tag)) return 'audio';
+    if (tag === 'feature-extraction' || tag === 'sentence-similarity') return 'embedding';
+    if (tag === 'text-to-image') return 'diffusion';
+    return '';
+  }
+
+  // searchPipelineTag returns the Hub-declared task remembered for the
+  // repository, or '' when it was not opened from search.
+  function searchPipelineTag(analysis) {
+    return searchPipelineTags.get(analysis?.repo) || '';
+  }
+
   // routeKeyForAnalysis derives the internal route key from an existing
   // /api/analyze result. Returns '' when no route applies; selectors can also
-  // resolve through a configured parent on the server.
+  // resolve through a configured parent on the server. The Hub pipeline tag
+  // refines only the ambiguous mappings: it is consulted for `transformers`
+  // (before the task-based feature-extraction mapping) and for unmapped types,
+  // while gguf, diffusers, audio, gptq and awq keep their structural mapping.
   function routeKeyForAnalysis(analysis) {
     if (!analysis || analysis.is_dataset) return '';
+    const pipelineKey = pipelineRouteKey(searchPipelineTag(analysis));
     switch (analysis.type) {
       case 'gguf':
         return 'llm/gguf';
       case 'transformers':
+        if (pipelineKey) return pipelineKey;
         return analysis.transformers?.task === 'feature-extraction'
           ? 'embedding'
           : 'llm/safetensors';
@@ -111,7 +152,7 @@
       case 'audio':
         return 'audio';
       default:
-        return '';
+        return pipelineKey;
     }
   }
 
@@ -5680,6 +5721,9 @@ async function loadRepositoryDetails(entry) {
     }
     const retries = parseInt($('#retries')?.value);
     const ramGb = parseFloat($('#availableRamGb')?.value);
+    // Search hints belong to the Hub endpoint that produced them: the same
+    // repository id can name a different model on another endpoint.
+    const previousEndpoint = String(state.settings?.endpoint || '').trim();
 
     // Build the route map by merging the labeled fields onto the currently
     // loaded map. Keys not surfaced by the UI (e.g. "llm") survive a dashboard
@@ -5800,6 +5844,7 @@ async function loadRepositoryDetails(entry) {
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
+      if (String(body.endpoint || '').trim() !== previousEndpoint) searchPipelineTags.clear();
       if (Object.prototype.hasOwnProperty.call(body, 'token')) {
         // Avoid retaining a raw replacement or replaying a clear if the
         // follow-up GET fails. The server remains the display source of truth.
@@ -7478,13 +7523,19 @@ async function loadRepositoryDetails(entry) {
     if (filter) params.set('filter', filter);
     if (isDs) params.set('datasets', 'true');
 
+    // Results belong to the endpoint that served them: a completion arriving
+    // after the endpoint changed must neither render nor record route hints.
+    const requestEndpoint = configuredHfEndpointURL();
+
     if (spinner) spinner.style.display = '';
 
     try {
       const res  = await fetch('/api/search?' + params);
       const data = await res.json();
+      if (configuredHfEndpointURL() !== requestEndpoint) return;
       renderModelsResultList(data.results || [], q, isDs);
     } catch (e) {
+      if (configuredHfEndpointURL() !== requestEndpoint) return;
       list.innerHTML = `<div class="models-list-hint" style="color:var(--color-error)">Search error: ${escapeHtml(e.message)}</div>`;
     } finally {
       if (spinner) spinner.style.display = 'none';
@@ -7500,11 +7551,29 @@ async function loadRepositoryDetails(entry) {
 
   function renderModelsResultList(items, q, isDataset = false) {
     const list = $('#modelsResultList');
+    if (!isDataset) rememberSearchPipelineTags(items);
     if (!items.length) {
       list.innerHTML = `<div class="models-list-hint">${q ? 'No results for "' + escapeHtml(q) + '"' : 'No results'}</div>`;
       return;
     }
     list.innerHTML = items.map(r => renderModelRow(r, isDataset)).join('');
+  }
+
+  // rememberSearchPipelineTags records the Hub's declared task for each model
+  // result so a later route prefill for that repository can use it. A result
+  // returned without a tag is authoritative for that repository and drops a
+  // stale entry; repositories absent from this list keep theirs so history
+  // navigation can still use them. Datasets never offer a destination
+  // selector, so they are not recorded.
+  function rememberSearchPipelineTags(items) {
+    for (const item of items || []) {
+      if (!item?.id) continue;
+      if (item.pipelineTag) {
+        searchPipelineTags.set(item.id, String(item.pipelineTag));
+      } else {
+        searchPipelineTags.delete(item.id);
+      }
+    }
   }
 
   function renderModelRow(r, isDataset = false) {

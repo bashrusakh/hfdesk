@@ -6,6 +6,9 @@ const fixture = JSON.parse(process.env.HFDESK_UI_FIXTURE);
 const nodes = new Map();
 const calls = [];
 const messages = [];
+// Queued /api/search responses: a test can control what a search returns (and
+// change the endpoint before the async completion runs) without a real Hub.
+const searchResponses = [];
 let lowDestination = false;
 let sequence = 0;
 const window = {};
@@ -183,6 +186,7 @@ const context = {
     querySelectorAll: () => []
   },
   localStorage: { getItem() { return null; }, setItem() {} },
+  URLSearchParams,
   CSS: { escape: s => s },
   fetch: async (path, options) => {
     // Settings preservation is a request-body check only; do not persist test
@@ -190,6 +194,10 @@ const context = {
     if (path === '/api/settings') {
       calls.push({ path, body: options?.body ? JSON.parse(options.body) : null });
       return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}, proxyRevision: 'test:0'}) };
+    }
+    if (path.startsWith('/api/search?') && searchResponses.length) {
+      calls.push({ path });
+      return { ok: true, json: async () => searchResponses.shift() };
     }
     const response = await fetch(fixture.url + path, options);
     const data = await response.json();
@@ -210,6 +218,7 @@ source = source.replace('  // Start\n', `
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
+    searchPipelineTags, renderModelsResultList, loadModelsSearch,
     loadSettings, saveSettings, resetSettings,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
@@ -523,6 +532,84 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({type: 'transformers', transformers: {task: 'feature-extraction'}}), 'embedding');
   assert.equal(ui.routeKeyForAnalysis({type: 'diffusers'}), 'diffusion');
   assert.equal(ui.routeKeyForAnalysis({type: 'unknown'}), '');
+  // Hub pipeline_tag refines only the ambiguous mappings. The search result is
+  // the one place the UI already knows the Hub's declared task, so a speech
+  // model opened from search must prefill Audio instead of LLM while the
+  // established structural mappings keep precedence.
+  nodes.set('#modelsResultList', makeNode());
+  ui.renderModelsResultList([
+    {id: 'fixture/asr', pipelineTag: 'automatic-speech-recognition'},
+    {id: 'fixture/tts', pipelineTag: 'text-to-speech'},
+    {id: 'fixture/cls', pipelineTag: 'audio-classification'},
+    {id: 'fixture/emb', pipelineTag: 'feature-extraction'},
+    {id: 'fixture/sim', pipelineTag: 'sentence-similarity'},
+    {id: 'fixture/t2i', pipelineTag: 'text-to-image'},
+    {id: 'fixture/llm', pipelineTag: 'text-generation'},
+    {id: 'fixture/plain'}
+  ], '', false);
+  ui.renderModelsResultList([{id: 'fixture/data', pipelineTag: 'text-classification'}], '', true);
+  assert(!ui.searchPipelineTags.has('fixture/data'), 'dataset results must not feed the route hint');
+  for (const [repo, type, want] of [
+    ['fixture/asr', 'transformers', 'audio'],
+    ['fixture/tts', 'transformers', 'audio'],
+    ['fixture/cls', 'generic', 'audio'],
+    ['fixture/emb', 'generic', 'embedding'],
+    ['fixture/sim', 'generic', 'embedding'],
+    ['fixture/t2i', 'generic', 'diffusion'],
+    ['fixture/llm', 'transformers', 'llm/safetensors'],
+    ['fixture/plain', 'transformers', 'llm/safetensors'],
+    ['fixture/plain', 'unknown', '']
+  ]) {
+    assert.equal(ui.routeKeyForAnalysis({repo, type}), want,
+      `${repo}/${type} must prefill ${want || 'the default'}`);
+  }
+  // The remembered pipeline tag is consulted before the transformers task
+  // mapping: an audio tag wins over feature-extraction, while a tag that adds
+  // no routing signal leaves the task mapping in charge.
+  ui.renderModelsResultList([{id: 'fixture/prec', pipelineTag: 'text-to-speech'}], '', false);
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/prec', type: 'transformers', transformers: {task: 'feature-extraction'}}), 'audio',
+    'an audio pipeline tag must win over the feature-extraction task mapping');
+  ui.renderModelsResultList([{id: 'fixture/prec', pipelineTag: 'text-generation'}], '', false);
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/prec', type: 'transformers', transformers: {task: 'feature-extraction'}}), 'embedding',
+    'a non-routing pipeline tag must leave the feature-extraction task mapping in charge');
+  // A later result for the same repository without a tag is authoritative and
+  // drops the stale hint; repositories absent from that list keep theirs for
+  // history navigation.
+  ui.renderModelsResultList([{id: 'fixture/stale', pipelineTag: 'text-to-speech'}], '', false);
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/stale', type: 'transformers'}), 'audio');
+  ui.renderModelsResultList([{id: 'fixture/stale'}], '', false);
+  assert(!ui.searchPipelineTags.has('fixture/stale'), 'a tagless later result must drop the stale hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/stale', type: 'transformers'}), 'llm/safetensors',
+    'a dropped hint must fall back to the structural route');
+  assert(ui.searchPipelineTags.has('fixture/asr'), 'a repository absent from the later list keeps its hint');
+  // Structural mappings keep precedence over the pipeline hint.
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'gguf'}), 'llm/gguf',
+    'GGUF keeps its established route over a pipeline hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'diffusers'}), 'diffusion',
+    'Diffusers keeps its established route over a pipeline hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'audio'}), 'audio');
+  if (fixture.routes?.audio) {
+    assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'transformers'}), 'audio',
+      'a speech model opened from search must select the configured Audio destination');
+  }
+  // A search completion arriving after the endpoint changed is stale: it must
+  // neither render its results nor repopulate the route hints the endpoint
+  // change cleared. A completion on the same endpoint keeps both behaviors.
+  const searchList = makeNode();
+  searchList.innerHTML = 'sentinel';
+  nodes.set('#modelsResultList', searchList);
+  ui.searchPipelineTags.clear();
+  ui.state.settings.endpoint = 'https://hub-a.example';
+  searchResponses.push({results: [{id: 'fixture/racing', pipelineTag: 'text-to-speech'}]});
+  const racingSearch = ui.loadModelsSearch();
+  ui.state.settings.endpoint = 'https://hub-b.example';
+  await racingSearch;
+  assert.equal(searchList.innerHTML, 'sentinel', 'a stale search completion must not render');
+  assert(!ui.searchPipelineTags.has('fixture/racing'), 'a stale search completion must not record hints');
+  searchResponses.push({results: [{id: 'fixture/stable', pipelineTag: 'text-to-speech'}]});
+  await ui.loadModelsSearch();
+  assert(ui.searchPipelineTags.has('fixture/stable'), 'a current search completion still records hints');
+  delete ui.state.settings.endpoint;
   // The config-only coarse key must survive a normal save and be cleared by a
   // reset, even though no form field exposes that internal key.
   for (const id of ['hfToken', 'connections', 'maxActive', 'maxSpeed', 'retries', 'verify', 'endpoint',
@@ -535,5 +622,18 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   ui.resetSettings();
   await ui.saveSettings();
   assert.equal(Object.keys(calls.filter(c => c.path === '/api/settings' && c.body).at(-1).body.downloadRoutes).length, 0);
+  // Search hints are Hub-endpoint specific: an actual endpoint change on save
+  // clears them, while an unchanged endpoint keeps them.
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  nodes.get('#endpoint').value = 'https://mirror.example';
+  await ui.saveSettings();
+  assert.equal(ui.searchPipelineTags.size, 0, 'saving a changed endpoint must clear the search hints');
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  // Save the same non-empty configured endpoint again: a regression that
+  // clears the hints whenever the saved endpoint is non-empty must fail here.
+  ui.state.settings.endpoint = 'https://mirror.example';
+  nodes.get('#endpoint').value = 'https://mirror.example';
+  await ui.saveSettings();
+  assert(ui.searchPipelineTags.has('fixture/asr'), 'an unchanged non-empty endpoint must keep the search hints');
   console.log(`PASS: ${sequence} download/guard cases against real server; four LLM types, Audio, dataset, explicit/default/chosen destinations`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

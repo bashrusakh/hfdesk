@@ -197,7 +197,7 @@ func cacheDownloadFixtureWithRanges(t *testing.T, first string, acceptRanges boo
 				_, _ = w.Write(body)
 			}
 		case r.URL.Path == "/api/models":
-			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "owner/model"}, {"id": "owner/empty"}, {"id": "owner/partial"}, {"id": "owner/local"}})
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"id": "owner/model", "pipeline_tag": "automatic-speech-recognition"}, {"id": "owner/empty"}, {"id": "owner/partial"}, {"id": "owner/local"}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -560,6 +560,9 @@ func TestExactHubConsumersAndConfinement(t *testing.T) {
 		}
 		if hit.ID == "owner/model" && (hit.CacheSource != "HF cache" || hit.CacheStatus != "unknown") {
 			t.Errorf("Hub-only badge=%+v", hit)
+		}
+		if hit.ID == "owner/model" && hit.PipelineTag != "automatic-speech-recognition" {
+			t.Errorf("Hub pipeline tag lost: %+v", hit)
 		}
 		if hit.ID == "owner/local" && hit.CacheSource != "Local" {
 			t.Errorf("local source changed=%+v", hit)
