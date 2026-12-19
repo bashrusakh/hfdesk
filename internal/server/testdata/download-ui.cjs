@@ -6,6 +6,9 @@ const fixture = JSON.parse(process.env.HFDESK_UI_FIXTURE);
 const nodes = new Map();
 const calls = [];
 const messages = [];
+// Queued /api/search responses: a test can control what a search returns (and
+// change the endpoint before the async completion runs) without a real Hub.
+const searchResponses = [];
 let lowDestination = false;
 let sequence = 0;
 const window = {};
@@ -183,6 +186,7 @@ const context = {
     querySelectorAll: () => []
   },
   localStorage: { getItem() { return null; }, setItem() {} },
+  URLSearchParams,
   CSS: { escape: s => s },
   fetch: async (path, options) => {
     // Settings preservation is a request-body check only; do not persist test
@@ -190,6 +194,10 @@ const context = {
     if (path === '/api/settings') {
       calls.push({ path, body: options?.body ? JSON.parse(options.body) : null });
       return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}, proxyRevision: 'test:0'}) };
+    }
+    if (path.startsWith('/api/search?') && searchResponses.length) {
+      calls.push({ path });
+      return { ok: true, json: async () => searchResponses.shift() };
     }
     const response = await fetch(fixture.url + path, options);
     const data = await response.json();
@@ -210,7 +218,7 @@ source = source.replace('  // Start\n', `
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
-    searchPipelineTags, renderModelsResultList,
+    searchPipelineTags, renderModelsResultList, loadModelsSearch,
     loadSettings, saveSettings, resetSettings,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
@@ -584,6 +592,24 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
     assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'transformers'}), 'audio',
       'a speech model opened from search must select the configured Audio destination');
   }
+  // A search completion arriving after the endpoint changed is stale: it must
+  // neither render its results nor repopulate the route hints the endpoint
+  // change cleared. A completion on the same endpoint keeps both behaviors.
+  const searchList = makeNode();
+  searchList.innerHTML = 'sentinel';
+  nodes.set('#modelsResultList', searchList);
+  ui.searchPipelineTags.clear();
+  ui.state.settings.endpoint = 'https://hub-a.example';
+  searchResponses.push({results: [{id: 'fixture/racing', pipelineTag: 'text-to-speech'}]});
+  const racingSearch = ui.loadModelsSearch();
+  ui.state.settings.endpoint = 'https://hub-b.example';
+  await racingSearch;
+  assert.equal(searchList.innerHTML, 'sentinel', 'a stale search completion must not render');
+  assert(!ui.searchPipelineTags.has('fixture/racing'), 'a stale search completion must not record hints');
+  searchResponses.push({results: [{id: 'fixture/stable', pipelineTag: 'text-to-speech'}]});
+  await ui.loadModelsSearch();
+  assert(ui.searchPipelineTags.has('fixture/stable'), 'a current search completion still records hints');
+  delete ui.state.settings.endpoint;
   // The config-only coarse key must survive a normal save and be cleared by a
   // reset, even though no form field exposes that internal key.
   for (const id of ['hfToken', 'connections', 'maxActive', 'maxSpeed', 'retries', 'verify', 'endpoint',

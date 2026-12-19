@@ -7523,13 +7523,19 @@ async function loadRepositoryDetails(entry) {
     if (filter) params.set('filter', filter);
     if (isDs) params.set('datasets', 'true');
 
+    // Results belong to the endpoint that served them: a completion arriving
+    // after the endpoint changed must neither render nor record route hints.
+    const requestEndpoint = configuredHfEndpointURL();
+
     if (spinner) spinner.style.display = '';
 
     try {
       const res  = await fetch('/api/search?' + params);
       const data = await res.json();
+      if (configuredHfEndpointURL() !== requestEndpoint) return;
       renderModelsResultList(data.results || [], q, isDs);
     } catch (e) {
+      if (configuredHfEndpointURL() !== requestEndpoint) return;
       list.innerHTML = `<div class="models-list-hint" style="color:var(--color-error)">Search error: ${escapeHtml(e.message)}</div>`;
     } finally {
       if (spinner) spinner.style.display = 'none';
