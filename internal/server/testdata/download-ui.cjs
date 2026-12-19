@@ -717,5 +717,29 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   await unknownSearch;
   assert(!ui.searchPipelineTags.has('fixture/late'),
     'a search started before the endpoint was known must not restore hints after a save');
+  // A trailing-slash-only edit is the same endpoint: it must keep the hints
+  // and must not invalidate a search already in flight.
+  ui.state.settings.endpoint = 'https://hub.example';
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  let resolveSameEndpoint;
+  searchResponses.push(new Promise(resolve => { resolveSameEndpoint = resolve; }));
+  const sameEndpointSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://hub.example/';
+  await ui.saveSettings();
+  resolveSameEndpoint({results: [{id: 'fixture/same', pipelineTag: 'text-to-speech'}]});
+  await sameEndpointSearch;
+  assert(ui.searchPipelineTags.has('fixture/asr'), 'a trailing-slash-only save must keep the search hints');
+  assert(ui.searchPipelineTags.has('fixture/same'), 'a trailing-slash-only save must not invalidate a pending search');
+  // A genuinely different endpoint still clears the hints and discards the
+  // search that was in flight.
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  let resolveOtherEndpoint;
+  searchResponses.push(new Promise(resolve => { resolveOtherEndpoint = resolve; }));
+  const otherEndpointSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://other.example';
+  await ui.saveSettings();
+  resolveOtherEndpoint({results: [{id: 'fixture/other', pipelineTag: 'text-to-speech'}]});
+  await otherEndpointSearch;
+  assert.equal(ui.searchPipelineTags.size, 0, 'a genuinely different endpoint must clear the hints');
   console.log(`PASS: ${sequence} download/guard cases against real server; four LLM types, Audio, dataset, explicit/default/chosen destinations`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

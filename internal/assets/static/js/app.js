@@ -595,17 +595,26 @@ let repoHistoryIndex = -1;
 // server-normalized endpoint at startup. When neither has arrived yet, return
 // an empty string so callers can hide endpoint-dependent UI instead of
 // rendering a guessed default that may point at the wrong Hub.
+// normalizeHfEndpointURL canonicalizes a Hub endpoint for comparison: origin
+// plus path prefix, without a trailing slash. An empty preference means the
+// public Hub, which is the server's default.
+function normalizeHfEndpointURL(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return 'https://huggingface.co';
+  try {
+    const u = new URL(value);
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  } catch (_) {
+    return value.replace(/\/+$/, '');
+  }
+}
+
 function configuredHfEndpointURL() {
   const configured = String(state.settings?.endpoint || '').trim();
   const health = String(state.serverEndpoint || '').trim();
   const raw = configured || health;
   if (!raw) return '';
-  try {
-    const u = new URL(raw);
-    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
-  } catch (_) {
-    return raw.replace(/\/+$/, '');
-  }
+  return normalizeHfEndpointURL(raw);
 }
 
 // rememberSettingsEndpoint records the endpoint from a successful settings
@@ -5722,8 +5731,10 @@ async function loadRepositoryDetails(entry) {
     const retries = parseInt($('#retries')?.value);
     const ramGb = parseFloat($('#availableRamGb')?.value);
     // Search hints belong to the Hub endpoint that produced them: the same
-    // repository id can name a different model on another endpoint.
-    const previousEndpoint = String(state.settings?.endpoint || '').trim();
+    // repository id can name a different model on another endpoint. Compare
+    // effective URLs so a trailing-slash-only edit is not a change; an empty
+    // preference resolves to the public Hub default.
+    const previousEndpoint = configuredHfEndpointURL() || normalizeHfEndpointURL('');
 
     // Build the route map by merging the labeled fields onto the currently
     // loaded map. Keys not surfaced by the UI (e.g. "llm") survive a dashboard
@@ -5844,7 +5855,7 @@ async function loadRepositoryDetails(entry) {
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
-      if (String(body.endpoint || '').trim() !== previousEndpoint) {
+      if (normalizeHfEndpointURL(body.endpoint) !== previousEndpoint) {
         // Invalidate in-flight searches before clearing their endpoint-specific
         // hints, so a completion from the old endpoint cannot repopulate them.
         _modelsSearchEpoch++;
