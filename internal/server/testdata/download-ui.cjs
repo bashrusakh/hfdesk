@@ -210,6 +210,7 @@ source = source.replace('  // Start\n', `
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
+    searchPipelineTags, renderModelsResultList,
     loadSettings, saveSettings, resetSettings,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
@@ -523,6 +524,47 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({type: 'transformers', transformers: {task: 'feature-extraction'}}), 'embedding');
   assert.equal(ui.routeKeyForAnalysis({type: 'diffusers'}), 'diffusion');
   assert.equal(ui.routeKeyForAnalysis({type: 'unknown'}), '');
+  // Hub pipeline_tag refines only the ambiguous mappings. The search result is
+  // the one place the UI already knows the Hub's declared task, so a speech
+  // model opened from search must prefill Audio instead of LLM while the
+  // established structural mappings keep precedence.
+  nodes.set('#modelsResultList', makeNode());
+  ui.renderModelsResultList([
+    {id: 'fixture/asr', pipelineTag: 'automatic-speech-recognition'},
+    {id: 'fixture/tts', pipelineTag: 'text-to-speech'},
+    {id: 'fixture/cls', pipelineTag: 'audio-classification'},
+    {id: 'fixture/emb', pipelineTag: 'feature-extraction'},
+    {id: 'fixture/sim', pipelineTag: 'sentence-similarity'},
+    {id: 'fixture/t2i', pipelineTag: 'text-to-image'},
+    {id: 'fixture/llm', pipelineTag: 'text-generation'},
+    {id: 'fixture/plain'}
+  ], '', false);
+  ui.renderModelsResultList([{id: 'fixture/data', pipelineTag: 'text-classification'}], '', true);
+  assert(!ui.searchPipelineTags.has('fixture/data'), 'dataset results must not feed the route hint');
+  for (const [repo, type, want] of [
+    ['fixture/asr', 'transformers', 'audio'],
+    ['fixture/tts', 'transformers', 'audio'],
+    ['fixture/cls', 'generic', 'audio'],
+    ['fixture/emb', 'generic', 'embedding'],
+    ['fixture/sim', 'generic', 'embedding'],
+    ['fixture/t2i', 'generic', 'diffusion'],
+    ['fixture/llm', 'transformers', 'llm/safetensors'],
+    ['fixture/plain', 'transformers', 'llm/safetensors'],
+    ['fixture/plain', 'unknown', '']
+  ]) {
+    assert.equal(ui.routeKeyForAnalysis({repo, type}), want,
+      `${repo}/${type} must prefill ${want || 'the default'}`);
+  }
+  // Structural mappings keep precedence over the pipeline hint.
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'gguf'}), 'llm/gguf',
+    'GGUF keeps its established route over a pipeline hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'diffusers'}), 'diffusion',
+    'Diffusers keeps its established route over a pipeline hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'audio'}), 'audio');
+  if (fixture.routes?.audio) {
+    assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'transformers'}), 'audio',
+      'a speech model opened from search must select the configured Audio destination');
+  }
   // The config-only coarse key must survive a normal save and be cleared by a
   // reset, even though no form field exposes that internal key.
   for (const id of ['hfToken', 'connections', 'maxActive', 'maxSpeed', 'retries', 'verify', 'endpoint',

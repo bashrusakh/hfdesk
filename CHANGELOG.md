@@ -5,6 +5,10 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+### Changed
+
+- The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
