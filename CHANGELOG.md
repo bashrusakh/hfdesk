@@ -9,6 +9,10 @@ User-visible changes, newest first. Long-form notes live in
 
 - The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
 
+### Fixed
+
+- Deleting the last GGUF of a model through per-file/selected deletion now also removes the empty directories of the removed entries up to the friendly-view model folder or the local model folder under its configured root. An emptied friendly-view folder whose only remaining content is HFDesk's own `hfd.yaml` is removed with the manifest, so repair/rebuild for that model no longer has it; the HF cache layout (repository, `snapshots/`, `blobs/`, `refs/`, ref files, commit directories) is never pruned, and only real, empty directories are removed; retained content, symlinks and configured local roots survive (#274).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).

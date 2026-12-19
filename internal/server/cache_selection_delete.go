@@ -4,11 +4,13 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
@@ -1235,6 +1237,25 @@ func (m *JobManager) beginCacheMutation(paths ...string) (func(), bool) {
 			}
 		}
 	}
+	// An existing destructive window owns its paths: two overlapping mutations
+	// must not run concurrently just because they are both in this process.
+	for id, scopes := range m.mutationScopes {
+		kind := m.mutationScopeKinds[id]
+		for _, scope := range scopes {
+			for _, write := range clean {
+				conflicts := false
+				if kind != writeScopeEntry {
+					conflicts = mutationScopesOverlap(write, scope)
+				} else {
+					conflicts = frozenScopeOverlapsEntry(write, scope.rawOrPhysical(), writeScopeEntry)
+				}
+				if conflicts {
+					m.mu.Unlock()
+					return nil, false
+				}
+			}
+		}
+	}
 	// Active writers own these destinations: frozen plan entries name the
 	// exact paths, and the job destination is the conservative fallback.
 	for _, activity := range m.runActivities {
@@ -2067,9 +2088,11 @@ func selectedDeleteExclusions(cfg Config, selected *cacheSelectionLocation, phys
 		return nil, false
 	}
 	selectedBaseLexical = pathIdentityKey(selectedBaseLexical)
-	selectedBasePhysical := pathIdentityKey(filepath.Clean(admittedSourceBase))
+	selectedBasePhysicalRaw := filepath.Clean(admittedSourceBase)
+	selectedBasePhysical := pathIdentityKey(selectedBasePhysicalRaw)
 	selectedLexical = pathIdentityKey(selectedLexical)
-	physicalRepo = pathIdentityKey(filepath.Clean(physicalRepo))
+	physicalRepoRaw := filepath.Clean(physicalRepo)
+	physicalRepo = pathIdentityKey(physicalRepoRaw)
 	var excluded []string
 	seen := make(map[string]bool)
 	add := func(rel string) bool {
@@ -2085,12 +2108,12 @@ func selectedDeleteExclusions(cfg Config, selected *cacheSelectionLocation, phys
 		return true
 	}
 	for _, candidate := range roots {
-		candidateLexical, absErr := filepath.Abs(filepath.Clean(candidate.Path))
+		candidateLexicalRaw, absErr := filepath.Abs(filepath.Clean(candidate.Path))
 		if absErr != nil {
 			return nil, false
 		}
-		candidateLexical = pathIdentityKey(candidateLexical)
-		_, candidatePhysical, ok := configuredRootIdentity(candidate.Path)
+		candidateLexical := pathIdentityKey(candidateLexicalRaw)
+		_, candidatePhysicalRaw, ok := configuredRootIdentity(candidate.Path)
 		if !ok {
 			return nil, false
 		}
@@ -2099,12 +2122,19 @@ func selectedDeleteExclusions(cfg Config, selected *cacheSelectionLocation, phys
 		// this repo (including an exact physical alias) takes ownership of the
 		// repo from above; deleting through the broader source would otherwise
 		// disagree with the locations GET presents.
-		candidatePhysical = pathIdentityKey(filepath.Clean(candidatePhysical))
+		candidatePhysical := pathIdentityKey(filepath.Clean(candidatePhysicalRaw))
 		if candidateLexical == selectedBaseLexical || candidatePhysical == selectedBasePhysical {
 			continue
 		}
-		insideSource := withinLocalRoot(selectedBaseLexical, candidateLexical) || withinLocalRoot(selectedBasePhysical, candidatePhysical)
-		containsRepo := withinLocalRoot(candidateLexical, selectedLexical) || withinLocalRoot(candidatePhysical, physicalRepo)
+		// Spelling comparisons retain their historical behavior; identity
+		// comparisons make the same decisions on case-insensitive volumes and
+		// through directory aliases.
+		insideSource := withinLocalRoot(selectedBaseLexical, candidateLexical) ||
+			withinLocalRoot(selectedBasePhysical, candidatePhysical) ||
+			pathWithinByIdentity(selectedBasePhysicalRaw, candidatePhysicalRaw)
+		containsRepo := withinLocalRoot(candidateLexical, selectedLexical) ||
+			withinLocalRoot(candidatePhysical, physicalRepo) ||
+			pathWithinByIdentity(candidatePhysicalRaw, physicalRepoRaw)
 		if insideSource && containsRepo {
 			return nil, false
 		}
@@ -2117,6 +2147,15 @@ func selectedDeleteExclusions(cfg Config, selected *cacheSelectionLocation, phys
 		if candidatePhysical != physicalRepo && withinLocalRoot(physicalRepo, candidatePhysical) {
 			rel, relErr := filepath.Rel(physicalRepo, candidatePhysical)
 			if relErr != nil || !add(rel) {
+				return nil, false
+			}
+		}
+		parts, contained, ok := relativeComponentsByIdentity(physicalRepoRaw, candidatePhysicalRaw)
+		if !ok {
+			return nil, false
+		}
+		if contained && len(parts) > 0 {
+			if !add(filepath.Join(parts...)) {
 				return nil, false
 			}
 		}
@@ -2169,6 +2208,108 @@ func writeSelectedLocalAdmission(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusInternalServerError, "Local deletion failed", err.Error())
+}
+
+// logSelectedPruneWarnings reports best-effort empty-directory pruning that
+// kept a path. Pruning never changes the deletion's response: a kept directory
+// is a warning, not a deletion failure.
+func logSelectedPruneWarnings(operation string, warnings []string) {
+	for _, warning := range warnings {
+		slog.Warn(operation+": kept a path during empty-directory pruning", "detail", warning)
+	}
+}
+
+// selectedLocalPruneAdmission returns the tree admissions of every ownership
+// realm that can write modelDir: a model directory under the friendly view is
+// written by cache-owned friendly links and may also be a flat local root, so
+// both realms are taken; every other local root is flat-owned. The realm is
+// chosen from filesystem identity, not from how the selection was listed, so
+// an aliased or case-insensitively spelled path cannot select the wrong one.
+func selectedLocalPruneAdmission(ctx context.Context, cfg Config, modelDir string) (hfdownloader.TreeRemovalAdmission, error) {
+	flat, err := hfdownloader.OpenFlatAdmission(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	friendlyView := false
+	for _, friendly := range []string{filepath.Join(cfg.cacheRoot(), "models"), filepath.Join(cfg.cacheRoot(), "datasets")} {
+		if pathWithinByIdentity(friendly, modelDir) {
+			friendlyView = true
+			break
+		}
+	}
+	if !friendlyView {
+		return flat, nil
+	}
+	cache, err := hfdownloader.OpenCacheAdmission(ctx, cfg.cacheRoot())
+	if err != nil {
+		return nil, err
+	}
+	// The friendly view is written by cache-realm friendly links and can also
+	// be a flat local root: both realms must exclude their writers.
+	return combinedPruneAdmission{cache, flat}, nil
+}
+
+// combinedPruneAdmission takes one tree admission in every listed realm and
+// releases them together, so no writer of any realm can enter the tree.
+type combinedPruneAdmission []hfdownloader.TreeRemovalAdmission
+
+func (c combinedPruneAdmission) AdmitTreeRemoval(ctx context.Context, target string) (func(), error) {
+	releases := make([]func(), 0, len(c))
+	for _, admission := range c {
+		release, err := admission.AdmitTreeRemoval(ctx, target)
+		if err != nil {
+			for i := len(releases) - 1; i >= 0; i-- {
+				releases[i]()
+			}
+			return nil, err
+		}
+		releases = append(releases, release)
+	}
+	return func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}, nil
+}
+
+// pathWithinByIdentity reports whether candidate is at or below ancestor,
+// comparing existing directory identities so aliases and case-insensitive
+// volumes cannot bypass it.
+func pathWithinByIdentity(ancestor, candidate string) bool {
+	ancestorInfo, err := os.Stat(ancestor)
+	if err != nil {
+		return false
+	}
+	for current := filepath.Clean(candidate); ; current = filepath.Dir(current) {
+		info, statErr := os.Stat(current)
+		if statErr == nil && os.SameFile(ancestorInfo, info) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+	}
+}
+
+// friendlyModelRepoID returns the repository id when modelDir is the friendly
+// view directory of repo (same directory by filesystem identity), so the prune
+// may treat a lone app-owned manifest there as removable. Any other directory
+// returns "", which keeps a lone manifest as ordinary content.
+func friendlyModelRepoID(cfg Config, modelDir, repo string) string {
+	rd, err := cfg.cache().Repo(repo, hfdownloader.RepoTypeModel)
+	if err != nil {
+		return ""
+	}
+	opened, err := os.Stat(modelDir)
+	if err != nil {
+		return ""
+	}
+	friendly, err := os.Stat(rd.FriendlyPath())
+	if err != nil || !os.SameFile(opened, friendly) {
+		return ""
+	}
+	return rd.RepoID()
 }
 
 func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Request) {
@@ -2343,6 +2484,30 @@ func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusConflict, "HF deletion refused", strings.Join(result.Errors, "; "))
 			return
 		}
+		if len(result.Removed) > 0 {
+			// The repository and friendly tree admissions held above cover the
+			// prune, so it needs no second cache-owned tree lease.
+			if pruneRoots, ok := configuredHFPruneRoots(cfg, rd); ok {
+				// The friendly tree can also be a flat download destination: hold
+				// the flat tree admission in addition to the cache-owned lease, so
+				// a flat writer in another process cannot create content while the
+				// directory is pruned.
+				flat, flatErr := hfdownloader.OpenFlatAdmission(r.Context(), "")
+				var flatRelease func()
+				if flatErr == nil {
+					flatRelease, flatErr = flat.AdmitTreeRemoval(r.Context(), rd.FriendlyPath())
+				}
+				if flatErr != nil {
+					slog.Warn("HF selected GGUF deletion: skipped friendly-view pruning; a flat writer may own it", "error", flatErr)
+				} else {
+					prune := rd.PruneSelectedGGUFChains(r.Context(), result, pruneRoots...)
+					logSelectedPruneWarnings("HF selected GGUF deletion", prune.Warnings)
+					flatRelease()
+				}
+			} else {
+				slog.Warn("HF selected GGUF deletion: skipped empty-directory pruning; a configured local root could not be resolved")
+			}
+		}
 		retained := make([]string, 0, len(result.RetainedBlobs))
 		for _, blob := range result.RetainedBlobs {
 			retained = append(retained, filepath.Base(blob))
@@ -2495,7 +2660,12 @@ func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Reques
 		writeSelectedLocalAdmission(w, err)
 		return
 	}
-	defer memberRelease()
+	memberHeld := true
+	defer func() {
+		if memberHeld {
+			memberRelease()
+		}
+	}()
 	pinPaths := make(map[string]cacheSelectionMember, len(group.Members))
 	for _, member := range group.Members {
 		pinPaths[filepath.ToSlash(filepath.FromSlash(member.Path))] = member
@@ -2597,6 +2767,68 @@ func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	cleanupErrors := pins.cleanup()
+	if len(result.Removed) > 0 {
+		// The member entry admission holds the emptied directories' ancestors
+		// shared, which refuses the exclusive tree admission the prune needs:
+		// release it first. The admitted repository handle stays open and bound
+		// through the chain prune; it is closed only before removing the model
+		// folder itself, because Windows refuses to remove a directory while a
+		// handle without delete sharing is open. The in-process reservation is
+		// handed over to a destructive window over the whole model folder,
+		// because it (not the realm) is what excludes same-process writers that
+		// coordinate through another realm; the tree admissions taken inside
+		// the prune exclude cross-process writers of every realm that can write
+		// the storage.
+		if memberHeld {
+			memberRelease()
+			memberHeld = false
+		}
+		if localRelease != nil {
+			localRelease()
+			localRelease = nil
+		}
+		hub := cfg.cache().HubDir()
+		if pathWithinByIdentity(hub, physicalRepo) {
+			// A local scan root can point into the HF cache, making a snapshot
+			// commit directory look like an owner/model folder. Its cleanup
+			// belongs to the HF branch, which preserves the structural layout.
+			slog.Warn("selected local GGUF deletion: skipped empty-directory pruning inside the HF Hub tree", "path", physicalRepo)
+		} else if mutationRelease, ok := s.jobs.beginCacheMutation(physicalRepo); ok {
+			modelRoot := localRoot.Name()
+			protected := make([]string, 0, len(excluded))
+			for _, rel := range excluded {
+				protected = append(protected, filepath.Join(modelRoot, filepath.FromSlash(rel)))
+			}
+			removedPaths := make([]string, 0, len(result.Removed))
+			for _, rel := range result.Removed {
+				removedPaths = append(removedPaths, filepath.Join(modelRoot, filepath.FromSlash(rel)))
+			}
+			// Parent identities captured while the entries were pinned: a parent
+			// renamed and replaced after the unlink is never pruned.
+			parentIdentities := make(map[string]os.FileInfo, len(pins.containerOrder))
+			for _, container := range pins.containerOrder {
+				if container.parentInfo != nil {
+					parentIdentities[filepath.Join(modelRoot, filepath.FromSlash(container.parent))] = container.parentInfo
+				}
+			}
+			if admission, admissionErr := selectedLocalPruneAdmission(r.Context(), cfg, physicalRepo); admissionErr != nil {
+				slog.Warn("selected local GGUF deletion: skipped empty-directory pruning; no ownership admission", "path", modelRoot, "error", admissionErr)
+			} else {
+				prune := hfdownloader.PruneEmptyLocalChains(r.Context(), admission, localRoot, modelRoot, removedPaths, parentIdentities, protected...)
+				logSelectedPruneWarnings("selected local GGUF deletion", prune.Warnings)
+				if bound, statErr := localRoot.Stat("."); statErr == nil {
+					_ = localRoot.Close()
+					localRoot = nil
+					manifestRepo := friendlyModelRepoID(cfg, modelRoot, req.Repo)
+					prune = hfdownloader.RemoveEmptyModelRoot(r.Context(), admission, modelRoot, bound, manifestRepo, protected...)
+					logSelectedPruneWarnings("selected local GGUF deletion", prune.Warnings)
+				}
+			}
+			mutationRelease()
+		} else {
+			slog.Warn("selected local GGUF deletion: kept the model folder; a writer is active in it", "path", physicalRepo)
+		}
+	}
 	if len(cleanupErrors) > 0 {
 		result.OK = false
 		result.Errors = append(result.Errors, cleanupErrors...)
@@ -2617,7 +2849,7 @@ func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Reques
 	if len(cleanupErrors) > 0 {
 		result.Message = "Selected deletion was partial; identity-pin cleanup issues and any remaining entries are listed in errors"
 	} else {
-		result.Message = "Some selected entries could not be removed; other files and directories were left unchanged"
+		result.Message = "Some selected entries could not be removed; remaining entries were kept and only directories emptied by removed entries were pruned"
 	}
 	writeJSON(w, http.StatusMultiStatus, result)
 }

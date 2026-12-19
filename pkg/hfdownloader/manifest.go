@@ -789,18 +789,28 @@ func writeFileAtomic(path string, data []byte) error {
 	return os.Rename(stagingPath, path)
 }
 
+// ParseManifest decodes an HFDesk download manifest from its file content.
+func ParseManifest(data []byte) (*DownloadManifest, error) {
+	var manifest DownloadManifest
+	if err := yaml.Unmarshal(data, &manifest); err != nil {
+		return nil, err
+	}
+	return &manifest, nil
+}
+
+// ManifestBelongsToRepo reports whether m is the app-owned download manifest
+// of repoID. It is the one ownership rule for manifests read by this package,
+// shared by the repair path and the post-deletion prune.
+func ManifestBelongsToRepo(m *DownloadManifest, repoID string) bool {
+	return m != nil && repoID != "" && strings.EqualFold(m.Repo, repoID)
+}
+
 func ReadManifest(path string) (*DownloadManifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-
-	var manifest DownloadManifest
-	if err := yaml.Unmarshal(data, &manifest); err != nil {
-		return nil, err
-	}
-
-	return &manifest, nil
+	return ParseManifest(data)
 }
 
 // RecordDeletion tombstones name for the given snapshot versions so rebuild
