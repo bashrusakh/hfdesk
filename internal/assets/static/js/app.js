@@ -595,17 +595,26 @@ let repoHistoryIndex = -1;
 // server-normalized endpoint at startup. When neither has arrived yet, return
 // an empty string so callers can hide endpoint-dependent UI instead of
 // rendering a guessed default that may point at the wrong Hub.
+// normalizeHfEndpointURL canonicalizes a Hub endpoint for comparison: origin
+// plus path prefix, without a trailing slash. An empty preference means the
+// public Hub, which is the server's default.
+function normalizeHfEndpointURL(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return 'https://huggingface.co';
+  try {
+    const u = new URL(value);
+    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+  } catch (_) {
+    return value.replace(/\/+$/, '');
+  }
+}
+
 function configuredHfEndpointURL() {
   const configured = String(state.settings?.endpoint || '').trim();
   const health = String(state.serverEndpoint || '').trim();
   const raw = configured || health;
   if (!raw) return '';
-  try {
-    const u = new URL(raw);
-    return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
-  } catch (_) {
-    return raw.replace(/\/+$/, '');
-  }
+  return normalizeHfEndpointURL(raw);
 }
 
 // rememberSettingsEndpoint records the endpoint from a successful settings
@@ -5722,8 +5731,10 @@ async function loadRepositoryDetails(entry) {
     const retries = parseInt($('#retries')?.value);
     const ramGb = parseFloat($('#availableRamGb')?.value);
     // Search hints belong to the Hub endpoint that produced them: the same
-    // repository id can name a different model on another endpoint.
-    const previousEndpoint = String(state.settings?.endpoint || '').trim();
+    // repository id can name a different model on another endpoint. Compare
+    // effective URLs so a trailing-slash-only edit is not a change; an empty
+    // preference resolves to the public Hub default.
+    const previousEndpoint = configuredHfEndpointURL() || normalizeHfEndpointURL('');
 
     // Build the route map by merging the labeled fields onto the currently
     // loaded map. Keys not surfaced by the UI (e.g. "llm") survive a dashboard
@@ -5844,7 +5855,12 @@ async function loadRepositoryDetails(entry) {
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
-      if (String(body.endpoint || '').trim() !== previousEndpoint) searchPipelineTags.clear();
+      if (normalizeHfEndpointURL(body.endpoint) !== previousEndpoint) {
+        // Invalidate in-flight searches before clearing their endpoint-specific
+        // hints, so a completion from the old endpoint cannot repopulate them.
+        _modelsSearchEpoch++;
+        searchPipelineTags.clear();
+      }
       if (Object.prototype.hasOwnProperty.call(body, 'token')) {
         // Avoid retaining a raw replacement or replaying a clear if the
         // follow-up GET fails. The server remains the display source of truth.
@@ -7381,6 +7397,11 @@ async function loadRepositoryDetails(entry) {
   let _modelsInitialized = false;
   let _currentSelectedRow = null;
   let _syncModelsSearchClear = () => {};
+  // Every models search gets a sequence number and the endpoint generation it
+  // started in. A completion is current only when no newer search superseded it
+  // and the Hub endpoint did not change meanwhile.
+  let _modelsSearchSeq = 0;
+  let _modelsSearchEpoch = 0;
 
   function clearModelsSelection() {
     if (_currentSelectedRow) {
@@ -7524,21 +7545,30 @@ async function loadRepositoryDetails(entry) {
     if (isDs) params.set('datasets', 'true');
 
     // Results belong to the endpoint that served them: a completion arriving
-    // after the endpoint changed must neither render nor record route hints.
+    // after the endpoint changed must neither render nor record route hints,
+    // and a superseded completion must not hide a newer search's spinner. An
+    // endpoint still unknown at request time (cold start, before settings or
+    // health resolve) is not a change, so the initial list still renders.
+    const requestSeq = ++_modelsSearchSeq;
+    const requestEpoch = _modelsSearchEpoch;
     const requestEndpoint = configuredHfEndpointURL();
+    const completionIsCurrent = () =>
+      requestSeq === _modelsSearchSeq &&
+      requestEpoch === _modelsSearchEpoch &&
+      (!requestEndpoint || configuredHfEndpointURL() === requestEndpoint);
 
     if (spinner) spinner.style.display = '';
 
     try {
       const res  = await fetch('/api/search?' + params);
       const data = await res.json();
-      if (configuredHfEndpointURL() !== requestEndpoint) return;
+      if (!completionIsCurrent()) return;
       renderModelsResultList(data.results || [], q, isDs);
     } catch (e) {
-      if (configuredHfEndpointURL() !== requestEndpoint) return;
+      if (!completionIsCurrent()) return;
       list.innerHTML = `<div class="models-list-hint" style="color:var(--color-error)">Search error: ${escapeHtml(e.message)}</div>`;
     } finally {
-      if (spinner) spinner.style.display = 'none';
+      if (requestSeq === _modelsSearchSeq && spinner) spinner.style.display = 'none';
     }
   }
 
@@ -7975,10 +8005,11 @@ async function loadRepositoryDetails(entry) {
     initModal();
     loadAppVersion();
 
-    // Load initial data
+    // Load initial data. The models page (the default startup page) owns its
+    // own search load inside navigateTo, so searching here would dispatch a
+    // duplicate request whose response the sequence guard can never render.
     if (!isFilePreview()) {
       loadJobs();
-      loadModelsSearch();    // populate models list on startup
     }
     navigateTo(getInitialPage());
   }
