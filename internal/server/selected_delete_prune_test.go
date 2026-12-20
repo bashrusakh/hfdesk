@@ -556,3 +556,69 @@ func TestSelectedLocalDeletePruneRemovesOnlyOwnedManifest(t *testing.T) {
 		})
 	}
 }
+
+// A configured relative local root keeps its expected-identity guard: the
+// prune resolves candidates as absolute paths, so the caller's identity map
+// must be keyed in that same namespace.
+func TestSelectedLocalDeletePruneBindsRelativeModelRoot(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+	root := "local-root"
+	repoDir := filepath.Join(root, "owner", "model")
+	memberDir := filepath.Join(repoDir, "nested")
+	writeSelectionFile(t, memberDir, "model-Q4_K_M.gguf")
+	moved := filepath.Join(repoDir, "nested-moved")
+	s := newTestServerWithConfig(t, Config{CacheDir: filepath.Join(t.TempDir(), "cache"), LocalScanDirs: []string{root}})
+	body := selectedGroupRequest(t, s, "owner/model", root, "nested/model-Q4_K_M.gguf")
+	swapped := false
+	s.selectedDeleteHooks.removeEntry = func(parent *os.Root, name string) error {
+		if err := parent.Remove(name); err != nil {
+			return err
+		}
+		if !swapped {
+			swapped = true
+			requireReplacementFixtureOperation(t, os.Rename(memberDir, moved))
+			requireReplacementFixtureOperation(t, os.MkdirAll(memberDir, 0o755))
+		}
+		return nil
+	}
+	_ = cacheRequest(t, s, http.MethodDelete, "/api/cache-selection", string(body))
+	if !swapped {
+		t.Fatal("fixture never replaced the selected entry's parent")
+	}
+	if info, err := os.Lstat(memberDir); err != nil || !info.IsDir() {
+		t.Fatalf("replacement under the relative model root was pruned: info=%v err=%v", info, err)
+	}
+}
+
+// Every parent component captured by the pin containers carries its identity
+// into the prune: a nested directory replaced after the unlink is kept, not
+// only the removed entry's immediate parent.
+func TestSelectedLocalDeletePruneBindsNestedParentIdentities(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "owner", "model")
+	nested := filepath.Join(repoDir, "a", "b")
+	writeSelectionFile(t, nested, "model-Q4_K_M.gguf")
+	moved := filepath.Join(repoDir, "a-moved")
+	s := newTestServerWithConfig(t, Config{CacheDir: filepath.Join(t.TempDir(), "cache"), LocalScanDirs: []string{root}})
+	body := selectedGroupRequest(t, s, "owner/model", root, "a/b/model-Q4_K_M.gguf")
+	swapped := false
+	s.selectedDeleteHooks.removeEntry = func(parent *os.Root, name string) error {
+		if err := parent.Remove(name); err != nil {
+			return err
+		}
+		if !swapped {
+			swapped = true
+			requireReplacementFixtureOperation(t, os.Rename(filepath.Join(repoDir, "a"), moved))
+			requireReplacementFixtureOperation(t, os.MkdirAll(filepath.Join(repoDir, "a"), 0o755))
+		}
+		return nil
+	}
+	_ = cacheRequest(t, s, http.MethodDelete, "/api/cache-selection", string(body))
+	if !swapped {
+		t.Fatal("fixture never replaced the selected entry's nested parent")
+	}
+	if info, err := os.Lstat(filepath.Join(repoDir, "a")); err != nil || !info.IsDir() {
+		t.Fatalf("replaced intermediate parent was pruned: info=%v err=%v", info, err)
+	}
+}
