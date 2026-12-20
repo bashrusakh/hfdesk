@@ -160,7 +160,10 @@ class Handler(BaseHTTPRequestHandler):
         if head:
             self.payload_headers(start, end, total, ranged)
             return
-        probe = self.headers.get("X-HFDesk-Addressing-Probe") is not None
+        # Only the exact one-byte addressing probe is exempt from transfer
+        # accounting; a marked request for any other interval is payload.
+        probe = (self.headers.get("X-HFDesk-Addressing-Probe") is not None
+                 and ranged and start == 0 and end == 0)
         if not probe:
             released = fx.released()
             fx.record(self.path, self.headers.get("Range"), end - start + 1, released)

@@ -115,8 +115,8 @@ print(total)
 }
 
 # verify_resume_ranges proves from the fixture request log that the restarted
-# server asked only for bytes the durable record did not already authorize, and
-# that those requests cover exactly the missing bytes.
+# server asked for exactly the missing intervals of the durable record - no
+# byte below a committed prefix, no duplicate, no re-request of a done range.
 verify_resume_ranges() { # $1 = record copied before the restart, $2 = fixture log
     python3 - "$1" "$2" <<'PY'
 import json
@@ -135,14 +135,13 @@ for r in meta.get("ranges") or []:
         committed = want - 1
     ranges.append((r["start"], r["end"], committed))
 committed_total = sum(c for _, _, c in ranges)
-
-
-def floor(offset):
-    for start, end, committed in ranges:
-        if start <= offset <= end:
-            return start + committed
-    return 0
-
+expected = sorted(
+    (start + committed, end)
+    for start, end, committed in ranges
+    if committed < end - start + 1
+)
+if not expected:
+    sys.exit("the durable checkpoint covers the whole payload; the kill did not interrupt a transfer")
 
 line_re = re.compile(r"GET (\S+) range=(\S+) bytes=(\d+) released=(\d)")
 range_re = re.compile(r"^bytes=(\d+)-(\d*)$")
@@ -158,19 +157,12 @@ for line in open(sys.argv[2], encoding="utf-8"):
     end = int(span.group(2)) if span.group(2) else size - 1
     resumed.append((start, end))
 
-if not resumed:
-    sys.exit("the restarted server requested no payload range")
-requested = 0
-for start, end in resumed:
-    requested += end - start + 1
-    if start < floor(start):
-        sys.exit("after the restart the server requested bytes %d-%d below the durable offset %d"
-                 % (start, end, floor(start)))
-missing = size - committed_total
-if requested != missing:
-    sys.exit("the restarted server requested %d payload bytes, want only the %d missing bytes (durable checkpoint %d)"
-             % (requested, missing, committed_total))
-print("resumed requests=%d bytes=%d (durable checkpoint %d)" % (len(resumed), requested, committed_total))
+resumed.sort()
+if resumed != expected:
+    sys.exit("after the restart the server requested %r, want exactly the missing intervals %r (durable checkpoint %d)"
+             % (resumed, expected, committed_total))
+print("resumed requests=%d bytes=%d (durable checkpoint %d), exactly the missing intervals"
+      % (len(resumed), sum(end - start + 1 for start, end in resumed), committed_total))
 PY
 }
 

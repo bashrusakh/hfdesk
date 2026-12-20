@@ -420,8 +420,16 @@ jobs:
       # The command layer is platform independent, so it is exercised on
       # Windows too: a check of the command line that only holds on Unix
       # would otherwise stay unnoticed until a Windows installation.
+      # The package run includes the process-kill resume scenario, so require
+      # its PASS line: requireHost's t.Skipf would otherwise exit 0 and
+      # silently drop it. This job's race-detector policy is unchanged.
       - name: Test command layer
-        run: go test ./cmd/hfdesk -count=1 -v
+        shell: bash
+        run: |
+          set -euo pipefail
+          log=$(mktemp "${TMPDIR:-/tmp}/hfdesk-cmd-test.XXXXXX")
+          go test ./cmd/hfdesk -count=1 -v | tee "$log"
+          grep -Eq '^--- PASS: TestProcessKillResumesDownloadAfterServerRestart( |$)' "$log"
 
   # The launchd manager and the property list rendering are darwin-only code,
   # so they need a macOS runner. The run executes the plist validation
@@ -470,8 +478,15 @@ jobs:
       # The command layer is platform independent, so it is exercised on
       # macOS too: a check of the command line that only holds on another
       # platform would otherwise stay unnoticed until a macOS installation.
+      # The package run includes the process-kill resume scenario, so require
+      # its PASS line: requireHost's t.Skipf would otherwise exit 0 and
+      # silently drop it. This job's race-detector policy is unchanged.
       - name: Test command layer
-        run: go test ./cmd/hfdesk -count=1 -v
+        run: |
+          set -euo pipefail
+          log=$(mktemp "${TMPDIR:-/tmp}/hfdesk-cmd-test.XXXXXX")
+          go test ./cmd/hfdesk -count=1 -v | tee "$log"
+          grep -Eq '^--- PASS: TestProcessKillResumesDownloadAfterServerRestart( |$)' "$log"
 
   beta-rpm:
     needs: changes
