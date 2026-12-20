@@ -417,9 +417,16 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
     ['model-00002-of-00002.gguf', 'commit-a'],
     ['model-00002-of-00002.gguf', 'commit-b']
   ]);
-  assert(modalHTML.includes('shared payloads were retained'));
-  assert(modalHTML.includes('Shared weight payloads retained because other saved entries still reference them'));
-  assert(modalHTML.includes('shared-blob-abc123') && modalHTML.includes('No freed-space amount is implied'));
+  assert(modalHTML.includes('Q4_K_M removed'), 'the retained-payload outcome keeps the compact artifact heading');
+  const retainedOutcome = nodes.get('#cacheSelectionSection').html || '';
+  assert(retainedOutcome.includes('4 entries removed · 1 shared payload kept · HF cache'), 'the meta line counts entries, not files, and names the location source');
+  assert(retainedOutcome.includes('class="cache-selection-outcome-details"') && retainedOutcome.includes('<summary>Details</summary>'), 'reference detail sits in a native disclosure titled Details');
+  assert(!retainedOutcome.includes('cache-selection-outcome-details" open'), 'the details disclosure starts closed');
+  assert(!retainedOutcome.includes('role="status"'), 'the notice is not a nested second live region');
+  assert(retainedOutcome.includes('<dt>Repository</dt><dd>org/model</dd>'), 'details name the repository');
+  assert(retainedOutcome.includes('<dt>Location</dt><dd>HF cache · <code>/cache/hub/org--model</code></dd>'), 'details pair the source with the full location path');
+  assert(retainedOutcome.includes('Shared payloads kept') && retainedOutcome.includes('shared-blob-abc123'), 'details list the kept shared payloads');
+  assert(!retainedOutcome.includes('No freed-space amount is implied'), 'the notice no longer adds the freed-space disclaimer');
 
   // A companion in the HF cache names its role for the versioned case too.
   await window.test.showCacheDetails('org/model', 'model', 'loc-2');
@@ -738,8 +745,9 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert.deepEqual(companionBody.members.map(member => member.path), ['mmproj-F32.gguf']);
   assert.equal(companionBody.members[0].versions.length, 0);
   assert(!companionBody.members.some(member => member.path !== 'mmproj-F32.gguf'), 'only the companion member is sent');
-  assert(modalHTML.includes('Selected vision encoder removed.'), 'the companion success outcome names the vision encoder');
-  assert(!modalHTML.includes('Selected GGUF group removed.'), 'the generic gguf outcome heading is not used for a companion');
+  assert(modalHTML.includes('<h4>Vision encoder removed</h4>'), 'the companion success outcome names the vision encoder');
+  assert(!modalHTML.includes('<h4>Q4_K_M removed</h4>'), 'the quantization outcome heading is not used for a companion');
+  assert(modalHTML.includes('1 entry removed · Local'), 'the companion meta counts one removed entry');
 
   // A cancelled companion confirmation stays read-only: the guarded cancel
   // path must not be rejected by the role-dependent title.
@@ -768,8 +776,10 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   pendingDelete = null;
   await pendingLLM;
   assert.equal(deletedBodies.length, beforeLLM + 1, 'the guarded llm confirmation still sends the DELETE');
-  assert(modalHTML.includes('Selected GGUF group removed.'), 'the llm success outcome heading is unchanged');
-  assert(!modalHTML.includes('Selected vision encoder removed.'), 'the companion outcome heading is not used for an llm group');
+  assert(modalHTML.includes('<h4>Q4_K_M removed</h4>'), 'the llm success outcome heading is unchanged');
+  assert(!modalHTML.includes('<h4>Vision encoder removed</h4>'), 'the companion outcome heading is not used for an llm group');
+  assert(modalHTML.includes('25 entries removed · Local'), 'the meta counts every removed entry');
+  assert(!modalHTML.includes('Shared payloads kept'), 'a notice without retained payloads omits that section');
 
   // Link-only local member metadata survives confirmation into the exact request.
   await openLocalDetails();
@@ -779,7 +789,8 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert.equal(linkOnlyBody.path, 'model.gguf');
   assert.equal(linkOnlyBody.linkOnly, true);
   assert.equal(linkOnlyBody.message, 'Only this link; weights remain');
-  assert(modalHTML.includes('link-only entry; weight target remains') && modalHTML.includes('Links removed; weight targets remain'));
+  assert(modalHTML.includes('1 link removed · weight files remain') && modalHTML.includes('Links removed / weight targets remain'), 'a link-only outcome names the removed link and the surviving weight files');
+  assert(modalHTML.includes('<h4>Group removed</h4>'), 'a group without a quantization falls back to the generic heading');
 
   // Successful DELETE sends only the fresh group selection, then refreshes both
   // cache list and exact location while retaining other groups/locations.
@@ -800,11 +811,19 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(calls.some(call => call.path === '/api/cache-selection' && call.method === 'DELETE'));
   assert(!calls.some(call => call.method === 'DELETE' && call.path !== '/api/cache-selection'), 'group action never falls back to whole-repository DELETE');
   assert(calls.some(call => call.path === '/api/cache'), 'Cache cards refresh after operation');
-  assert(modalHTML.includes('Selected GGUF group removed'));
+  assert(modalHTML.includes('<h4>Q4_K_M removed</h4>'));
   assert(!modalHTML.includes('title="same-q-family-a"'), 'successful group is not left presented as present');
   assert(modalHTML.includes('same Q4 family family-b') && modalHTML.includes('/cache/hub/org--model'), 'other groups and locations remain visible');
   assert.equal(nodes.get('#cacheContentsScroll').scrollTop, 240, 'variant deletion restores the contents scroll position');
   assert(nodes.get('#cacheContentsHeading').focused, 'a removed row returns focus to the contents heading');
+  // The notice belongs to the location that produced it: choosing another
+  // location clears it instead of showing it above unrelated groups.
+  assert(nodes.get('#cacheSelectionSection').html.includes('cache-selection-outcome'), 'the success notice is visible after deletion');
+  const noticeLocationSelect = nodes.get('#cacheSelectionLocation');
+  noticeLocationSelect.value = '1';
+  await noticeLocationSelect.listeners.change();
+  assert(!nodes.get('#cacheSelectionSection').html.includes('cache-selection-outcome'), 'switching locations clears the previous deletion notice');
+  assert(nodes.get('#cacheSelectionSection').html.includes('/cache/hub/org--model'), 'the switched location renders its own groups');
 
   // HTTP 207 is successful at the transport level but must render a partial
   // result from the JSON ok:false payload without hiding remaining members.
@@ -812,9 +831,10 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   deleteMode = 'partial';
   sequence = await startGroupConfirmation(0);
   await confirmButton(sequence).click();
-  assert(modalHTML.includes('Partial result while removing the selected GGUF group'));
+  assert(modalHTML.includes('<h4>Q4_K_M partly removed</h4>'));
+  assert(modalHTML.includes('1 of 25 entries removed · 24 remaining · 1 error'), 'the partial meta counts entries and singularizes one error');
   assert(calls.some(call => call.method === 'DELETE' && call.status === 207), 'fixture models HTTP 207 while response.ok remains true');
-  assert(modalHTML.includes('Removed:') && modalHTML.includes('Remaining:') && modalHTML.includes('Fixture unlink failed'));
+  assert(modalHTML.includes('Removed paths') && modalHTML.includes('Remaining') && modalHTML.includes('Fixture unlink failed'));
   assert(modalHTML.includes('family/file-24.gguf'), 'remaining long member list is visible after partial result');
   deleteMode = 'success';
 
@@ -825,7 +845,8 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   sequence = await startGroupConfirmation(0);
   await confirmButton(sequence).click();
   assert.equal(deletedBodies.length, beforeConflict + 1, 'conflict is not automatically retried');
-  assert(modalHTML.includes('was not confirmed as removed') && modalHTML.includes('Selected GGUF is busy'));
+  assert(modalHTML.includes('<h4>Q4_K_M not confirmed removed</h4>') && modalHTML.includes('Selected GGUF is busy'));
+  assert(modalHTML.includes('No fallback deletion was attempted; the current selection was refreshed.'), 'the error details keep the recovery note');
   assert(modalHTML.includes('/scan/one'), 'conflict keeps the selected location in context');
   assert(deleteControl(0).focused, 'a kept row receives focus after a refused delete');
   deleteMode = 'success';
@@ -842,7 +863,7 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(!modalHTML.includes('HF deletion was partial'), 'a refusal is not presented as a partial deletion');
   assert(modalHTML.includes('retained friendly name depends on a selected snapshot entry'));
   assert(modalHTML.includes('&lt;img src=x onerror=alert(1)&gt;') && !modalHTML.includes('<img src=x'), 'refusal details are escaped');
-  assert(modalHTML.includes('no fallback deletion was attempted'));
+  assert(modalHTML.includes('No fallback deletion was attempted'));
   assert(calls.some(call => call.method === 'DELETE' && call.path === '/api/cache-selection'));
   assert(!calls.some(call => call.method === 'DELETE' && call.path !== '/api/cache-selection'));
   deleteMode = 'success';
@@ -871,7 +892,8 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   sequence = await startGroupConfirmation(0);
   assert(modalHTML.includes('weight file remains'));
   await confirmButton(sequence).click();
-  assert(modalHTML.includes('Selected GGUF group removed'));
+  assert(modalHTML.includes('<h4>Group removed</h4>'));
+  assert(modalHTML.includes('1 link removed · weight files remain'));
   assert(modalHTML.includes('/scan/one'), 'result retains the location from which the link was removed');
   assert(modalHTML.includes('no other location was selected automatically'));
   assert.equal(nodes.get('#cacheSelectionLocation').value, '-1');

@@ -4812,6 +4812,9 @@ async function loadRepositoryDetails(entry) {
       context.selectedLocationID = nextLocation.id;
       select.disabled = true;
       updateCacheDangerHost(context, nextLocation);
+      // A deletion outcome describes the location that produced it. Switching
+      // locations drops it so it cannot sit above another location's groups.
+      const carriedOutcome = nextLocation.id === selectedLocationID ? outcomeHTML : '';
       const liveSection = $('#cacheSelectionSection');
       if (liveSection) {
         liveSection.setAttribute('aria-busy', 'true');
@@ -4823,7 +4826,7 @@ async function loadRepositoryDetails(entry) {
         if (!cacheDetailsContextIsCurrent(context)) return;
         const freshLocation = updated.locations?.find(item => item.id === nextLocation.id);
         const refreshed = { ...selection, locations: locations.map(item => item.id === nextLocation.id && freshLocation ? freshLocation : item) };
-        renderCacheSelection(refreshed, nextLocation.id, context, outcomeHTML, { focusHeading: true });
+        renderCacheSelection(refreshed, nextLocation.id, context, carriedOutcome, { focusHeading: true });
       } catch (error) {
         if (!cacheDetailsContextIsCurrent(context)) return;
         const warning = $('#cacheSelectionSection');
@@ -4966,42 +4969,65 @@ async function loadRepositoryDetails(entry) {
     });
   }
 
-  // Outcome headings name the artifact role of the selected group. The LLM
-  // wording is unchanged.
-  const cacheDeleteOutcomeHeadings = {
-    llm: {
-      retained: 'Selected GGUF group entries removed; shared payloads were retained.',
-      success: 'Selected GGUF group removed.',
-      partial: 'Partial result while removing the selected GGUF group.',
-      error: 'The selected GGUF group was not confirmed as removed.'
-    },
-    vision_encoder: {
-      retained: 'Selected vision encoder entries removed; shared payloads were retained.',
-      success: 'Selected vision encoder removed.',
-      partial: 'Partial result while removing the selected vision encoder.',
-      error: 'The selected vision encoder was not confirmed as removed.'
-    }
-  };
-
+  // The outcome notice is one compact summary plus closed reference details.
+  // The section around it is the polite live region, so the notice itself must
+  // not be a second status region: only the visible summary is announced, and
+  // the closed details stay out of that announcement.
   function selectedCacheDeleteOutcomeHTML(outcome, context) {
     const retainedPayloads = outcome.retainedPayloads || [];
-    const headings = context.group.kind === 'vision_encoder'
-      ? cacheDeleteOutcomeHeadings.vision_encoder
-      : cacheDeleteOutcomeHeadings.llm;
-    const title = outcome.kind === 'success' && retainedPayloads.length
-      ? headings.retained
-      : outcome.kind === 'success' ? headings.success
-      : outcome.kind === 'partial' ? headings.partial
-        : headings.error;
-    return `<div class="cache-selection-outcome ${outcome.kind === 'success' ? '' : 'cache-selection-warning'}" role="status">
-      <h4>${title}</h4>
-      <p>Repository ${escapeHtml(context.repo)} — ${escapeHtml(context.location.source)} location <code>${escapeHtml(context.location.path)}</code> — group ${escapeHtml(context.group.label)}.</p>
-      ${outcome.message ? `<p>${escapeHtml(outcome.message)}</p>` : ''}
-      ${outcome.removed?.length ? `<p>${context.group.hasSavedVersions ? 'Removed snapshot/link entries:' : 'Removed:'}</p><ul>${outcome.removed.map(path => `<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>` : ''}
-      ${outcome.remaining?.length ? `<p>Remaining:</p><ul>${outcome.remaining.map(path => `<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>` : ''}
-      ${outcome.errors?.length ? `<p>Errors:</p><ul>${outcome.errors.map(error => `<li>${escapeHtml(error)}</li>`).join('')}</ul>` : ''}
-      ${outcome.linkOnlyEntries?.length ? `<p>Links removed; weight targets remain:</p><ul>${outcome.linkOnlyEntries.map(path => `<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>` : ''}
-      ${retainedPayloads.length ? `<p>Shared weight payloads retained because other saved entries still reference them. No freed-space amount is implied.</p><ul>${retainedPayloads.map(path => `<li><code>${escapeHtml(path)}</code></li>`).join('')}</ul>` : ''}
+    const removed = outcome.removed || [];
+    const remaining = outcome.remaining || [];
+    const errors = outcome.errors || [];
+    const linkOnlyEntries = outcome.linkOnlyEntries || [];
+    // Link-only removals get their own section so the same path is not listed
+    // twice in the reference details.
+    const removedPaths = removed.filter(entry => !linkOnlyEntries.includes(entry));
+    const isVision = context.group.kind === 'vision_encoder';
+    const artifact = isVision ? 'Vision encoder' : (context.group.quant || 'Group');
+    const outcomeLabel = outcome.kind === 'success' ? 'removed'
+      : outcome.kind === 'partial' ? 'partly removed'
+        : 'not confirmed removed';
+    const countLabel = (count, singular, plural = `${singular}s`) => `${count} ${count === 1 ? singular : plural}`;
+    let meta;
+    if (outcome.kind === 'error') {
+      meta = outcome.reason || outcome.message || 'The deletion request failed.';
+    } else if (outcome.kind === 'partial') {
+      // removed/remaining count entries, not files: one member can span a
+      // snapshot entry, a friendly link and a blob.
+      const accounted = removed.length + remaining.length;
+      const parts = [`${removed.length} of ${accounted} ${accounted === 1 ? 'entry' : 'entries'} removed`];
+      if (remaining.length) parts.push(`${remaining.length} remaining`);
+      if (errors.length) parts.push(countLabel(errors.length, 'error'));
+      meta = parts.join(' · ');
+    } else if (linkOnlyEntries.length) {
+      meta = `${countLabel(linkOnlyEntries.length, 'link')} removed · weight files remain`;
+    } else {
+      const parts = [`${countLabel(removed.length, 'entry', 'entries')} removed`];
+      if (retainedPayloads.length) parts.push(`${countLabel(retainedPayloads.length, 'shared payload')} kept`);
+      parts.push(context.location.source);
+      meta = parts.join(' · ');
+    }
+    const listSection = (title, items, render = item => `<li><code>${escapeHtml(item)}</code></li>`) => items.length
+      ? `<p class="cache-selection-outcome-section">${title}</p><ul>${items.map(render).join('')}</ul>`
+      : '';
+    const groupLabel = context.group.displayLabel || context.group.label || '';
+    return `<div class="cache-selection-outcome cache-selection-outcome-${outcome.kind}">
+      <h4>${escapeHtml(`${artifact} ${outcomeLabel}`)}</h4>
+      <p class="cache-selection-outcome-meta">${escapeHtml(meta)}</p>
+      <details class="cache-selection-outcome-details">
+        <summary>Details</summary>
+        <dl class="cache-selection-outcome-facts">
+          <dt>Repository</dt><dd>${escapeHtml(context.repo)}</dd>
+          <dt>Location</dt><dd>${escapeHtml(context.location.source)} · <code>${escapeHtml(context.location.path)}</code></dd>
+          <dt>Group</dt><dd>${escapeHtml(groupLabel)}</dd>
+        </dl>
+        ${listSection('Removed paths', removedPaths)}
+        ${listSection('Remaining', remaining)}
+        ${listSection('Errors', errors, error => `<li>${escapeHtml(error)}</li>`)}
+        ${listSection('Links removed / weight targets remain', linkOnlyEntries)}
+        ${listSection('Shared payloads kept', retainedPayloads)}
+        ${outcome.kind === 'error' && outcome.message ? `<p class="cache-selection-outcome-note">${escapeHtml(outcome.message)}</p>` : ''}
+      </details>
     </div>`;
   }
 
@@ -5033,7 +5059,8 @@ async function loadRepositoryDetails(entry) {
         : error.message;
       outcome = {
         kind: 'error',
-        message: `Could not confirm deletion for ${context.group.label} in ${context.location.path}: ${reason}. Refreshing current selection; no fallback deletion was attempted.`
+        reason: reason || 'The deletion request failed.',
+        message: 'No fallback deletion was attempted; the current selection was refreshed.'
       };
     }
 
