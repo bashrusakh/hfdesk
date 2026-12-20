@@ -188,6 +188,8 @@ const context = {
   },
   localStorage: { getItem() { return null; }, setItem() {} },
   URLSearchParams,
+  // A constructor stub: init() opens a socket, and the harness has no server.
+  WebSocket: function(url) { this.url = String(url); },
   CSS: { escape: s => s },
   fetch: async (path, options) => {
     // The /api/settings mock records request bodies for assertions and echoes
@@ -220,18 +222,24 @@ const context = {
 };
 let source = fs.readFileSync('../assets/static/js/app.js', 'utf8');
 source = source.replace('  // Start\n', `
+  // init() selects a page through navigateTo; keep the real navigation while
+  // recording that choice, so the startup search count stays observable.
+  const realNavigateTo = navigateTo;
   window.test = {
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
     searchPipelineTags, renderModelsResultList, loadModelsSearch,
-    loadSettings, saveSettings, resetSettings,
+    loadSettings, saveSettings, resetSettings, init,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
     createJobCard, updateJobCard
   };
   showToast = (message, type) => window.messages.push({message, type});
-  navigateTo = () => {};
+  navigateTo = (page) => {
+    window.navigatedTo = page;
+    if (page === 'models') realNavigateTo(page);
+  };
   // Start\n`);
 window.messages = messages;
 vm.runInNewContext(source, context);
@@ -741,5 +749,18 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   resolveOtherEndpoint({results: [{id: 'fixture/other', pipelineTag: 'text-to-speech'}]});
   await otherEndpointSearch;
   assert.equal(ui.searchPipelineTags.size, 0, 'a genuinely different endpoint must clear the hints');
+  // Startup dispatches exactly one /api/search: init() navigates to the models
+  // page and that navigation owns the search, with no direct duplicate. The
+  // navigation stub runs the real models-page load, so this exercises the same
+  // path a browser takes.
+  nodes.set('#modalBackdrop', makeNode());
+  window.location = { protocol: 'http:', host: 'localhost', search: '', hash: '' };
+  nodes.set('#modelsResultList', makeNode());
+  searchResponses.push({results: []});
+  calls.length = 0;
+  ui.init();
+  assert.equal(window.navigatedTo, 'models', 'startup navigates to the default models page');
+  assert.equal(calls.filter(c => c.path.startsWith('/api/search')).length, 1,
+    'startup must dispatch exactly one models search');
   console.log(`PASS: ${sequence} download/guard cases against real server; four LLM types, Audio, dataset, explicit/default/chosen destinations`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

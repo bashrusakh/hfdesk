@@ -8005,10 +8005,11 @@ async function loadRepositoryDetails(entry) {
     initModal();
     loadAppVersion();
 
-    // Load initial data
+    // Load initial data. The models page (the default startup page) owns its
+    // own search load inside navigateTo, so searching here would dispatch a
+    // duplicate request whose response the sequence guard can never render.
     if (!isFilePreview()) {
       loadJobs();
-      loadModelsSearch();    // populate models list on startup
     }
     navigateTo(getInitialPage());
   }
