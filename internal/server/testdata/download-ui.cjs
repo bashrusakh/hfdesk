@@ -9,6 +9,7 @@ const messages = [];
 // Queued /api/search responses: a test can control what a search returns (and
 // change the endpoint before the async completion runs) without a real Hub.
 const searchResponses = [];
+let settingsEndpoint = '';
 let lowDestination = false;
 let sequence = 0;
 const window = {};
@@ -187,13 +188,20 @@ const context = {
   },
   localStorage: { getItem() { return null; }, setItem() {} },
   URLSearchParams,
+  // A constructor stub: init() opens a socket, and the harness has no server.
+  WebSocket: function(url) { this.url = String(url); },
   CSS: { escape: s => s },
   fetch: async (path, options) => {
-    // Settings preservation is a request-body check only; do not persist test
-    // configuration or change the server's scheduler/destination fixtures.
+    // The /api/settings mock records request bodies for assertions and echoes
+    // the saved endpoint on later GETs; the rest of the test configuration is
+    // not persisted, and the server's scheduler/destination fixtures are not
+    // changed.
     if (path === '/api/settings') {
-      calls.push({ path, body: options?.body ? JSON.parse(options.body) : null });
-      return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}, proxyRevision: 'test:0'}) };
+      const body = options?.body ? JSON.parse(options.body) : null;
+      calls.push({ path, body });
+      // Echo the saved endpoint on the next GET like the real handler does.
+      if (body && Object.prototype.hasOwnProperty.call(body, 'endpoint')) settingsEndpoint = body.endpoint;
+      return { ok: true, json: async () => ({downloadRoutes: fixture.routes || {}, proxyRevision: 'test:0', endpoint: settingsEndpoint}) };
     }
     if (path.startsWith('/api/search?') && searchResponses.length) {
       calls.push({ path });
@@ -214,18 +222,24 @@ const context = {
 };
 let source = fs.readFileSync('../assets/static/js/app.js', 'utf8');
 source = source.replace('  // Start\n', `
+  // init() selects a page through navigateTo; keep the real navigation while
+  // recording that choice, so the startup search count stays observable.
+  const realNavigateTo = navigateTo;
   window.test = {
     state, getConfiguredRouteOptions, routeKeyForAnalysis, renderRouteSelect,
     routeSelectValue, renderSelectableItems, renderFilesTab,
     resetFileTree, fileTreeToggleFile, startDownload,
     searchPipelineTags, renderModelsResultList, loadModelsSearch,
-    loadSettings, saveSettings, resetSettings,
+    loadSettings, saveSettings, resetSettings, init,
     setAnalysis(value) { currentAnalysis = value; },
     setAdvancedOptions(value) { advancedOptions = value; },
     createJobCard, updateJobCard
   };
   showToast = (message, type) => window.messages.push({message, type});
-  navigateTo = () => {};
+  navigateTo = (page) => {
+    window.navigatedTo = page;
+    if (page === 'models') realNavigateTo(page);
+  };
   // Start\n`);
 window.messages = messages;
 vm.runInNewContext(source, context);
@@ -592,6 +606,53 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
     assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'transformers'}), 'audio',
       'a speech model opened from search must select the configured Audio destination');
   }
+  // Cold start: the initial search can start before settings or health have
+  // resolved the endpoint. Learning it while the request is in flight is not an
+  // endpoint change, so the completion still renders and records its hints.
+  const coldList = makeNode();
+  coldList.innerHTML = 'sentinel';
+  nodes.set('#modelsResultList', coldList);
+  ui.searchPipelineTags.clear();
+  delete ui.state.settings.endpoint;
+  ui.state.serverEndpoint = '';
+  searchResponses.push({results: [{id: 'fixture/cold', pipelineTag: 'text-to-speech'}]});
+  const coldSearch = ui.loadModelsSearch();
+  ui.state.settings.endpoint = 'https://huggingface.co';
+  await coldSearch;
+  assert.notEqual(coldList.innerHTML, 'sentinel', 'a cold-start search must render once the endpoint resolves');
+  assert(ui.searchPipelineTags.has('fixture/cold'), 'a cold-start search must record its hints');
+  delete ui.state.settings.endpoint;
+  // A superseded completion must not hide the spinner of a newer in-flight
+  // search: only the latest request owns it.
+  const spinner = makeNode();
+  nodes.set('#modelsSpinner', spinner);
+  let resolveOlder;
+  let resolveNewer;
+  searchResponses.push(new Promise(resolve => { resolveOlder = resolve; }));
+  searchResponses.push(new Promise(resolve => { resolveNewer = resolve; }));
+  const olderSearch = ui.loadModelsSearch();
+  const newerSearch = ui.loadModelsSearch();
+  assert.equal(spinner.style.display, '', 'both searches show the spinner');
+  resolveOlder({results: []});
+  await olderSearch;
+  assert.equal(spinner.style.display, '', 'the older completion must not hide the newer spinner');
+  resolveNewer({results: []});
+  await newerSearch;
+  assert.equal(spinner.style.display, 'none', 'the newest completion hides the spinner');
+  // A superseded search that fails must not overwrite a newer rendered list.
+  const errorList = makeNode();
+  nodes.set('#modelsResultList', errorList);
+  let rejectStale;
+  searchResponses.push(new Promise((_, reject) => { rejectStale = reject; }));
+  searchResponses.push({results: [{id: 'fixture/fresh', pipelineTag: 'text-to-speech'}]});
+  const failingSearch = ui.loadModelsSearch();
+  const freshSearch = ui.loadModelsSearch();
+  await freshSearch;
+  const freshHTML = errorList.innerHTML;
+  assert(freshHTML.includes('fixture/fresh'), 'the newer search renders its list');
+  rejectStale(new Error('stale search failed'));
+  await failingSearch;
+  assert.equal(errorList.innerHTML, freshHTML, 'a superseded search error must not overwrite the newer list');
   // A search completion arriving after the endpoint changed is stale: it must
   // neither render its results nor repopulate the route hints the endpoint
   // change cleared. A completion on the same endpoint keeps both behaviors.
@@ -635,5 +696,71 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   nodes.get('#endpoint').value = 'https://mirror.example';
   await ui.saveSettings();
   assert(ui.searchPipelineTags.has('fixture/asr'), 'an unchanged non-empty endpoint must keep the search hints');
+  // A search that was already in flight when the endpoint was saved must not
+  // restore the hints that save cleared, even when a settings reload later
+  // leaves the endpoint value equal to the one the search started on.
+  ui.searchPipelineTags.clear();
+  ui.state.settings.endpoint = 'https://huggingface.co';
+  let resolveSavedSearch;
+  searchResponses.push(new Promise(resolve => { resolveSavedSearch = resolve; }));
+  const savedSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://mirror.example';
+  await ui.saveSettings();
+  resolveSavedSearch({results: [{id: 'fixture/saved', pipelineTag: 'text-to-speech'}]});
+  await savedSearch;
+  assert(!ui.searchPipelineTags.has('fixture/saved'),
+    'a search from before a saved endpoint change must not restore hints');
+  // Realistic interleaving: a search can start before the endpoint is known.
+  // A save that changes the endpoint must still invalidate it, so the
+  // completion cannot restore the hints that save cleared.
+  ui.searchPipelineTags.clear();
+  delete ui.state.settings.endpoint;
+  ui.state.serverEndpoint = '';
+  let resolveUnknownEndpoint;
+  searchResponses.push(new Promise(resolve => { resolveUnknownEndpoint = resolve; }));
+  const unknownSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://hub-c.example';
+  await ui.saveSettings();
+  resolveUnknownEndpoint({results: [{id: 'fixture/late', pipelineTag: 'text-to-speech'}]});
+  await unknownSearch;
+  assert(!ui.searchPipelineTags.has('fixture/late'),
+    'a search started before the endpoint was known must not restore hints after a save');
+  // A trailing-slash-only edit is the same endpoint: it must keep the hints
+  // and must not invalidate a search already in flight.
+  ui.state.settings.endpoint = 'https://hub.example';
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  let resolveSameEndpoint;
+  searchResponses.push(new Promise(resolve => { resolveSameEndpoint = resolve; }));
+  const sameEndpointSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://hub.example/';
+  await ui.saveSettings();
+  resolveSameEndpoint({results: [{id: 'fixture/same', pipelineTag: 'text-to-speech'}]});
+  await sameEndpointSearch;
+  assert(ui.searchPipelineTags.has('fixture/asr'), 'a trailing-slash-only save must keep the search hints');
+  assert(ui.searchPipelineTags.has('fixture/same'), 'a trailing-slash-only save must not invalidate a pending search');
+  // A genuinely different endpoint still clears the hints and discards the
+  // search that was in flight.
+  ui.searchPipelineTags.set('fixture/asr', 'automatic-speech-recognition');
+  let resolveOtherEndpoint;
+  searchResponses.push(new Promise(resolve => { resolveOtherEndpoint = resolve; }));
+  const otherEndpointSearch = ui.loadModelsSearch();
+  nodes.get('#endpoint').value = 'https://other.example';
+  await ui.saveSettings();
+  resolveOtherEndpoint({results: [{id: 'fixture/other', pipelineTag: 'text-to-speech'}]});
+  await otherEndpointSearch;
+  assert.equal(ui.searchPipelineTags.size, 0, 'a genuinely different endpoint must clear the hints');
+  // Startup dispatches exactly one /api/search: init() navigates to the models
+  // page and that navigation owns the search, with no direct duplicate. The
+  // navigation stub runs the real models-page load, so this exercises the same
+  // path a browser takes.
+  nodes.set('#modalBackdrop', makeNode());
+  window.location = { protocol: 'http:', host: 'localhost', search: '', hash: '' };
+  nodes.set('#modelsResultList', makeNode());
+  searchResponses.push({results: []});
+  calls.length = 0;
+  ui.init();
+  assert.equal(window.navigatedTo, 'models', 'startup navigates to the default models page');
+  assert.equal(calls.filter(c => c.path.startsWith('/api/search')).length, 1,
+    'startup must dispatch exactly one models search');
   console.log(`PASS: ${sequence} download/guard cases against real server; four LLM types, Audio, dataset, explicit/default/chosen destinations`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
