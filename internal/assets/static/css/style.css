@@ -2491,7 +2491,9 @@ a {
 }
 
 /* Deletion outcome notice. It is a top-level box in the scroll area, so it
-   owns its tint and border instead of reusing the inline warning colour. */
+   owns its tint and border instead of reusing the inline warning colour. The
+   visible part stays a compact heading plus one meta line; the reference
+   detail lives in a closed disclosure. */
 .cache-selection-outcome {
   --cache-outcome-color: var(--color-text-secondary);
   min-width: 0;
@@ -2512,23 +2514,63 @@ a {
 .cache-selection-outcome-error { --cache-outcome-color: var(--color-error); }
 
 .cache-selection-outcome h4 {
-  margin: 0 0 6px;
+  margin: 0;
   color: var(--cache-outcome-color);
   font-size: 13px;
   font-weight: 600;
 }
 
-.cache-selection-outcome p {
-  margin: 0 0 6px;
+.cache-selection-outcome-meta {
+  margin: 2px 0 0;
+  color: var(--color-text-secondary);
 }
 
-.cache-selection-outcome p:last-child,
-.cache-selection-outcome ul:last-child {
-  margin-bottom: 0;
+.cache-selection-outcome-details {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--cache-outcome-color) 25%, var(--color-border));
+}
+
+.cache-selection-outcome-details > summary {
+  cursor: pointer;
+  border-radius: 4px;
+  color: var(--color-primary);
+  font-weight: 500;
+}
+
+.cache-selection-outcome-details > summary:hover {
+  text-decoration: underline;
+}
+
+.cache-selection-outcome-details > summary:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.cache-selection-outcome-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 10px;
+  margin: 8px 0 0;
+}
+
+.cache-selection-outcome-facts dt {
+  color: var(--color-text-secondary);
+}
+
+.cache-selection-outcome-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.cache-selection-outcome-section {
+  margin: 8px 0 2px;
+  color: var(--color-text-secondary);
+  font-weight: 600;
 }
 
 .cache-selection-outcome ul {
-  margin: 0 0 6px;
+  margin: 0;
   padding-left: 18px;
 }
 
@@ -2540,6 +2582,11 @@ a {
   font-family: var(--font-mono);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.cache-selection-outcome-note {
+  margin: 8px 0 0;
+  color: var(--color-text-secondary);
 }
 
 .cache-selection-readonly {

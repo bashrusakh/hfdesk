@@ -11,7 +11,7 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Fixed
 
-- The Repository Details notice after deleting a GGUF group renders as a status box with success, partial and error colors, readable heading and list spacing, and wrapping for long repository, location and file paths instead of overflowing the panel (#281).
+- The Repository Details notice after deleting a GGUF group is a compact summary: a heading naming the artifact and outcome, one line of honest entry counts with the location source or the exception that matters, and all reference detail (repository, location, group, removed and remaining paths, errors, link and shared-payload notes) in a closed native disclosure. The notice is cleared when the user switches locations, so it never describes a deletion above another location's groups (#281).
 - Deleting the last GGUF of a model through per-file/selected deletion now also removes the empty directories of the removed entries up to the friendly-view model folder or the local model folder under its configured root. An emptied friendly-view folder whose only remaining content is HFDesk's own `hfd.yaml` is removed with the manifest, so repair/rebuild for that model no longer has it; the HF cache layout (repository, `snapshots/`, `blobs/`, `refs/`, ref files, commit directories) is never pruned, and only real, empty directories are removed; retained content, symlinks and configured local roots survive (#274).
 
 ## [1.3.2] - 2026-12-14
