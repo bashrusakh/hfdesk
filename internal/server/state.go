@@ -52,10 +52,39 @@ func saveJobsStateLocked(path string, jobs []*Job) error {
 	// The state directory is created with the mode the server owns: an
 	// owner-only directory for a supervised instance, the historical mode
 	// for an interactive run.
-	if err := os.MkdirAll(filepath.Dir(path), serverDirMode()); err != nil {
+	if err := ensureStateDir(filepath.Dir(path), syncStateDir); err != nil {
 		return err
 	}
 	return replaceJobsStateFile(path, data, defaultStateFileOps{})
+}
+
+// ensureStateDir creates dir like os.MkdirAll and makes every directory it
+// creates durable. Syncing a directory persists its entries, not the
+// directory's own entry in its parent, so a state directory created by this
+// save would otherwise be lost by power loss with the state file inside it.
+// syncDir is the platform directory-sync primitive.
+func ensureStateDir(dir string, syncDir func(string) error) error {
+	var created []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		created = append(created, d)
+		if parent := filepath.Dir(d); parent == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, serverDirMode()); err != nil {
+		return err
+	}
+	for _, d := range created {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return fmt.Errorf("sync state directory parent: %w", err)
+		}
+	}
+	return nil
 }
 
 func saveJobsState(path string, jobs []*Job) error {

@@ -1084,13 +1084,18 @@ func (m *JobManager) CancelJob(id string) bool {
 	m.opWG.Add(1)
 	defer m.opWG.Done()
 
-	// A pending resume/retry has already replaced the paused state with a
-	// tentative queued one, but the old runner is gone and will never clean
-	// up its partials: decide from the durable state the admission stands in
-	// for. A committed admission counts only while no runner owns the job.
-	wasPaused := job.Status == JobStatusPaused
-	if adm := job.admission; adm != nil && (!adm.committed || (job.Status == JobStatusQueued && !job.starting)) {
-		wasPaused = adm.prev != nil && adm.prev.Status == JobStatusPaused
+	// Only a claimed run (Running) owns its partial cleanup through the
+	// downloader's cancellation callback: under m.mu a queued job cannot have
+	// a claiming runner (the claim sets Running) and a paused one has exited,
+	// so their tracked partials belong to an exited run and are cleaned here.
+	cleanupPartials := job.Status == JobStatusQueued || job.Status == JobStatusPaused
+
+	// A pending resume/retry may already have replaced the durable state with
+	// a tentative reset (Files cleared, progress zeroed). Cancellation
+	// supersedes that admission, so the cancelled record must describe the
+	// last durable run instead of a reset that never reached disk.
+	if adm := job.admission; adm != nil && !adm.committed && adm.prev != nil {
+		restoreRestartStateLocked(job, adm.prev)
 	}
 
 	if job.cancel != nil {
@@ -1107,11 +1112,11 @@ func (m *JobManager) CancelJob(id string) bool {
 	snapshot := m.cloneJobLocked(job)
 	m.mu.Unlock()
 
-	// If the job was paused, the download goroutine has already exited and
-	// won't run its cleanup callback. Clean up partial .part files here so
-	// pause → cancel does not leak disk space. Direct-cancel jobs are
-	// already handled by the in-flight callback in runJob.
-	if wasPaused {
+	// If the job was paused or queued, no runner owns its partial cleanup
+	// (see cleanupPartials above). Clean up partial .part files here so a
+	// pause → cancel or an unclaimed resume → cancel does not leak disk space.
+	// Direct-cancel jobs are already handled by the in-flight callback in runJob.
+	if cleanupPartials {
 		m.cleanupPausedJobPartFiles(job)
 	}
 
@@ -2313,8 +2318,9 @@ func (m *JobManager) runJob(job *Job, activityID uint64, dispatchGeneration int,
 }
 
 // cleanupPausedJobPartFiles cleans tracked partials after the job's runJob has exited.
-// CancelJob and DismissJobResult use it for paused jobs; destinations come from
-// Settings.OnPartialFile in the last run. An empty tracker is a no-op.
+// CancelJob uses it for a paused job and for a queued job whose dispatch never
+// claimed the run; DismissJobResult uses it for paused jobs. Destinations come
+// from Settings.OnPartialFile in the last run. An empty tracker is a no-op.
 // CleanupJobPartFiles logs and skips missing paths and removal failures.
 func (m *JobManager) cleanupPausedJobPartFiles(job *Job) {
 	dsts := m.snapshotPartialFiles(job)

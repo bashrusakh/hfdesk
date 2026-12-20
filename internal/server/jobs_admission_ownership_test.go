@@ -184,6 +184,92 @@ func TestListJobsShowsOnlyDurableState(t *testing.T) {
 	})
 }
 
+// TestCancelOfUncommittedRestartKeepsDurableRunState reproduces the
+// cancellation-view leak: a resume has already replaced the paused state with
+// its tentative reset (Files cleared, progress zeroed) but its write has not
+// committed when the job is cancelled. The cancellation supersedes that
+// admission, so the persisted cancelled record must describe the last durable
+// run instead of the abandoned reset.
+func TestCancelOfUncommittedRestartKeepsDurableRunState(t *testing.T) {
+	m := newFencedJobManager(t)
+	job := addRestartCandidate(m, t.TempDir(), "cancel-uncommitted", JobStatusPaused)
+	_, release := holdSaveQueue(t, m)
+
+	resumeDone := goRestart((*JobManager).ResumeJobResult, m, job.ID)
+	waitStatus(t, m, job.ID, JobStatusQueued)
+
+	cancelDone := make(chan bool, 1)
+	go func() { cancelDone <- m.CancelJob(job.ID) }()
+	waitStatus(t, m, job.ID, JobStatusCancelled)
+	release()
+
+	if err := <-resumeDone; !errors.Is(err, errJobAdmissionSuperseded) {
+		t.Fatalf("resume error = %v, want %v", err, errJobAdmissionSuperseded)
+	}
+	if !<-cancelDone {
+		t.Fatal("cancel did not accept the job")
+	}
+
+	loaded, err := loadJobsState(m.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("persisted jobs = %d, want 1", len(loaded))
+	}
+	got := loaded[0]
+	if got.Status != JobStatusCancelled {
+		t.Fatalf("persisted status = %s, want %s", got.Status, JobStatusCancelled)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "old" || got.Progress.TotalBytes != 29 {
+		t.Fatalf("cancelled record lost the durable run state: %#v", got)
+	}
+}
+
+// TestCancelOfDispatchedButUnclaimedRunCleansPartials reproduces the cleanup
+// ownership gap: a resumed job is dispatched (starting) but its worker has not
+// claimed it. Under m.mu a queued job cannot have a claiming runner (the claim
+// sets Running under the same lock), so the cancellation must clean the exited
+// run's partials itself: the dispatched worker returns without entering the
+// downloader, and a committed admission may still be attached when it happens.
+func TestCancelOfDispatchedButUnclaimedRunCleansPartials(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		admission func(*Job) *jobAdmission
+	}{
+		{"dispatched", func(*Job) *jobAdmission { return nil }},
+		{"committed admission", func(job *Job) *jobAdmission {
+			prev := &Job{ID: job.ID, Status: JobStatusPaused}
+			return &jobAdmission{prev: prev, committed: true, done: make(chan struct{})}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newFencedJobManager(t)
+			job := addRestartCandidate(m, t.TempDir(), "unclaimed", JobStatusPaused)
+			partials := map[string]struct{}{filepath.Join(t.TempDir(), "partial.part"): {}}
+			job.partialFilesMu.Lock()
+			job.partialFilesPtr = &partials
+			job.partialFilesMu.Unlock()
+
+			m.mu.Lock()
+			job.Status = JobStatusQueued
+			job.starting = true // dispatched; the worker cannot have claimed it
+			job.admission = tc.admission(job)
+			m.mu.Unlock()
+
+			if !m.CancelJob(job.ID) {
+				t.Fatal("cancel did not accept the dispatched job")
+			}
+			job.partialFilesMu.Lock()
+			tracked := job.partialFilesPtr
+			job.partialFilesMu.Unlock()
+			if tracked != nil {
+				t.Fatalf("cancel of an unclaimed dispatch left partials tracked: %#v", *tracked)
+			}
+		})
+	}
+}
+
 // TestRestartRollbackDoesNotAliasPreviousFiles reproduces the rollback aliasing
 // defect: restoring the previous state by assigning its Files slice makes the
 // live job share elements with the admission's durable record, so a later

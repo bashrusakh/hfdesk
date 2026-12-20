@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -175,6 +176,43 @@ func TestJobsStateLoadWaitsForReplacement(t *testing.T) {
 	}
 	if got := <-loaded; string(got) != `{"jobs":[{"id":"new"}]}` {
 		t.Fatalf("loader saw %q", got)
+	}
+}
+
+// TestEnsureStateDirSyncsEveryCreatedParent proves a state directory created
+// by a save is itself durable: syncing a directory persists its entries, not
+// its own entry in its parent, so every created level's parent must be synced.
+// An already existing directory needs no sync.
+func TestEnsureStateDirSyncsEveryCreatedParent(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b", "c")
+	var synced []string
+	syncDir := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a", "b"), filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("synced parents = %v, want %v", synced, want)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("state directory not created: %v", err)
+	}
+
+	synced = nil
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 0 {
+		t.Fatalf("existing state directory synced again: %v", synced)
+	}
+
+	syncErr := errors.New("sync failed")
+	if err := ensureStateDir(filepath.Join(root, "other"), func(string) error { return syncErr }); !errors.Is(err, syncErr) {
+		t.Fatalf("parent sync failure = %v, want %v", err, syncErr)
 	}
 }
 

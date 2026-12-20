@@ -45,3 +45,7 @@ func renameStateFile(oldpath, newpath string) error {
 	}
 	return nil
 }
+
+// syncStateDir is a no-op on Windows: the platform documents no directory-sync
+// equivalent, so the write-through move remains the strongest claim.
+func syncStateDir(string) error { return nil }

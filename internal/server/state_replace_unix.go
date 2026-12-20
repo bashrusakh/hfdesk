@@ -24,17 +24,27 @@ func renameStateFile(oldpath, newpath string) error {
 	if err := os.Rename(oldpath, newpath); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(newpath))
+	if err := syncStateDir(filepath.Dir(newpath)); err != nil {
+		return fmt.Errorf("%w: %v", errStateReplaceUnsynced, err)
+	}
+	return nil
+}
+
+// syncStateDir flushes a directory's entries so entries created or renamed
+// inside it survive power loss. Filesystems without directory sync are treated
+// as satisfied, matching the strongest claim available there.
+func syncStateDir(path string) error {
+	dir, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("%w: open parent directory: %v", errStateReplaceUnsynced, err)
+		return fmt.Errorf("open directory %s: %w", path, err)
 	}
 	syncErr := dir.Sync()
 	closeErr := dir.Close()
 	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, syscall.ENOTSUP) {
-		return fmt.Errorf("%w: sync parent directory: %v", errStateReplaceUnsynced, syncErr)
+		return fmt.Errorf("sync directory %s: %w", path, syncErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("%w: close parent directory: %v", errStateReplaceUnsynced, closeErr)
+		return fmt.Errorf("close directory %s: %w", path, closeErr)
 	}
 	return nil
 }
