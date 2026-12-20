@@ -293,7 +293,49 @@ flat writers resolve the same way (`DefaultOwnershipDir()` when unset). Both
 selected-delete branches therefore exclude writers in other processes; local
 exclusion is exactly as strong as the flat realm's writer coordination — on
 one host that means every participant resolving the same `OwnershipDir`, and
-across hosts the conditions stated below. The flat realm's identity is an
+across hosts the conditions stated below. Selected-GGUF deletion also prunes
+the empty parent chains of exactly the entries it removed in the model folders
+it owns: the friendly-view model directory in the HF cache (up to and including
+that directory, never models/ or datasets/ above it) and the local model
+folder (up to and including it, never its configured source root). The HF
+structural layout is never pruned: the repository directory, snapshots/,
+blobs/, refs/, every ref file and every snapshot commit directory survive, so a
+later deletion and the offline manifest repair keep working; a local selection
+that resolves inside the Hub tree is not pruned at all. Only completely empty
+real directories are removed; any content (staging artifacts, lock files, the
+friendly-view manifest, README/config, a foreign file), any symlink, and a
+configured local root (with everything inside it and every directory above it)
+keeps its directory. Path components are verified one at a time without
+following a symlink, and the friendly model directory is bound to the identity
+the deletion observed while it held it. The HF branch prunes under the
+friendly tree admission it already holds plus the flat tree admission of that
+same friendly destination; the local-root branch releases its member entry
+admission, keeps its admitted directory handle bound by identity, and prunes
+inside the server's destructive window over that folder under a tree admission
+from EVERY realm that can write it (cache-owned for the friendly view, and the
+flat realm as well when that folder is also a flat local root). Removals are
+rmdir-only on a directory re-identified through a held root, so a
+non-directory is never unlinked. Isolation renames the verified entry to an
+unpredictable name; a failed removal is restored only by an atomic no-replace
+rename on platforms that provide one, otherwise the isolated path is kept and
+reported. A non-participant swap between the final check and the removal is
+the same accepted residual as the existing partial-cleanup prune, never a
+claim of atomicity. On Windows `RemoveDirectory` is a path API (called with
+the extended-length form) and also removes a directory reparse point itself
+(never its target); the held root is re-checked against its opening pathname
+first, which narrows but cannot atomically close that residual. Pruning is
+best-effort: a refused admission or a failed removal keeps the directory with
+a warning and never fails the deletion.
+
+When a friendly-view model directory would be removed and its only remaining
+entry is the app-owned manifest of that repository (`hfd.yaml`, verified by
+parsing it and matching its repository, the same rule the repair path uses),
+the manifest is removed with the directory (the accepted product decision).
+Any other content - a foreign file, an unparseable manifest or one of another
+repository - keeps the directory. Offline repair/rebuild for that model loses
+the manifest once its files are gone.
+
+The flat realm's identity is an
 opaque ID persisted inside the shared `OwnershipDir`
 (`<OwnershipDir>/realm-id`), created atomically under an exclusive bootstrap
 gate on first use, so every participant resolving one `OwnershipDir` reads the

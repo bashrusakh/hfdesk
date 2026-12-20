@@ -130,6 +130,26 @@ func assertNoTemporaryPinContainer(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertNoTemporaryPinContainerEntries(t, dir, entries)
+}
+
+// assertNoTemporaryPinContainerAfterPrune is the same assertion for a directory
+// the selected-delete prune may have removed: a missing directory cannot retain
+// a pin container, while an unreadable one still fails.
+func assertNoTemporaryPinContainerAfterPrune(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoTemporaryPinContainerEntries(t, dir, entries)
+}
+
+func assertNoTemporaryPinContainerEntries(t *testing.T, dir string, entries []os.DirEntry) {
+	t.Helper()
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), ".hfdesk-delete-pin-") {
 			t.Fatalf("temporary pin container remains in %s: %s", dir, entry.Name())
@@ -3232,7 +3252,7 @@ func TestSelectedLocalDeleteStaysOnOpenedRootAfterAliasRetarget(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(other, "owner", "model", rel)); err != nil {
 		t.Fatalf("retarget destination was changed: %v", err)
 	}
-	assertNoTemporaryPinContainer(t, filepath.Join(actual, "owner", "model"))
+	assertNoTemporaryPinContainerAfterPrune(t, filepath.Join(actual, "owner", "model"))
 	assertNoTemporaryPinContainer(t, filepath.Join(other, "owner", "model"))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -4075,15 +4095,7 @@ func TestSelectedLocalDeletePinsUnreadableRegularFileWithHardLink(t *testing.T) 
 	if !privateContainer {
 		t.Fatal("hard-link pin container was not private while the pin was active")
 	}
-	entries, err := os.ReadDir(repoDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".hfdesk-delete-pin-") {
-			t.Fatalf("temporary hard-link pin artifact remains after success: %s", entry.Name())
-		}
-	}
+	assertNoTemporaryPinContainerAfterPrune(t, repoDir)
 	if release, ok := s.jobs.beginCacheMutation(repoDir); !ok {
 		t.Fatal("writer reservation was not released after hard-link cleanup")
 	} else {
@@ -4184,8 +4196,8 @@ func TestSelectedLocalDeleteUsesKnownRepoRootOnlyAfterSourceParentPinDenied(t *t
 	if _, err := os.Lstat(selectedPath); !os.IsNotExist(err) {
 		t.Fatalf("selected entry remains after approved repo-root fallback: %v", err)
 	}
-	assertNoTemporaryPinContainer(t, repoDir)
-	assertNoTemporaryPinContainer(t, sourceParent)
+	assertNoTemporaryPinContainerAfterPrune(t, repoDir)
+	assertNoTemporaryPinContainerAfterPrune(t, sourceParent)
 }
 
 func TestSelectedLocalDeleteCleansSourceParentPinThroughRetainedHandle(t *testing.T) {
@@ -4573,7 +4585,7 @@ func TestSelectedLocalDeleteReportsPinRootCloseFailureAfterEffects(t *testing.T)
 	if _, err := os.Lstat(selectedPath); !os.IsNotExist(err) {
 		t.Fatalf("selected entry was not removed: %v", err)
 	}
-	assertNoTemporaryPinContainer(t, repoDir)
+	assertNoTemporaryPinContainerAfterPrune(t, repoDir)
 	if release, ok := s.jobs.beginCacheMutation(repoDir); !ok {
 		t.Fatal("writer reservation remained held after container close failure response")
 	} else {
@@ -5735,7 +5747,7 @@ func TestSelectedDeleteDetectsReplacedLinkEntryAndPreservesBothTargets(t *testin
 	}
 }
 
-func TestSelectedDeleteRemovesOnlyExactSplitMembersAndKeepsDirectories(t *testing.T) {
+func TestSelectedDeleteRemovesOnlyExactSplitMembersAndPrunesEmptiedDirectory(t *testing.T) {
 	root := t.TempDir()
 	repoDir := filepath.Join(root, "owner", "model")
 	writeSelectionFile(t, repoDir, "split/model-Q4_K_M-00001-of-00002.gguf")
@@ -5758,8 +5770,11 @@ func TestSelectedDeleteRemovesOnlyExactSplitMembersAndKeepsDirectories(t *testin
 			t.Errorf("unselected file %s changed: %v", name, err)
 		}
 	}
-	if info, err := os.Stat(filepath.Join(repoDir, "split")); err != nil || !info.IsDir() {
-		t.Errorf("selected file's directory was removed: info=%v err=%v", info, err)
+	if _, err := os.Lstat(filepath.Join(repoDir, "split")); !os.IsNotExist(err) {
+		t.Errorf("the selected files' now-empty directory was not pruned: err=%v", err)
+	}
+	if info, err := os.Stat(repoDir); err != nil || !info.IsDir() {
+		t.Errorf("the model folder holding unselected files was removed: info=%v err=%v", info, err)
 	}
 }
 

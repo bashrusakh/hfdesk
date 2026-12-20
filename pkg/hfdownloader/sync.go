@@ -269,7 +269,7 @@ func readRepoManifest(repoDir *RepoDir) (*DownloadManifest, error) {
 		}
 		return nil, err
 	}
-	if !strings.EqualFold(m.Repo, repoDir.RepoID()) {
+	if !ManifestBelongsToRepo(m, repoDir.RepoID()) {
 		return nil, nil
 	}
 	return m, nil
