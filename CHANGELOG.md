@@ -5,6 +5,12 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.3-beta.2] - 2026-12-21
+
+Beta build of the upcoming `v1.3.3`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.3.3-beta.2.md](docs/releases/1.3.3-beta.2.md).
+
 ### Changed
 
 - The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
@@ -14,6 +20,19 @@ User-visible changes, newest first. Long-form notes live in
 - The Repository Details notice after deleting a GGUF group is a compact summary: a heading naming the artifact and outcome, one line of honest entry counts with the location source or the exception that matters, and all reference detail (repository, location, group, removed and remaining paths, errors, link and shared-payload notes) in a closed native disclosure. The notice is cleared when the user switches locations, so it never describes a deletion above another location's groups (#281).
 - Download jobs acknowledged by the API are written to the jobs state file before they start, and an accepted resume/retry is persisted before it can run. A server restart or reboot therefore restores them instead of losing them. The write is flushed before it is acknowledged (file and parent directory on Unix, a write-through move on Windows), so a process kill or orderly reboot cannot lose it. On Unix an abrupt power loss is covered once the parent directory has been synced; when that sync is unsupported or fails after the rename, the replacement stands and is acknowledged, but its survival of a power loss is unconfirmed (a failure is logged as a warning). Windows guarantees only that the move reached disk. A failed state write is reported to the caller (`500`) rather than starting an untracked transfer. An existing but unreadable state file is preserved instead of being replaced by an empty baseline (#273).
 - Deleting the last GGUF of a model through per-file/selected deletion now also removes the empty directories of the removed entries up to the friendly-view model folder or the local model folder under its configured root. An emptied friendly-view folder whose only remaining content is HFDesk's own `hfd.yaml` is removed with the manifest, so repair/rebuild for that model no longer has it; the HF cache layout (repository, `snapshots/`, `blobs/`, `refs/`, ref files, commit directories) is never pruned, and only real, empty directories are removed; retained content, symlinks and configured local roots survive (#274).
+- The first models search at startup is no longer discarded: a completion renders only when no newer search superseded it and the Hub endpoint did not change meanwhile. The guard compares effective Hub endpoints, so a trailing-slash-only edit is not a change and an empty preference resolves to the public Hub default; saving a changed endpoint invalidates in-flight searches before clearing its endpoint-specific hints (#277).
+
+### Build and maintenance
+
+- PR merge-readiness labels are centralized in one place instead of being applied per workflow (#262).
+- Docker builds are gated on the source checks, and release images are published per native platform (#264).
+- Go module and compiler caches persist across Docker and Linux checks and across dependency changes (#265).
+- Release publication is gated on the consolidated validation, and a retried publication reconciles the already published assets and exact image tags instead of overwriting them (#266, #268).
+- Goldmark is updated to v2.2.0 for the model README and community comment rendering (#269).
+- CI enforces actual, uncached test execution and validates both native architectures, AMD64 and ARM64 (#271).
+- The Go suite runs only under the race detector (#272).
+- Release asset verification normalizes local asset names the way GitHub stores them, so a beta RPM's `~` no longer causes a false mismatch; a regression test is wired into beta validation (#286).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
