@@ -11,7 +11,7 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Fixed
 
-- Download jobs acknowledged by the API are written to the jobs state file before they start, and an accepted resume/retry is persisted before it can run. A server restart or reboot therefore restores them instead of losing them. The write is flushed before it is acknowledged (file and parent directory on Unix, a write-through move on Windows), so a process kill or orderly reboot cannot lose it; an abrupt power loss is covered on Unix, while Windows guarantees only that the move reached disk. A failed state write is reported to the caller (`500`) rather than starting an untracked transfer. An existing but unreadable state file is preserved instead of being replaced by an empty baseline (#273).
+- Download jobs acknowledged by the API are written to the jobs state file before they start, and an accepted resume/retry is persisted before it can run. A server restart or reboot therefore restores them instead of losing them. The write is flushed before it is acknowledged (file and parent directory on Unix, a write-through move on Windows), so a process kill or orderly reboot cannot lose it. On Unix an abrupt power loss is covered once the parent directory has been synced; when that sync is unsupported or fails after the rename, the replacement stands and is acknowledged, but its survival of a power loss is unconfirmed (a failure is logged as a warning). Windows guarantees only that the move reached disk. A failed state write is reported to the caller (`500`) rather than starting an untracked transfer. An existing but unreadable state file is preserved instead of being replaced by an empty baseline (#273).
 
 ## [1.3.2] - 2026-12-14
 

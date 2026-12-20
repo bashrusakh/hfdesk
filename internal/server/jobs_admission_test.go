@@ -71,6 +71,19 @@ func waitForCondition(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// nextJobUpdate reads the next update a listener received, failing the test
+// instead of blocking forever when none arrives.
+func nextJobUpdate(t *testing.T, updates <-chan *Job) *Job {
+	t.Helper()
+	select {
+	case job := <-updates:
+		return job
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a job update")
+		return nil
+	}
+}
+
 func newFencedJobManager(t *testing.T) *JobManager {
 	t.Helper()
 	m := newTestJobManager(t, Config{CacheDir: t.TempDir()}, nil)
@@ -497,6 +510,10 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 			job := addRestartCandidate(m, root, "overlap", JobStatusPaused)
 			unfence(m)
 			queue := installSaveQueue(m)
+			updates := make(chan *Job, 32)
+			m.listenerMu.Lock()
+			m.listeners = append(m.listeners, updates)
+			m.listenerMu.Unlock()
 
 			firstSaveEntered := make(chan struct{})
 			releaseFirstSave := make(chan struct{})
@@ -550,6 +567,20 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 				if resumeErr != nil {
 					t.Fatalf("resume = %v, want success", resumeErr)
 				}
+				// CancelJob announces the cancellation before its save
+				// queues; the superseded resume admission settles next.
+				// Its update must describe durable state, never the retry's
+				// tentative reset.
+				if got := nextJobUpdate(t, updates); got.Status != JobStatusCancelled {
+					t.Fatalf("first update = %s, want the cancellation", got.Status)
+				}
+				// The retry's tentative state is queued with its progress
+				// reset; the durable view still carries the cancellation and
+				// the recorded byte count.
+				got := nextJobUpdate(t, updates)
+				if got.Status != JobStatusCancelled || got.Progress.DownloadedBytes != 17 {
+					t.Fatalf("superseded resume advertised a non-durable state: %#v", got)
+				}
 			} else if !errors.Is(resumeErr, tc.firstErr) {
 				t.Fatalf("resume = %v, want %v", resumeErr, tc.firstErr)
 			}
@@ -594,6 +625,73 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 			}
 		})
 	}
+
+	// CreateJob returns its snapshot to the API (202), so the same ownership
+	// rule must hold on the direct-return path, not only on the notification
+	// path exercised above.
+	t.Run("create returns its own durable state", func(t *testing.T) {
+		m := newFencedJobManager(t)
+		queue := installSaveQueue(m)
+
+		firstSaveEntered := make(chan struct{})
+		releaseFirstSave := make(chan struct{})
+		releaseFirst := sync.OnceFunc(func() { close(releaseFirstSave) })
+		t.Cleanup(releaseFirst)
+		settled := make(chan struct{})
+		releaseSettled := sync.OnceFunc(func() { close(settled) })
+		t.Cleanup(releaseSettled)
+
+		var saves atomic.Int32
+		m.persistStateFile = func(path string, jobs []*Job) error {
+			if saves.Add(1) == 1 {
+				close(firstSaveEntered)
+				<-releaseFirstSave
+			} else {
+				// Hold the cancellation and the retry until create has
+				// settled, so the retry stays tentative while it does.
+				<-settled
+			}
+			return saveJobsState(path, jobs)
+		}
+		t.Cleanup(func() { m.persistStateFile = saveJobsState })
+
+		createDone := goCreate(m, DownloadRequest{Repo: "owner/model"})
+		select {
+		case <-firstSaveEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("create did not reach its admission write")
+		}
+		id := onlyJobID(t, m)
+
+		cancelDone := make(chan bool, 1)
+		go func() { cancelDone <- m.CancelJob(id) }()
+		waitStatus(t, m, id, JobStatusCancelled)
+		waitForCondition(t, "the cancellation's save to queue", func() bool { return queue.waiting() == 1 })
+
+		retryDone := goRestart((*JobManager).RetryJobResult, m, id)
+		waitForCondition(t, "the retry's save to queue", func() bool { return queue.waiting() == 2 })
+
+		releaseFirst()
+		created := <-createDone
+		releaseSettled()
+
+		if created.err != nil {
+			t.Fatalf("CreateJob: %v", created.err)
+		}
+		if created.job == nil || created.existing {
+			t.Fatalf("CreateJob = (%v, existing=%v), want a new job", created.job, created.existing)
+		}
+		if created.job.Status != JobStatusCancelled {
+			t.Fatalf("CreateJob returned the newer tentative state: %#v", created.job)
+		}
+
+		if !<-cancelDone {
+			t.Fatal("cancel did not accept the queued job")
+		}
+		if err := <-retryDone; err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+	})
 }
 
 // TestDuplicateCreateWaitsForAdmissionOutcome proves a duplicate POST cannot

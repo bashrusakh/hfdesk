@@ -979,11 +979,16 @@ func (m *JobManager) settleAdmission(job *Job, adm *jobAdmission, err error, rol
 	m.mu.Lock()
 	registered := m.jobs[job.ID] == job
 	if !registered || job.admission != adm {
-		// Superseded while writing: the newer owner is authoritative.
+		// Superseded while writing: the newer owner is authoritative, so
+		// acknowledge only the durable view. Cloning the live job would hand
+		// consumers the newer admission's tentative state as if this
+		// transition had persisted it.
 		m.dispatchLocked()
 		var snapshot *Job
 		if registered {
-			snapshot = m.cloneJobLocked(job)
+			if view := durableJobViewLocked(job, nil); view != nil {
+				snapshot = m.cloneJobLocked(view)
+			}
 		}
 		m.mu.Unlock()
 		if err != nil {
