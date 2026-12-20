@@ -1,7 +1,7 @@
 # HFDesk
 
 [![Release](https://github.com/bashrusakh/hfdesk/actions/workflows/release.yml/badge.svg)](https://github.com/bashrusakh/hfdesk/releases)
-[![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://pkg.go.dev/github.com/bashrusakh/hfdesk)
+[![Go 1.27.5](https://img.shields.io/badge/Go-1.27.5-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://pkg.go.dev/github.com/bashrusakh/hfdesk)
 [![License](https://img.shields.io/badge/license-Apache--2.0-22c55e?style=for-the-badge)](LICENSE)
 
 **A self-hosted web dashboard for finding, analyzing, downloading, and managing Hugging Face models and datasets.**
@@ -185,7 +185,7 @@ When a reverse proxy fronts HFDesk, add authentication at the proxy and block di
 
 ## Build and test
 
-Requires Go 1.26 or newer:
+Requires Go 1.27.5 or newer:
 
 ```bash
 git clone https://github.com/bashrusakh/hfdesk
@@ -209,6 +209,7 @@ The Windows desktop build has additional GUI resources and is separate from the 
 - [Service reference](docs/SERVICE.md) — service installation, lifecycle, scopes, and platform-specific behavior.
 - [Docker reference](docs/DOCKER.md) — container paths, permissions, Compose, and upgrades.
 - [Downloader contract](pkg/hfdownloader/doc.go) — canonical downloader, resume, verification, and cache-correctness rules.
+- [Project rules](rules/PROJECT_RULES.md) — development and documentation rules; [UI rules](rules/UI_RULES.md), [UI component rules](rules/UI_COMPONENT_RULES.md), and [configuration rules](rules/CONFIGURATION_RULES.md) cover their areas.
 - [Changelog](CHANGELOG.md) and [long-form release notes](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md) and [agent guidance](AGENTS.md).
 

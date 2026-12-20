@@ -2,6 +2,12 @@
 
 This file is the short working guide for coding agents. It is not a replacement for the source code or the detailed contracts linked below. When a summary here conflicts with an implementation or canonical reference, investigate the discrepancy and update the right source of truth.
 
+## Working rules
+
+- Read and follow [PROJECT_RULES.md](rules/PROJECT_RULES.md) for all work (mandatory).
+- Read and follow [UI_RULES.md](rules/UI_RULES.md) and [UI_COMPONENT_RULES.md](rules/UI_COMPONENT_RULES.md) for all changes affecting the web UI (mandatory).
+- Read and follow [CONFIGURATION_RULES.md](rules/CONFIGURATION_RULES.md) for all configuration and settings interface work (mandatory).
+
 ## Read the relevant contract first
 
 | Change area | Read first |
@@ -71,6 +77,7 @@ For documentation-only changes, tests are normally unnecessary; validate links, 
 - Never return full Hugging Face tokens or log passwords. Keep redaction behavior intact.
 - Coalesce or throttle high-frequency WebSocket progress when necessary; do not broadcast mutable job pointers.
 - Preserve the embedded static-asset architecture. Do not add a frontend build system for a small UI change without a concrete need.
+- UI conventions live in `rules/UI_RULES.md` and `rules/UI_COMPONENT_RULES.md`. `internal/assets/static` is hand-written source embedded with `go:embed`; there is no build step or generated frontend bundle.
 
 ### Repository analysis
 
@@ -87,6 +94,16 @@ For documentation-only changes, tests are normally unnecessary; validate links, 
 - Uninstall removes the service registration only; it must not delete user models, cache, config, jobs, history, or logs.
 - Keep OS-specific supervisor behavior inside `internal/service`; shared service semantics belong in the platform-neutral layer.
 
+## Regression prevention
+
+- API route or field change: update `docs/API.md`, the embedded UI client that consumes it, and the API tests together.
+- Downloader or cache behavior: read or update `pkg/hfdownloader/doc.go`, extend the cache tests, and verify real files on disk, not only the API response.
+- Job state or persistence: check WebSocket consumers, pause/resume/retry, and atomic persistence.
+- Service supervisor behavior: update `docs/SERVICE.md` and run the platform service tests.
+- Container paths, mounts, or identity: update `docs/DOCKER.md` and exercise the Docker entrypoint smoke test.
+- UI change: run HFDesk and browser-smoke-test the affected flow. An API change the UI consumes: update the embedded UI client and `docs/API.md` together, and keep the embedded static-asset architecture.
+- CLI option: update `README.md` and the relevant docs.
+
 ## Change discipline
 
 - Inspect neighboring code and tests before introducing a new pattern.
@@ -94,5 +111,7 @@ For documentation-only changes, tests are normally unnecessary; validate links, 
 - Avoid new dependencies unless they are needed and justified.
 - Add a regression test for a reproduced bug or changed contract whenever practical.
 - Update the relevant reference documentation and changelog for user-visible behavior changes.
+- `AGENTS.md` and `CONTRIBUTING.md` are guidance, not the tree. When structure, commands, architecture, tests, or contribution rules change, update the relevant Markdown in the same PR.
+- Do not duplicate the canonical contracts (`docs/API.md`, `docs/SERVICE.md`, `docs/DOCKER.md`, `pkg/hfdownloader/doc.go`); link them, and change the owner document instead.
 - Never commit tokens, passwords, private config, model/cache data, or generated binaries.
 - Follow `CONTRIBUTING.md` for commit and PR titles, validation reports, and review expectations.
