@@ -2794,34 +2794,49 @@ func (s *Server) handleSelectedCacheDelete(w http.ResponseWriter, r *http.Reques
 			// belongs to the HF branch, which preserves the structural layout.
 			slog.Warn("selected local GGUF deletion: skipped empty-directory pruning inside the HF Hub tree", "path", physicalRepo)
 		} else if mutationRelease, ok := s.jobs.beginCacheMutation(physicalRepo); ok {
-			modelRoot := localRoot.Name()
-			protected := make([]string, 0, len(excluded))
-			for _, rel := range excluded {
-				protected = append(protected, filepath.Join(modelRoot, filepath.FromSlash(rel)))
-			}
-			removedPaths := make([]string, 0, len(result.Removed))
-			for _, rel := range result.Removed {
-				removedPaths = append(removedPaths, filepath.Join(modelRoot, filepath.FromSlash(rel)))
-			}
-			// Parent identities captured while the entries were pinned: a parent
-			// renamed and replaced after the unlink is never pruned.
-			parentIdentities := make(map[string]os.FileInfo, len(pins.containerOrder))
-			for _, container := range pins.containerOrder {
-				if container.parentInfo != nil {
-					parentIdentities[filepath.Join(modelRoot, filepath.FromSlash(container.parent))] = container.parentInfo
-				}
-			}
-			if admission, admissionErr := selectedLocalPruneAdmission(r.Context(), cfg, physicalRepo); admissionErr != nil {
-				slog.Warn("selected local GGUF deletion: skipped empty-directory pruning; no ownership admission", "path", modelRoot, "error", admissionErr)
+			// Normalize the model root once: os.Root.Name keeps the configured
+			// spelling, which can be relative, while the prune resolves its
+			// candidates as absolute paths. Identity-map keys must live in the
+			// same absolute namespace or the expected-identity guard silently
+			// misses.
+			modelRoot, absErr := filepath.Abs(filepath.Clean(localRoot.Name()))
+			if absErr != nil {
+				slog.Warn("selected local GGUF deletion: skipped empty-directory pruning; the model folder path could not be resolved", "path", localRoot.Name(), "error", absErr)
 			} else {
-				prune := hfdownloader.PruneEmptyLocalChains(r.Context(), admission, localRoot, modelRoot, removedPaths, parentIdentities, protected...)
-				logSelectedPruneWarnings("selected local GGUF deletion", prune.Warnings)
-				if bound, statErr := localRoot.Stat("."); statErr == nil {
-					_ = localRoot.Close()
-					localRoot = nil
-					manifestRepo := friendlyModelRepoID(cfg, modelRoot, req.Repo)
-					prune = hfdownloader.RemoveEmptyModelRoot(r.Context(), admission, modelRoot, bound, manifestRepo, protected...)
+				protected := make([]string, 0, len(excluded))
+				for _, rel := range excluded {
+					protected = append(protected, filepath.Join(modelRoot, filepath.FromSlash(rel)))
+				}
+				removedPaths := make([]string, 0, len(result.Removed))
+				for _, rel := range result.Removed {
+					removedPaths = append(removedPaths, filepath.Join(modelRoot, filepath.FromSlash(rel)))
+				}
+				// Parent identities captured while the entries were pinned: a
+				// directory renamed and replaced after the unlink is never
+				// pruned. Every component the pin containers opened contributes
+				// its identity, so nested candidates are guarded too, not only
+				// each entry's immediate parent.
+				parentIdentities := make(map[string]os.FileInfo, len(pins.containerOrder))
+				for _, container := range pins.containerOrder {
+					if container.parentInfo != nil {
+						parentIdentities[filepath.Join(modelRoot, filepath.FromSlash(container.parent))] = container.parentInfo
+					}
+					for _, component := range container.parentComponents {
+						parentIdentities[filepath.Join(modelRoot, filepath.FromSlash(component.name))] = component.info
+					}
+				}
+				if admission, admissionErr := selectedLocalPruneAdmission(r.Context(), cfg, physicalRepo); admissionErr != nil {
+					slog.Warn("selected local GGUF deletion: skipped empty-directory pruning; no ownership admission", "path", modelRoot, "error", admissionErr)
+				} else {
+					prune := hfdownloader.PruneEmptyLocalChains(r.Context(), admission, localRoot, modelRoot, removedPaths, parentIdentities, protected...)
 					logSelectedPruneWarnings("selected local GGUF deletion", prune.Warnings)
+					if bound, statErr := localRoot.Stat("."); statErr == nil {
+						_ = localRoot.Close()
+						localRoot = nil
+						manifestRepo := friendlyModelRepoID(cfg, modelRoot, req.Repo)
+						prune = hfdownloader.RemoveEmptyModelRoot(r.Context(), admission, modelRoot, bound, manifestRepo, protected...)
+						logSelectedPruneWarnings("selected local GGUF deletion", prune.Warnings)
+					}
 				}
 			}
 			mutationRelease()

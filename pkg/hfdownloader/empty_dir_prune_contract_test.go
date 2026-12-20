@@ -5,6 +5,7 @@ package hfdownloader
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -762,4 +763,139 @@ func TestPruneSelectedGGUFChainsHonorsCanceledContext(t *testing.T) {
 		t.Fatal("a canceled context was not reported")
 	}
 	requirePruneKept(t, filepath.Join(repo.FriendlyPath(), "nested", "deep"), repo.FriendlyPath())
+}
+
+// The "kept" memo is invalidated by a removal below it: two chains meeting at
+// a shared ancestor remove that ancestor on the second chain instead of
+// stopping at the first chain's memo.
+func TestPruneEmptyLocalChainsInvalidatesMemoAfterRemoval(t *testing.T) {
+	mustOwnershipLocks(t)
+	admission, err := OpenFlatAdmission(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	model := filepath.Join(root, "owner", "model")
+	first := filepath.Join(model, "a", "b", "first.gguf")
+	second := filepath.Join(model, "a", "c", "second.gguf")
+	writePruneFile(t, first, "gguf")
+	writePruneFile(t, second, "gguf")
+	admitted, err := os.OpenRoot(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admitted.Close()
+	for _, member := range []string{first, second} {
+		if err := os.Remove(member); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prune := PruneEmptyLocalChains(context.Background(), admission, admitted, model, []string{first, second}, nil)
+	if len(prune.Warnings) != 0 {
+		t.Fatalf("empty pruning reported failures: %v", prune.Warnings)
+	}
+	requirePruneGone(t, filepath.Join(model, "a"))
+	requirePruneKept(t, model)
+}
+
+// observingTreeAdmission records whether the tree admission was requested
+// while the lone manifest was still present.
+type observingTreeAdmission struct {
+	t        *testing.T
+	manifest string
+	err      error
+	called   bool
+}
+
+func (o *observingTreeAdmission) AdmitTreeRemoval(context.Context, string) (func(), error) {
+	o.called = true
+	if _, err := os.Lstat(o.manifest); err != nil {
+		o.t.Errorf("manifest was unlinked before the tree admission: %v", err)
+	}
+	if o.err != nil {
+		return nil, o.err
+	}
+	return func() {}, nil
+}
+
+// The tree admission is taken before the lone manifest is unlinked: while it is
+// held the manifest is still present, and a refusal keeps both.
+func TestRemoveEmptyModelRootHoldsAdmissionBeforeManifestRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "admission granted"},
+		{name: "admission refused", err: errors.New("live writer owns the tree")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			model := filepath.Join(root, "owner", "model")
+			if err := os.MkdirAll(model, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := filepath.Join(model, ManifestFilename)
+			manifest := &DownloadManifest{Version: "1.0", Type: "model", Repo: "owner/model", Branch: "main", Commit: "commit"}
+			if _, err := manifest.Write(model); err != nil {
+				t.Fatal(err)
+			}
+			expected, err := os.Lstat(model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			admission := &observingTreeAdmission{t: t, manifest: manifestPath, err: tc.err}
+			prune := RemoveEmptyModelRoot(context.Background(), admission, model, expected, "owner/model")
+			if !admission.called {
+				t.Fatal("the tree admission was not requested")
+			}
+			if tc.err != nil {
+				if len(prune.Warnings) == 0 || !strings.Contains(prune.Warnings[0], tc.err.Error()) {
+					t.Fatalf("refused admission was not reported: %v", prune.Warnings)
+				}
+				requirePruneKept(t, model, manifestPath)
+				return
+			}
+			requirePruneGone(t, model, manifestPath)
+		})
+	}
+}
+
+// The reopened manifest directory is bound to the identity observed before:
+// a swapped link cannot redirect the manifest removal into a sibling.
+func TestRemoveOwnedManifestBindsDirectoryIdentity(t *testing.T) {
+	base := t.TempDir()
+	parent, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	model := filepath.Join(base, "model")
+	if err := os.MkdirAll(model, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := os.Lstat(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(base, "sibling")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := &DownloadManifest{Version: "1.0", Type: "model", Repo: "owner/model", Branch: "main", Commit: "commit"}
+	if _, err := manifest.Write(sibling); err != nil {
+		t.Fatal(err)
+	}
+	// Redirect the model name at a sibling holding an owned manifest after the
+	// identity was observed.
+	if err := os.Remove(model); err != nil {
+		t.Fatal(err)
+	}
+	pruneSymlink(t, "sibling", model)
+	removed, warning := removeOwnedManifestIfOnlyEntry(parent, "model", expected, "owner/model")
+	if removed || warning != "" {
+		t.Fatalf("manifest of the redirected sibling was handled: removed=%v warning=%q", removed, warning)
+	}
+	if _, err := os.Lstat(filepath.Join(sibling, ManifestFilename)); err != nil {
+		t.Fatalf("sibling manifest was removed through the swapped link: %v", err)
+	}
 }
