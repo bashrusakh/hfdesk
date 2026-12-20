@@ -69,7 +69,7 @@ per dependency/toolchain identity; warm PR caches are not refreshed just for cod
 
 `main` is the protected default branch. Current protection requires the `Go checks` status check and an up-to-date branch before merging, requires resolved review conversations and a linear history, and blocks force-pushes and branch deletion. There is no required approving review, and administrator enforcement is off.
 
-Squash, merge and rebase merges are all enabled; merged branches are not deleted automatically. Prefer squash for a focused change unless the history is deliberately kept.
+The repository enables squash, merge and rebase merges, but the required linear history means a merge commit cannot land on `main`: use squash or rebase. Merged branches are not deleted automatically. Prefer squash for a focused change unless the history is deliberately kept.
 
 ## Workflow
 
