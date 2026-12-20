@@ -171,6 +171,20 @@ jobs:
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         run: go test -count=1 -race ./...
 
+      # The race suite above already runs this test through ./..., but a
+      # non-verbose package run cannot distinguish a pass from a skip: the
+      # scenario skips itself when TestMain cannot build the console host.
+      # Run the exact scenario and require its PASS line so a skip is loud.
+      # Windows and macOS run it through their cmd/hfdesk package steps.
+      - name: Test process-kill resume
+        id: process-kill
+        if: ${{ needs.changes.outputs.skip_app != 'true' }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/process-kill-resume.log"
+          go test ./cmd/hfdesk -run '^TestProcessKillResumesDownloadAfterServerRestart$' -race -v -count=1 | tee "$log"
+          grep -Eq '^--- PASS: TestProcessKillResumesDownloadAfterServerRestart( |$)' "$log"
+
       # The benchmarks in pkg/hfdownloader assert product contracts (the
       # dataset selection and attribution model, the ownership acquisition
       # path, and each benchmark fixture's own preconditions), but `go test`
@@ -188,7 +202,7 @@ jobs:
           BENCHSIZE: "67108864"
         run: go test ./pkg/hfdownloader -run '^$' -bench '.' -benchtime=1x
       - name: Require actual Go checks
-        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.module-tidy.outcome != 'success' || steps.vet.outcome != 'success' || steps.build.outcome != 'success' || steps.race.outcome != 'success' || steps.benchmarks.outcome != 'success') }}
+        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.module-tidy.outcome != 'success' || steps.vet.outcome != 'success' || steps.build.outcome != 'success' || steps.race.outcome != 'success' || steps.process-kill.outcome != 'success' || steps.benchmarks.outcome != 'success') }}
         run: exit 1
       - name: Validate populated Go CI cache
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
@@ -255,6 +269,8 @@ jobs:
         run: |
           sh -n docker/entrypoint.sh
           sh -n docker/smoke-test.sh
+          sh -n docker/resume-kill-test.sh
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' docker/resume-kill-fixture.py
 
       - name: Validate docker-compose.yml
         if: ${{ needs.changes.outputs.skip_app == 'false' }}
@@ -295,8 +311,19 @@ jobs:
           set -eu
           test "$(docker image inspect --format '{{.Architecture}}' hfdesk:ci)" = "${{ matrix.platform }}"
           sh docker/smoke-test.sh hfdesk:ci
+
+      # Hard-kill the server mid-download, restart the same container on the
+      # same /data volume, and require the acknowledged job to be restored and
+      # resumable to completion through the HTTP API, without manual staging
+      # cleanup. It runs on both matrix platforms: the image is built natively
+      # for each, and the arm64 job must not silently lose the check.
+      - name: Resume after a container kill
+        id: docker-resume
+        if: ${{ needs.changes.outputs.skip_app == 'false' }}
+        run: timeout -k 30 600 sh docker/resume-kill-test.sh hfdesk:ci
+
       - name: Require actual Docker checks
-        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.docker-image.outcome != 'success' || steps.docker-smoke.outcome != 'success') }}
+        if: ${{ needs.changes.outputs.skip_app == 'false' && (steps.docker-image.outcome != 'success' || steps.docker-smoke.outcome != 'success' || steps.docker-resume.outcome != 'success') }}
         run: exit 1
       - name: Save populated Go Docker caches
         if: ${{ steps.go-cache.outputs.needs-save == 'true' }}

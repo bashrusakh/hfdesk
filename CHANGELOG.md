@@ -9,6 +9,10 @@ User-visible changes, newest first. Long-form notes live in
 
 - The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
 
+### Fixed
+
+- Download jobs acknowledged by the API are written to the jobs state file before they start, and an accepted resume/retry is persisted before it can run. A server restart or reboot therefore restores them instead of losing them. The write is flushed before it is acknowledged (file and parent directory on Unix, a write-through move on Windows), so a process kill or orderly reboot cannot lose it; an abrupt power loss is covered on Unix, while Windows guarantees only that the move reached disk. A failed state write is reported to the caller (`500`) rather than starting an untracked transfer. An existing but unreadable state file is preserved instead of being replaced by an empty baseline (#273).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
