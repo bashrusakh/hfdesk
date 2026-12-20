@@ -350,10 +350,7 @@ func TestCleanupJobPartFiles_HFCacheBlobStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence, err := realm.fenceProof(filepath.Join(blobsDir, sha))
-	if err != nil {
-		t.Fatal(err)
-	}
+	fence := mustFenceProof(t, realm, filepath.Join(blobsDir, sha))
 
 	tracked := map[string]string{
 		"tmp-" + sha:                      "completed temp window residue",
@@ -418,10 +415,7 @@ func TestCleanupJobPartFiles_LegacyRangedStaging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence, err := realm.fenceProof(filepath.Join(repoDir, "model.bin"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	fence := mustFenceProof(t, realm, filepath.Join(repoDir, "model.bin"))
 	for name, body := range files {
 		if strings.HasSuffix(name, ".meta") {
 			record, err := json.Marshal(IncompleteMeta{LockFenced: true, OwnershipFence: fence})

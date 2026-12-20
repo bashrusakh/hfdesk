@@ -49,10 +49,7 @@ func TestV4ResumeAndCleanupRequireCurrentFenceOrIndependentDeath(t *testing.T) {
 			if err := os.WriteFile(staging, payload, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			currentFence, err := realm.fenceProof(blobPath)
-			if err != nil {
-				t.Fatal(err)
-			}
+			currentFence := mustFenceProof(t, realm, blobPath)
 			recordFence := tc.fence
 			if tc.name == "current realm and blob key" {
 				recordFence = currentFence
@@ -189,10 +186,7 @@ func TestFinalizeBlobRefusesLegacyFenceAndAcceptsCurrentFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta.OwnershipFence, err = realm.fenceProof(blob)
-	if err != nil {
-		t.Fatal(err)
-	}
+	meta.OwnershipFence = mustFenceProof(t, realm, blob)
 	writeMeta()
 	if err := repo.FinalizeBlob(sha); err != nil {
 		t.Fatalf("FinalizeBlob with matching current fence: %v", err)

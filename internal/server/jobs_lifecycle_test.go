@@ -295,7 +295,7 @@ func TestJobManagerFinalSnapshotAndNoWritesAfterClose(t *testing.T) {
 		return saveJobsState(path, jobs)
 	}
 	m.Quiesce()
-	if !m.ResumeJob("paused") {
+	if !resumeJob(m, "paused") {
 		t.Fatal("resume mutation should be admitted while fenced")
 	}
 	if got, _ := m.GetJob("paused"); got.Status != JobStatusQueued || got.starting {
@@ -308,7 +308,7 @@ func TestJobManagerFinalSnapshotAndNoWritesAfterClose(t *testing.T) {
 	if len(loaded) != 1 || loaded[0].Status != JobStatusPaused {
 		t.Fatalf("final snapshot did not include unsaved mutation: %#v", loaded)
 	}
-	if m.CancelJob("paused") || m.PauseJob("paused") || m.ResumeJob("paused") || m.RetryJob("paused") {
+	if m.CancelJob("paused") || m.PauseJob("paused") || resumeJob(m, "paused") || retryJob(m, "paused") {
 		t.Fatal("mutator succeeded after stopping")
 	}
 	if result, _ := m.DismissJobResult("paused"); result == DismissJobOK {
@@ -320,8 +320,8 @@ func TestJobManagerFinalSnapshotAndNoWritesAfterClose(t *testing.T) {
 	if err := m.saveState(); !errors.Is(err, errJobManagerPersistenceClosed) {
 		t.Fatalf("late save error = %v, want persistence closed", err)
 	}
-	if calls != 1 {
-		t.Fatalf("late save wrote state: persistence calls = %d", calls)
+	if calls != 2 {
+		t.Fatalf("persistence calls = %d, want admitted resume + final snapshot", calls)
 	}
 }
 

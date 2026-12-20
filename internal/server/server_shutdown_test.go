@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -37,9 +38,14 @@ func TestServerShutdownDrainsHandlerBeforeFinalJobSnapshot(t *testing.T) {
 	})
 	finalWriteStarted := make(chan struct{})
 	allowFinalWrite := make(chan struct{})
+	var writes atomic.Int32
 	m.persistStateFile = func(path string, jobs []*Job) error {
-		close(finalWriteStarted)
-		<-allowFinalWrite
+		// The handler's create must complete its durable admission; only the
+		// manager's final shutdown snapshot is held here.
+		if writes.Add(1) == 2 {
+			close(finalWriteStarted)
+			<-allowFinalWrite
+		}
 		return saveJobsState(path, jobs)
 	}
 

@@ -128,10 +128,7 @@ func TestDownload_FreeLockFencedRecordWithLivePIDResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta.OwnershipFence, err = realm.fenceProof(filepath.Join(blobsDir, sha))
-	if err != nil {
-		t.Fatal(err)
-	}
+	meta.OwnershipFence = mustFenceProof(t, realm, filepath.Join(blobsDir, sha))
 	meta.ProofPending = false
 	if err := writeStagingMeta(staging+".meta", meta); err != nil {
 		t.Fatal(err)

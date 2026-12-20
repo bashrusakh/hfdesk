@@ -88,6 +88,10 @@ type Job struct {
 	cancel     context.CancelFunc `json:"-"`
 	generation int                `json:"-"` // Tracks which runJob instance is current
 	starting   bool               `json:"-"` // Dispatched to a runJob goroutine but not yet Running (scheduler gate)
+	dispatchID uint64             `json:"-"` // Dispatch that owns starting; a worker resolves only its own
+
+	// admission owns the tentative state until its durable write resolves.
+	admission *jobAdmission `json:"-"`
 
 	// resumeFloor is the monotonic floor on Progress.DownloadedBytes
 	// during the recovery window that starts when ResumeJob re-queues a
@@ -128,6 +132,22 @@ type Job struct {
 	// atomics; copying the pointer does not.
 	partialFilesPtr *map[string]struct{}
 	partialFilesMu  *sync.Mutex `json:"-"`
+}
+
+// jobAdmission is the ownership token of one in-flight durable admission
+// (create, resume or retry): only the admission still referenced by
+// Job.admission may resolve or roll back that transition.
+type jobAdmission struct {
+	// prev is the job's last durable state at installation (stand-in for saves).
+	prev *Job
+	// committed reports that this admission's own state reached disk; it is
+	// set under m.mu before saveMu is released.
+	committed bool
+	// written is the owner's snapshot included in that successful write: the
+	// exact state this transition committed, immutable once set.
+	written *Job
+	// done closes when the admission is resolved; create dedup waits on it.
+	done chan struct{}
 }
 
 // speedSample is one (time, cumulative-transferred-bytes) point in a job's
@@ -213,6 +233,7 @@ type JobManager struct {
 	closeDone         chan struct{}
 	closeErr          error
 	historyErr        error // guarded by mu; terminal history writes finish before runWG.Done
+	stateLoadErr      error // guarded by mu; unreadable startup state is preserved, never overwritten
 	appendHistory     func(*Job) error
 	listeners         []chan *Job
 	listenerMu        sync.RWMutex
@@ -252,6 +273,14 @@ const wsBroadcastMinGap = 250 * time.Millisecond
 
 var errJobManagerStopping = errors.New("job manager is stopping")
 var errJobManagerPersistenceClosed = errors.New("job manager persistence is closed")
+
+// errJobAdmissionSuperseded reports a transition replaced before its state was
+// committed; the newer state wins.
+var errJobAdmissionSuperseded = errors.New("job transition was superseded")
+
+func supersededAdmissionError(jobID string) error {
+	return fmt.Errorf("job %s was superseded before its state was persisted: %w", jobID, errJobAdmissionSuperseded)
+}
 
 func NewJobManager(cfg Config, wsHub *WSHub) *JobManager {
 	return newJobManagerWithStatePath(cfg.captureCacheEnvironment(), wsHub, JobsStatePath())
@@ -299,14 +328,19 @@ func (m *JobManager) LoadState() {
 
 	jobs, err := m.loadStateFile(m.statePath)
 	if err != nil {
+		m.mu.Lock()
+		m.stateLoadErr = err
+		m.mu.Unlock()
 		jobsLog.Warn("could not load jobs state", "error", err)
-		return
-	}
-	if len(jobs) == 0 {
 		return
 	}
 	m.mu.Lock()
 	if m.stopping {
+		m.mu.Unlock()
+		return
+	}
+	m.stateLoadErr = nil
+	if len(jobs) == 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -347,6 +381,13 @@ func (m *JobManager) LoadState() {
 // saveState serializes snapshot creation and commit so an older snapshot
 // cannot overwrite a newer one. It must not be called while m.mu is held.
 func (m *JobManager) saveState() error {
+	return m.saveAdmissionState(nil)
+}
+
+// saveAdmissionState is saveState for an admission's own write: owner becomes
+// durable while other in-flight admissions serialize as their last durable
+// state, and owner is marked committed only if the snapshot included it.
+func (m *JobManager) saveAdmissionState(owner *jobAdmission) error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 	if m.persistenceClosed {
@@ -354,13 +395,46 @@ func (m *JobManager) saveState() error {
 	}
 
 	m.mu.RLock()
+	loadErr := m.stateLoadErr
 	snapshot := make([]*Job, 0, len(m.jobs))
+	ownerIncluded := false
+	var ownerView *Job
 	for _, j := range m.jobs {
-		snapshot = append(snapshot, m.cloneJobLocked(j))
+		view := durableJobViewLocked(j, owner)
+		if view == nil {
+			continue
+		}
+		clone := m.cloneJobLocked(view)
+		if owner != nil && j.admission == owner {
+			ownerIncluded = true
+			ownerView = clone
+		}
+		snapshot = append(snapshot, clone)
 	}
 	m.mu.RUnlock()
 
-	return m.persistStateFile(m.statePath, snapshot)
+	if loadErr != nil {
+		return unreadableStateError(loadErr)
+	}
+	if err := m.persistStateFile(m.statePath, snapshot); err != nil {
+		return err
+	}
+	if owner != nil && ownerIncluded {
+		// Mark durable before releasing saveMu so the next save sees it committed.
+		m.mu.Lock()
+		owner.committed = true
+		owner.written = ownerView
+		m.mu.Unlock()
+	}
+	return nil
+}
+
+// errJobsStateUnreadable marks an unreadable startup state file: saves refuse
+// to replace it with a snapshot that omits its jobs.
+var errJobsStateUnreadable = errors.New("jobs state is unreadable")
+
+func unreadableStateError(loadErr error) error {
+	return fmt.Errorf("%w: refusing to overwrite it: %w", errJobsStateUnreadable, loadErr)
 }
 
 // Quiesce fences scheduling while allowing already-admitted mutations to finish.
@@ -423,12 +497,18 @@ func (m *JobManager) finishClose() {
 	m.saveMu.Lock()
 	m.mu.RLock()
 	historyErr := m.historyErr
+	loadErr := m.stateLoadErr
 	snapshot := make([]*Job, 0, len(m.jobs))
 	for _, job := range m.jobs {
 		snapshot = append(snapshot, m.cloneJobLocked(job))
 	}
 	m.mu.RUnlock()
-	err := m.persistStateFile(m.statePath, snapshot)
+	var err error
+	if loadErr != nil {
+		err = unreadableStateError(loadErr)
+	} else {
+		err = m.persistStateFile(m.statePath, snapshot)
+	}
 	m.persistenceClosed = true
 	m.saveMu.Unlock()
 
@@ -481,6 +561,7 @@ func (m *JobManager) cloneJobLocked(j *Job) *Job {
 
 	clone := *j
 	clone.cancel = nil
+	clone.admission = nil
 	clone.partialFilesPtr = nil
 	// clone.partialFilesMu still points at the live job's mutex.
 	// Normal snapshot consumers do not need it; internal cleanup paths
@@ -521,6 +602,34 @@ func (m *JobManager) cloneJobLocked(j *Job) *Job {
 		clone.EndedAt = &t
 	}
 	return &clone
+}
+
+// supersedeAdmissionLocked detaches j's in-flight admission so its write result
+// cannot clear the newer owner; the superseding operation owns resolution now,
+// so the waiter channel is released here. m.mu must be held.
+func supersedeAdmissionLocked(job *Job) {
+	if adm := job.admission; adm != nil {
+		job.admission = nil
+		close(adm.done)
+	}
+}
+
+// admissionPendingLocked reports whether j's visible state still waits for its
+// durable write; a committed admission is already on disk and may dispatch.
+func admissionPendingLocked(j *Job) bool {
+	return j.admission != nil && !j.admission.committed
+}
+
+// durableJobViewLocked returns the state j contributes to a durable snapshot:
+// itself, or its last durable state while an uncommitted admission other than
+// owner (the admission this snapshot commits) is still writing. nil means j has
+// no durable state yet. m.mu must be held.
+func durableJobViewLocked(j *Job, owner *jobAdmission) *Job {
+	if adm := j.admission; adm != nil && adm != owner && !adm.committed {
+		// prev may be shared with the live job after a rollback.
+		return adm.prev
+	}
+	return j
 }
 
 // stringSlicesEqual reports whether two string slices contain the same
@@ -684,11 +793,30 @@ resolveRequest:
 		m.mu.Unlock()
 		return nil, false, errJobManagerStopping
 	}
-	for _, existing := range m.jobs {
-		if sameJobRequest(existing, req, revision, reqDestKey, hubDir, flat) {
+	// Deduplicate only against a durable job: an in-flight one may still fail and vanish.
+	for {
+		var pending <-chan struct{}
+		for _, existing := range m.jobs {
+			if !sameJobRequest(existing, req, revision, reqDestKey, hubDir, flat) {
+				continue
+			}
+			if adm := existing.admission; adm != nil && !adm.committed {
+				pending = adm.done
+				break
+			}
 			snapshot := m.cloneJobLocked(existing)
 			m.mu.Unlock()
 			return snapshot, true, nil
+		}
+		if pending == nil {
+			break
+		}
+		m.mu.Unlock()
+		<-pending
+		m.mu.Lock()
+		if m.stopping {
+			m.mu.Unlock()
+			return nil, false, errJobManagerStopping
 		}
 	}
 
@@ -780,6 +908,14 @@ resolveRequest:
 		// inventory snapshot changed; an equal concurrent admission wins.
 		for _, existing := range m.jobs {
 			if sameJobRequest(existing, req, revision, reqDestKey, hubDir, flat) {
+				if adm := existing.admission; adm != nil && !adm.committed {
+					// Not durable yet: wait for the outcome instead of
+					// acknowledging a job that may disappear.
+					a.Close()
+					m.mu.Unlock()
+					<-adm.done
+					goto resolveRequest
+				}
 				a.Close()
 				snapshot := m.cloneJobLocked(existing)
 				m.mu.Unlock()
@@ -809,33 +945,117 @@ resolveRequest:
 			return nil, false, errSelectionWriterBusy
 		}
 		m.opWG.Add(1)
-		m.jobs[job.ID] = job
-		m.signalWriteDecisionLocked()
-		m.dispatchLocked()
-		snapshot := m.cloneJobLocked(job)
-		m.mu.Unlock()
-		m.notifyListeners(snapshot)
+		snapshot, view, err := m.admitCreatedJob(job)
 		m.opWG.Done()
+		if err != nil {
+			return nil, false, err
+		}
+		m.notifyListeners(view)
 		return snapshot, false, nil
 	}
 
 	m.opWG.Add(1)
 	defer m.opWG.Done()
-	m.jobs[job.ID] = job
-	m.signalWriteDecisionLocked()
-	// Queue the job and let the scheduler start it only if we're under the
-	// max-active limit; otherwise it waits as 'queued'.
-	m.dispatchLocked()
-	snapshot := m.cloneJobLocked(job)
-	m.mu.Unlock()
-	m.notifyListeners(snapshot)
+	// The scheduler holds the queued job until this state is durable.
+	snapshot, view, err := m.admitCreatedJob(job)
+	if err != nil {
+		return nil, false, err
+	}
+	m.notifyListeners(view)
 
 	return snapshot, false, nil
 }
 
+// admitCreatedJob registers a new job and returns only after its state is
+// durable. The returned acknowledged snapshot is what the write committed;
+// broadcast is a replacement durable view for listeners, non-nil only when a
+// newer owner superseded the admission. The caller holds m.mu and the op lease;
+// m.mu is released on return.
+func (m *JobManager) admitCreatedJob(job *Job) (acknowledged, broadcast *Job, err error) {
+	adm := &jobAdmission{done: make(chan struct{})}
+	job.admission = adm
+	m.jobs[job.ID] = job
+	m.signalWriteDecisionLocked()
+	acknowledged, broadcast, err = m.commitCreateAdmission(job, adm)
+	if err != nil {
+		return nil, nil, fmt.Errorf("job %s could not be persisted before it started: %w", job.ID, err)
+	}
+	return acknowledged, broadcast, nil
+}
+
+// settleAdmission resolves an admission after its own state write.
+// acknowledged is exactly the state this admission's write committed;
+// broadcast is the durable projection listeners should see and is non-nil only
+// when a newer owner superseded this admission while it was writing. A
+// superseded admission leaves the newer owner alone and succeeds only if its
+// own state was committed; otherwise rollback runs under m.mu and err is
+// returned. m.mu must be held on entry; it is released before returning.
+func (m *JobManager) settleAdmission(job *Job, adm *jobAdmission, err error, rollback func()) (*Job, *Job, error) {
+	m.mu.Lock()
+	registered := m.jobs[job.ID] == job
+	if !registered || job.admission != adm {
+		// Superseded while writing: the newer owner is authoritative for
+		// listeners, so broadcast its durable view. The caller is acknowledged
+		// only with the state this admission actually wrote: the newer owner's
+		// state may not be durable yet, and handing it out as this transition's
+		// result would acknowledge a write that never happened.
+		m.dispatchLocked()
+		var acknowledged, broadcast *Job
+		if registered {
+			if view := durableJobViewLocked(job, nil); view != nil {
+				broadcast = m.cloneJobLocked(view)
+			}
+			if adm.committed && adm.written != nil {
+				acknowledged = m.cloneJobLocked(adm.written)
+			}
+		}
+		m.mu.Unlock()
+		if err != nil {
+			return nil, nil, err
+		}
+		if acknowledged == nil {
+			return nil, nil, supersededAdmissionError(job.ID)
+		}
+		if broadcast == nil {
+			broadcast = acknowledged
+		}
+		return acknowledged, broadcast, nil
+	}
+	if err != nil {
+		rollback()
+		job.admission = nil
+		close(adm.done)
+		// The FIFO head is no longer gated: let a younger durable job start.
+		m.dispatchLocked()
+		m.mu.Unlock()
+		return nil, nil, err
+	}
+	job.admission = nil
+	close(adm.done)
+	m.dispatchLocked()
+	acknowledged := m.cloneJobLocked(job)
+	m.mu.Unlock()
+	return acknowledged, acknowledged, nil
+}
+
+// commitCreateAdmission makes a just-registered job durable before it may be
+// dispatched: durable or honestly failed, never an untracked transfer. m.mu is
+// held on entry and released on return.
+func (m *JobManager) commitCreateAdmission(job *Job, adm *jobAdmission) (*Job, *Job, error) {
+	m.mu.Unlock()
+	err := m.saveAdmissionState(adm)
+	return m.settleAdmission(job, adm, err, func() {
+		// Still the owner and never durable: remove it.
+		delete(m.jobs, job.ID)
+		m.bumpWriteDecisionLocked()
+	})
+}
+
 // GetJob retrieves a snapshot of a job by ID. The returned pointer is a
 // standalone copy; the caller can read its fields without racing against
-// the runJob goroutine that owns the live version in m.jobs.
+// the runJob goroutine that owns the live version in m.jobs. Like ListJobs, it
+// reports durable state: a tentative admission is represented by its last
+// durable state, and a job with none yet is not found.
 func (m *JobManager) GetJob(id string) (*Job, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -843,19 +1063,25 @@ func (m *JobManager) GetJob(id string) (*Job, bool) {
 	if !ok {
 		return nil, false
 	}
-	return m.cloneJobLocked(job), true
+	view := durableJobViewLocked(job, nil)
+	if view == nil {
+		return nil, false
+	}
+	return m.cloneJobLocked(view), true
 }
 
 // ListJobs returns snapshots of all jobs. Each returned *Job is an
 // independent copy — safe to JSON-encode or hand to the WebSocket hub
-// without holding any lock.
+// without holding any lock. A tentative admission is represented by its last durable state.
 func (m *JobManager) ListJobs() []*Job {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	jobs := make([]*Job, 0, len(m.jobs))
 	for _, job := range m.jobs {
-		jobs = append(jobs, m.cloneJobLocked(job))
+		if view := durableJobViewLocked(job, nil); view != nil {
+			jobs = append(jobs, m.cloneJobLocked(view))
+		}
 	}
 	return jobs
 }
@@ -880,24 +1106,39 @@ func (m *JobManager) CancelJob(id string) bool {
 	m.opWG.Add(1)
 	defer m.opWG.Done()
 
-	wasPaused := job.Status == JobStatusPaused
+	// Only a claimed run (Running) owns its partial cleanup through the
+	// downloader's cancellation callback: under m.mu a queued job cannot have
+	// a claiming runner (the claim sets Running) and a paused one has exited,
+	// so their tracked partials belong to an exited run and are cleaned here.
+	cleanupPartials := job.Status == JobStatusQueued || job.Status == JobStatusPaused
+
+	// A pending resume/retry may already have replaced the durable state with
+	// a tentative reset (Files cleared, progress zeroed). Cancellation
+	// supersedes that admission, so the cancelled record must describe the
+	// last durable run instead of a reset that never reached disk.
+	if adm := job.admission; adm != nil && !adm.committed && adm.prev != nil {
+		restoreRestartStateLocked(job, adm.prev)
+	}
 
 	if job.cancel != nil {
 		job.cancel()
 	}
 	job.Status = JobStatusCancelled
 	job.Phase = ""
+	// Cancellation supersedes an in-flight admission: its late write result
+	// must not clear this ownership or dispatch the tentative entry.
+	supersedeAdmissionLocked(job)
 	m.signalWriteDecisionLocked()
 	now := time.Now()
 	job.EndedAt = &now
 	snapshot := m.cloneJobLocked(job)
 	m.mu.Unlock()
 
-	// If the job was paused, the download goroutine has already exited and
-	// won't run its cleanup callback. Clean up partial .part files here so
-	// pause → cancel does not leak disk space. Direct-cancel jobs are
-	// already handled by the in-flight callback in runJob.
-	if wasPaused {
+	// If the job was paused or queued, no runner owns its partial cleanup
+	// (see cleanupPartials above). Clean up partial .part files here so a
+	// pause → cancel or an unclaimed resume → cancel does not leak disk space.
+	// Direct-cancel jobs are already handled by the in-flight callback in runJob.
+	if cleanupPartials {
 		m.cleanupPausedJobPartFiles(job)
 	}
 
@@ -940,33 +1181,32 @@ func (m *JobManager) PauseJob(id string) bool {
 	return true
 }
 
-// ResumeJob resumes a paused job.
-func (m *JobManager) ResumeJob(id string) bool {
+// ResumeJobResult distinguishes an ineligible job (false, nil) from a resume
+// that was accepted but could not be made durable (false, err).
+func (m *JobManager) ResumeJobResult(id string) (bool, error) {
 	return m.restartJob(id, false)
 }
 
-// RetryJob restarts a failed or cancelled job using its original
-// parameters. The job keeps its ID but its progress is reset and it is
-// re-queued and run again. Already-downloaded files are skipped by the
-// downloader, so a retry resumes where it left off.
-func (m *JobManager) RetryJob(id string) bool {
+// RetryJobResult distinguishes an ineligible job (false, nil) from a retry
+// that was accepted but could not be made durable (false, err).
+func (m *JobManager) RetryJobResult(id string) (bool, error) {
 	return m.restartJob(id, true)
 }
 
 // restartJob admits a resume/retry transition. Selected-delete reservations
-// require filesystem inventory, so that evidence is gathered without m.mu and
-// committed only if the complete manager decision is still the one observed.
-func (m *JobManager) restartJob(id string, retry bool) bool {
+// need filesystem inventory, gathered without m.mu and committed only if the
+// decision is unchanged. A true result means the reset state is persisted.
+func (m *JobManager) restartJob(id string, retry bool) (bool, error) {
 	const maxAttempts = 3
 	m.mu.Lock()
 	if m.stopping {
 		m.mu.Unlock()
-		return false
+		return false, nil
 	}
 	job, ok := m.jobs[id]
 	if !ok || !restartStatusAllowed(job.Status, retry) || jobDestinationBase(job) == "" {
 		m.mu.Unlock()
-		return false
+		return false, nil
 	}
 	// Register before unlocking: Close fences new work then drains this
 	// operation, including inventory collection and any revalidation retry.
@@ -978,22 +1218,24 @@ func (m *JobManager) restartJob(id string, retry bool) bool {
 		m.mu.Lock()
 		if m.stopping {
 			m.mu.Unlock()
-			return false
+			return false, nil
 		}
 		job, ok = m.jobs[id]
 		if !ok || !restartStatusAllowed(job.Status, retry) || jobDestinationBase(job) == "" {
 			m.mu.Unlock()
-			return false
+			return false, nil
 		}
 		if len(m.deleteReservations) == 0 {
 			if m.jobBlockedByDeleteLocked(job) {
 				m.mu.Unlock()
-				return false
+				return false, nil
 			}
-			snapshot := resetAndQueueRestartLocked(m, job, retry)
-			m.mu.Unlock()
-			m.notifyListeners(snapshot)
-			return true
+			_, view, err := m.commitRestartAdmission(job, retry)
+			if err != nil {
+				return false, fmt.Errorf("job %s could not be persisted before it restarted: %w", job.ID, err)
+			}
+			m.notifyListeners(view)
+			return true, nil
 		}
 
 		start := m.captureWriteDecisionLocked()
@@ -1040,13 +1282,13 @@ func (m *JobManager) restartJob(id string, retry bool) bool {
 		if m.stopping {
 			a.Close()
 			m.mu.Unlock()
-			return false
+			return false, nil
 		}
 		current, exists := m.jobs[id]
 		if !exists || !restartStatusAllowed(current.Status, retry) || jobDestinationBase(current) == "" {
 			a.Close()
 			m.mu.Unlock()
-			return false
+			return false, nil
 		}
 		if current != pointers[id] {
 			a.Close()
@@ -1069,14 +1311,47 @@ func (m *JobManager) restartJob(id string, retry bool) bool {
 		}
 		if blocked {
 			m.mu.Unlock()
-			return false
+			return false, nil
 		}
-		snapshot := resetAndQueueRestartLocked(m, current, retry)
-		m.mu.Unlock()
-		m.notifyListeners(snapshot)
-		return true
+		_, view, err := m.commitRestartAdmission(current, retry)
+		if err != nil {
+			return false, fmt.Errorf("job %s could not be persisted before it restarted: %w", current.ID, err)
+		}
+		m.notifyListeners(view)
+		return true, nil
 	}
-	return false
+	return false, nil
+}
+
+// commitRestartAdmission queues an already-validated resume/retry and persists
+// it before dispatch, rolling the visible fields back on a failed write. A
+// superseded admission leaves the newer owner alone and succeeds only if its
+// own state was committed. m.mu is released while persisting.
+func (m *JobManager) commitRestartAdmission(job *Job, retry bool) (*Job, *Job, error) {
+	adm := &jobAdmission{prev: m.cloneJobLocked(job), done: make(chan struct{})}
+	supersedeAdmissionLocked(job)
+	job.admission = adm
+	resetAndQueueRestartLocked(m, job, retry)
+	m.mu.Unlock()
+
+	err := m.saveAdmissionState(adm)
+	return m.settleAdmission(job, adm, err, func() {
+		// The queue reset is not durable: put the visible fields back.
+		restoreRestartStateLocked(job, adm.prev)
+		m.bumpWriteDecisionLocked()
+	})
+}
+
+// restoreRestartStateLocked restores a rejected resume/retry to its pre-reset
+// state, except the generation advance. Files is deep-copied to avoid aliasing.
+func restoreRestartStateLocked(job, previous *Job) {
+	job.Status = previous.Status
+	job.Phase = previous.Phase
+	job.Error = previous.Error
+	job.EndedAt = previous.EndedAt
+	job.Progress = previous.Progress
+	job.resumeFloor = previous.resumeFloor
+	job.Files = append([]JobFileProgress(nil), previous.Files...)
 }
 
 func restartStatusAllowed(status JobStatus, retry bool) bool {
@@ -1279,6 +1554,11 @@ func (m *JobManager) dispatchLocked() {
 		if active >= limit {
 			break
 		}
+		// A pending admission holds the FIFO queue: never start it before its
+		// state is durable, and let no younger job route around it.
+		if admissionPendingLocked(j) {
+			break
+		}
 		// Restored legacy state can contain destinations that new requests
 		// reject. Do not inspect or dispatch such a job; keep FIFO ordering and
 		// leave its saved state available for explicit repair.
@@ -1291,9 +1571,10 @@ func (m *JobManager) dispatchLocked() {
 			break
 		}
 		j.starting = true
+		j.dispatchID++
 		m.runWG.Add(1)
 		activityID := m.registerRunActivityLocked(j)
-		go m.runJob(j, activityID)
+		go m.runJob(j, activityID, j.generation, j.dispatchID)
 		active++
 	}
 }
@@ -1409,13 +1690,14 @@ func (m *JobManager) dispatchWithReservations() {
 				if active >= limit {
 					break
 				}
-				if jobDestinationBase(j) == "" || blocked[j.ID] || hfReservationsBlockSnapshot(current, j) {
+				if admissionPendingLocked(j) || jobDestinationBase(j) == "" || blocked[j.ID] || hfReservationsBlockSnapshot(current, j) {
 					break
 				}
 				j.starting = true
+				j.dispatchID++
 				m.runWG.Add(1)
 				activityID := m.registerRunActivityLocked(j)
-				go m.runJob(j, activityID)
+				go m.runJob(j, activityID, j.generation, j.dispatchID)
 				active++
 			}
 		}
@@ -1842,7 +2124,10 @@ func applyJobProgress(job *Job, evt hfdownloader.ProgressEvent, now time.Time) {
 	}
 }
 
-func (m *JobManager) runJob(job *Job, activityID uint64) {
+// runJob executes one dispatch. dispatchGeneration and dispatchID identify its
+// queued state: a later transition may retire it while the goroutine is parked,
+// and the worker must then neither claim the newer state nor clear its gate.
+func (m *JobManager) runJob(job *Job, activityID uint64, dispatchGeneration int, dispatchID uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
 		cancel()
@@ -1857,8 +2142,15 @@ func (m *JobManager) runJob(job *Job, activityID uint64) {
 	}()
 
 	m.mu.Lock()
-	if m.fenced {
+	ownsDispatch := job.dispatchID == dispatchID
+	if ownsDispatch {
 		job.starting = false
+	}
+	if m.fenced || !ownsDispatch || job.generation != dispatchGeneration ||
+		job.Status != JobStatusQueued || admissionPendingLocked(job) {
+		// This dispatch no longer owns the job (cancelled, retried, re-limited
+		// or closed): claiming would run a state whose admission never committed.
+		m.dispatchLocked()
 		m.mu.Unlock()
 		return
 	}
@@ -1866,7 +2158,6 @@ func (m *JobManager) runJob(job *Job, activityID uint64) {
 	job.generation++
 	myGeneration := job.generation // Track which generation we are
 	job.Status = JobStatusRunning
-	job.starting = false
 	m.signalWriteDecisionLocked()
 	job.Phase = ""
 	now := time.Now()
@@ -2049,8 +2340,9 @@ func (m *JobManager) runJob(job *Job, activityID uint64) {
 }
 
 // cleanupPausedJobPartFiles cleans tracked partials after the job's runJob has exited.
-// CancelJob and DismissJobResult use it for paused jobs; destinations come from
-// Settings.OnPartialFile in the last run. An empty tracker is a no-op.
+// CancelJob uses it for a paused job and for a queued job whose dispatch never
+// claimed the run; DismissJobResult uses it for paused jobs. Destinations come
+// from Settings.OnPartialFile in the last run. An empty tracker is a no-op.
 // CleanupJobPartFiles logs and skips missing paths and removal failures.
 func (m *JobManager) cleanupPausedJobPartFiles(job *Job) {
 	dsts := m.snapshotPartialFiles(job)

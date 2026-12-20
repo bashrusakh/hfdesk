@@ -36,14 +36,14 @@ func TestRemoveStagingArtifacts_MetaFirstFailurePreservesPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	acquireTestDomain(t, filepath.Join(tmpDir, "x"))
-	removeStagingArtifactsIfUnowned(staging, metaPath)
+	removeStagingArtifactsIfUnowned(staging, metaPath, nil)
 	if _, err := os.Stat(staging); err != nil {
 		t.Fatalf("payload was removed after the record removal failed: %v", err)
 	}
 	if err := os.RemoveAll(metaPath); err != nil {
 		t.Fatal(err)
 	}
-	removeStagingArtifactsIfUnowned(staging, metaPath)
+	removeStagingArtifactsIfUnowned(staging, metaPath, nil)
 	if _, err := os.Stat(staging); !os.IsNotExist(err) {
 		t.Errorf("payload survived a successful metadata removal, stat err=%v", err)
 	}
@@ -225,10 +225,7 @@ func TestCheckBlob_OwnershipIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign.OwnershipFence, err = realm.fenceProof(repo.BlobPath(sha))
-	if err != nil {
-		t.Fatal(err)
-	}
+	foreign.OwnershipFence = mustFenceProof(t, realm, repo.BlobPath(sha))
 	if err := writeStagingMeta(repo.IncompleteMetaPath(sha), &foreign); err != nil {
 		t.Fatal(err)
 	}

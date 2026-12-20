@@ -388,7 +388,8 @@ type IncompleteMeta struct {
 	// Host permits same-host PID liveness checks; an empty or different host disables that evidence.
 	Host string `json:"host,omitempty"`
 	// LockFenced marks a scope-protected record; alone it is not current proof.
-	// OwnershipFence binds that claim to the external realm and item key.
+	// OwnershipFence binds that claim to the held realm and item-path lock; a
+	// former full-identity flat value is an exact-match legacy input only.
 	LockFenced     bool   `json:"lock_fenced,omitempty"`
 	OwnershipFence string `json:"ownership_fence,omitempty"`
 	// Version identifies the record format; only the current version is resumable.
@@ -513,11 +514,11 @@ func (r *RepoDir) checkBlobContext(ctx context.Context, sha256 string) (BlobStat
 		return BlobStale, nil, nil
 	}
 
-	fence, err := realm.fenceProof(blobPath)
+	proofs, err := realm.fenceProofs(blobPath)
 	if err != nil {
 		return BlobOwnershipUnknown, meta, fmt.Errorf("%w: cannot identify the blob ownership key: %w", ErrBlobOwnershipUnknown, err)
 	}
-	if stagingMetaOwnershipProven(meta, fence) {
+	if stagingMetaOwnershipProven(meta, proofs) {
 		return BlobStale, meta, nil
 	}
 	return BlobDownloading, meta, nil
@@ -563,7 +564,7 @@ func (r *RepoDir) FinalizeBlob(sha256 string) error {
 	defer domain.release()
 
 	meta, metaErr := r.readIncompleteMeta(r.IncompleteMetaPath(sha256))
-	if metaErr == nil && !stagingMetaOwnershipProven(meta, domain.ownershipFenceProof()) {
+	if metaErr == nil && !stagingMetaOwnershipProven(meta, domain.ownershipFenceProofs()) {
 		return newStagingUnprovenOwnerError(PlanItem{SHA256: sha256}, incompletePath, r.IncompleteMetaPath(sha256))
 	}
 	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
