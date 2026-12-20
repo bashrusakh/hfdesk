@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -58,6 +59,16 @@ func saveJobsStateLocked(path string, jobs []*Job) error {
 	return replaceJobsStateFile(path, data, defaultStateFileOps{})
 }
 
+// stateDirUnsynced records, per state directory, the parent entries whose sync
+// failed on an earlier save. stateMu guards it, since ensureStateDir runs on
+// the serialized save path. Those directories usually survive the failure: the
+// state, history and targets files already live inside them, so they cannot be
+// removed. A retry would then find them existing, sync nothing, and could
+// acknowledge an admission whose parent entry is still not durable. Retrying
+// the recorded parents keeps later saves from adding a directory sync of their
+// own.
+var stateDirUnsynced = map[string][]string{}
+
 // ensureStateDir creates dir like os.MkdirAll and makes every directory it
 // creates durable. Syncing a directory persists its entries, not the
 // directory's own entry in its parent, so a state directory created by this
@@ -79,13 +90,23 @@ func ensureStateDir(dir string, syncDir func(string) error) error {
 	if err := os.MkdirAll(dir, serverDirMode()); err != nil {
 		return err
 	}
+	// Every created level needs its parent entry synced. Parents recorded from
+	// an earlier failed save are retried as well: their directories may still
+	// exist, so the loop above found nothing left to create or sync.
+	parents := append([]string(nil), stateDirUnsynced[dir]...)
 	for _, d := range created {
-		if err := syncDir(filepath.Dir(d)); err != nil {
+		if parent := filepath.Dir(d); !slices.Contains(parents, parent) {
+			parents = append(parents, parent)
+		}
+	}
+	for i, parent := range parents {
+		if err := syncDir(parent); err != nil {
+			stateDirUnsynced[dir] = parents[i:]
 			syncErr := fmt.Errorf("sync state directory parent: %w", err)
-			// The directories exist now, so a retry would find nothing missing
-			// and sync nothing: it could acknowledge a save whose parent entry
-			// is still lost by power loss. Undo this call's creation so the
-			// retry repeats both the creation and the sync.
+			// Undoing this call's creation lets the retry repeat both the
+			// creation and the sync. When that cleanup fails, for example
+			// because a history append already wrote into the directory, the
+			// recorded parents make the retry sync them anyway.
 			var removeErr error
 			for _, createdDir := range created {
 				if err := os.Remove(createdDir); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -95,6 +116,7 @@ func ensureStateDir(dir string, syncDir func(string) error) error {
 			return errors.Join(syncErr, removeErr)
 		}
 	}
+	delete(stateDirUnsynced, dir)
 	return nil
 }
 

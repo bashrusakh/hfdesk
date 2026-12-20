@@ -242,6 +242,59 @@ func TestEnsureStateDirRetryAfterSyncFailure(t *testing.T) {
 	}
 }
 
+// TestEnsureStateDirRetryAfterCleanupFailure proves the retry still syncs the
+// parents when the created directory cannot be removed. The state directory
+// also holds the state, history and targets files, so a concurrent history
+// append can leave it non-empty and the cleanup os.Remove fails. Without a
+// recorded retry the next save would find the directory existing, sync
+// nothing and acknowledge an admission whose parent entry never reached disk.
+func TestEnsureStateDirRetryAfterCleanupFailure(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	syncErr := errors.New("sync failed")
+	populated := false
+	syncDir := func(string) error {
+		if !populated {
+			populated = true
+			// A concurrent history append lands in the new state directory
+			// before the failed save tries to undo the creation.
+			if err := os.WriteFile(filepath.Join(dir, "download_history.json"), []byte("{}"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return syncErr
+	}
+	if err := ensureStateDir(dir, syncDir); !errors.Is(err, syncErr) {
+		t.Fatalf("first ensureStateDir = %v, want %v", err, syncErr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "download_history.json")); err != nil {
+		t.Fatalf("state directory unexpectedly removed: %v", err)
+	}
+
+	var synced []string
+	syncOK := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncOK); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("retry synced parents %v, want %v", synced, want)
+	}
+
+	// Once the parents are durable the retry state is dropped: an existing
+	// state directory costs no further directory sync.
+	synced = nil
+	if err := ensureStateDir(dir, syncOK); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 0 {
+		t.Fatalf("durable state directory synced again: %v", synced)
+	}
+}
+
 func TestSaveLoadJobsStatePathHelpers(t *testing.T) {
 	configHome := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", configHome)
