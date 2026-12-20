@@ -29,6 +29,7 @@ jobs:
           bash .github/scripts/test-release-version.sh
           bash .github/scripts/test-release-aliases.sh
           bash .github/scripts/test-release-recovery.sh
+          bash .github/scripts/test-release-assets.sh
 
       - name: Build the beta application binary
         run: |
