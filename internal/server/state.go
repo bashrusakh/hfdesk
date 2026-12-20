@@ -77,6 +77,13 @@ func loadJobsStateLocked(path string) ([]*Job, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// A missing entry is empty state; an existing one that cannot be
+			// resolved (a dangling symlink) is unreadable, never absent.
+			if _, lerr := os.Lstat(path); lerr == nil {
+				return nil, fmt.Errorf("jobs state %s exists but cannot be read: %w", path, err)
+			} else if !os.IsNotExist(lerr) {
+				return nil, lerr
+			}
 			return nil, nil
 		}
 		return nil, err
@@ -127,6 +134,9 @@ func (defaultStateFileOps) rename(oldpath, newpath string) error {
 func (defaultStateFileOps) remove(path string) error              { return os.Remove(path) }
 func (defaultStateFileOps) stat(path string) (os.FileInfo, error) { return os.Stat(path) }
 
+// errStateReplaceUnsynced marks a state file already replaced but not confirmed durable.
+var errStateReplaceUnsynced = errors.New("jobs state replaced but not confirmed durable")
+
 // replaceJobsStateFile commits a complete state file without truncating the old one.
 func replaceJobsStateFile(path string, data []byte, ops stateFileOps) (retErr error) {
 	tmp, err := ops.createTemp(filepath.Dir(path))
@@ -169,7 +179,11 @@ func replaceJobsStateFile(path string, data []byte, ops stateFileOps) (retErr er
 		return errors.Join(wrapStateErr("write jobs state temp file", writeErr), wrapStateErr("sync jobs state temp file", syncErr), wrapStateErr("close jobs state temp file", closeErr))
 	}
 	if err := ops.rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace jobs state file: %w", err)
+		if !errors.Is(err, errStateReplaceUnsynced) {
+			return fmt.Errorf("replace jobs state file: %w", err)
+		}
+		// Already replaced: keep memory consistent and report the durability limit.
+		jobsLog.Warn("jobs state replaced but not confirmed durable", "path", path, "error", err)
 	}
 	renamed = true
 	return nil

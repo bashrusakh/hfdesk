@@ -1271,7 +1271,7 @@ func TestJobDestFreeze_CacheDirChange(t *testing.T) {
 		svc.Status = JobStatusPaused
 	}
 	mgr.mu.Unlock()
-	if !mgr.ResumeJob(job.ID) {
+	if !resumeJob(mgr, job.ID) {
 		t.Fatal("ResumeJob failed")
 	}
 	// Free the slot and dispatch the resumed job.
@@ -1412,7 +1412,7 @@ func TestJobDestFreeze_ResumeStaysA(t *testing.T) {
 	// Settings change while paused.
 	mgr.UpdateConfig(Config{CacheDir: dirB, MaxActive: 1, Endpoint: guard.endpoint.URL})
 
-	if !mgr.ResumeJob(job.ID) {
+	if !resumeJob(mgr, job.ID) {
 		t.Fatal("ResumeJob failed")
 	}
 	waitJobStatus(t, mgr, job.ID, JobStatusRunning, 10*time.Second)
@@ -1456,7 +1456,7 @@ func TestJobDestFreeze_RetryStaysA(t *testing.T) {
 	// Settings change while failed/cancelled, then retry.
 	mgr.UpdateConfig(Config{CacheDir: dirB, MaxActive: 1, Endpoint: guard.endpoint.URL})
 
-	if !mgr.RetryJob(job.ID) {
+	if !retryJob(mgr, job.ID) {
 		t.Fatal("RetryJob failed")
 	}
 	waitJobStatus(t, mgr, job.ID, JobStatusRunning, 10*time.Second)
@@ -1511,7 +1511,7 @@ func TestJobDestFreeze_LegacyRestoredJobRuns(t *testing.T) {
 	if restored.OutputDir != dirA || restored.HubDir != filepath.Join(dirA, "hub") || restored.DestinationWarning == "" {
 		t.Fatalf("legacy destination should resolve once with a warning, got %+v", restored)
 	}
-	if !mgr.ResumeJob("legacy1") {
+	if !resumeJob(mgr, "legacy1") {
 		t.Fatal("ResumeJob of legacy job failed")
 	}
 	job := waitJobStatus(t, mgr, "legacy1", JobStatusRunning, 10*time.Second)

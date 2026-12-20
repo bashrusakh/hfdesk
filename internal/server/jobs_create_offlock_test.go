@@ -245,8 +245,8 @@ func TestResumeRetryReservationInventoryRunsOffLockAndUnionsTargets(t *testing.T
 		status JobStatus
 		act    func(*JobManager, string) bool
 	}{
-		{"resume", JobStatusPaused, (*JobManager).ResumeJob},
-		{"retry", JobStatusFailed, (*JobManager).RetryJob},
+		{"resume", JobStatusPaused, resumeJob},
+		{"retry", JobStatusFailed, retryJob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -293,8 +293,8 @@ func TestRestartChecksFrozenHFReservationDespiteUnrelatedSelectedDelete(t *testi
 		status JobStatus
 		act    func(*JobManager, string) bool
 	}{
-		{"resume", JobStatusPaused, (*JobManager).ResumeJob},
-		{"retry", JobStatusFailed, (*JobManager).RetryJob},
+		{"resume", JobStatusPaused, resumeJob},
+		{"retry", JobStatusFailed, retryJob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -420,7 +420,7 @@ func TestRestartRecollectsAfterTransientRealRunIsRemoved(t *testing.T) {
 	}
 
 	restartResult := make(chan bool, 1)
-	go func() { restartResult <- m.RetryJob(candidate.ID) }()
+	go func() { restartResult <- retryJob(m, candidate.ID) }()
 	select {
 	case <-inventoryEntered:
 	case <-time.After(5 * time.Second):
@@ -536,7 +536,7 @@ func TestRestartReservationStateChangeDuringInventoryDoesNotReset(t *testing.T) 
 		return inventoryWritableNamespace(base)
 	}
 	done := make(chan bool, 1)
-	go func() { done <- m.RetryJob(job.ID) }()
+	go func() { done <- retryJob(m, job.ID) }()
 	<-entered
 	m.mu.Lock()
 	job.Status = JobStatusCompleted
@@ -572,7 +572,7 @@ func TestRestartReservationGenerationChangeForcesFreshInventory(t *testing.T) {
 		return inventoryWritableNamespace(base)
 	}
 	done := make(chan bool, 1)
-	go func() { done <- m.RetryJob(job.ID) }()
+	go func() { done <- retryJob(m, job.ID) }()
 	<-entered
 	m.mu.Lock()
 	job.generation++ // Keep retry eligibility; only the manager decision changes.
@@ -606,8 +606,8 @@ func TestRestartDoesNotAdmitThroughHistoricalCompletePlan(t *testing.T) {
 		status JobStatus
 		act    func(*JobManager, string) bool
 	}{
-		{"resume", JobStatusPaused, (*JobManager).ResumeJob},
-		{"retry", JobStatusFailed, (*JobManager).RetryJob},
+		{"resume", JobStatusPaused, resumeJob},
+		{"retry", JobStatusFailed, retryJob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -686,7 +686,7 @@ func TestRestartReservationCloseDuringInventoryDrainsWithoutReset(t *testing.T) 
 		return inventoryWritableNamespace(base)
 	}
 	done := make(chan bool, 1)
-	go func() { done <- m.ResumeJob(job.ID) }()
+	go func() { done <- resumeJob(m, job.ID) }()
 	<-entered
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- m.Close(context.Background()) }()

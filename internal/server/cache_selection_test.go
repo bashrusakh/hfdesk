@@ -1745,10 +1745,10 @@ func TestInvalidRestoredHFRepoCannotResumeRetryOrDispatch(t *testing.T) {
 	m.jobs[queued.ID] = &queued
 	m.mu.Unlock()
 
-	if m.ResumeJob(paused.ID) {
+	if resumeJob(m, paused.ID) {
 		t.Fatal("invalid restored HF repo was resumed")
 	}
-	if m.RetryJob(failed.ID) {
+	if retryJob(m, failed.ID) {
 		t.Fatal("invalid restored HF repo was retried")
 	}
 	m.mu.Lock()
@@ -2122,10 +2122,10 @@ func TestSelectedDeleteBlocksPunctuatedBareDirectoryFilterThroughAlias(t *testin
 	if !blocked {
 		t.Fatal("queued punctuated directory-filter writer crossed selected deletion reservation")
 	}
-	if deleteFirst.jobs.ResumeJob(paused.ID) {
+	if resumeJob(deleteFirst.jobs, paused.ID) {
 		t.Fatal("paused punctuated directory-filter writer resumed through the reservation")
 	}
-	if deleteFirst.jobs.RetryJob(cancelled.ID) {
+	if retryJob(deleteFirst.jobs, cancelled.ID) {
 		t.Fatal("cancelled punctuated directory-filter writer retried through the reservation")
 	}
 	if _, _, err := deleteFirst.jobs.CreateJob(DownloadRequest{Repo: "upstream/source", LocalRepo: "owner/model", Filters: []string{"Q5_K_M"}, ExactMatch: true}); !errors.Is(err, errSelectionWriterBusy) {
@@ -2207,10 +2207,10 @@ func TestSelectedDeleteBlocksAliasDestinationOutsideWriterBase(t *testing.T) {
 	if !blocked {
 		t.Fatal("queued outside-alias writer crossed selected deletion reservation")
 	}
-	if deleteFirst.jobs.ResumeJob(paused.ID) {
+	if resumeJob(deleteFirst.jobs, paused.ID) {
 		t.Fatal("paused outside-alias writer resumed through the reservation")
 	}
-	if deleteFirst.jobs.RetryJob(cancelled.ID) {
+	if retryJob(deleteFirst.jobs, cancelled.ID) {
 		t.Fatal("cancelled outside-alias writer retried through the reservation")
 	}
 	if _, _, err := deleteFirst.jobs.CreateJob(DownloadRequest{Repo: "upstream/source", LocalRepo: "owner/model", Filters: []string{"weights/"}}); !errors.Is(err, errSelectionWriterBusy) {
@@ -2317,10 +2317,10 @@ func TestSelectedDeleteBlocksSnapshotBaseAliasWriter(t *testing.T) {
 	if !blocked {
 		t.Fatal("queued snapshot-base alias writer crossed selected deletion reservation")
 	}
-	if deleteFirst.jobs.ResumeJob(paused.ID) {
+	if resumeJob(deleteFirst.jobs, paused.ID) {
 		t.Fatal("paused snapshot-base alias writer resumed through the reservation")
 	}
-	if deleteFirst.jobs.RetryJob(cancelled.ID) {
+	if retryJob(deleteFirst.jobs, cancelled.ID) {
 		t.Fatal("cancelled snapshot-base alias writer retried through the reservation")
 	}
 	if _, _, err := deleteFirst.jobs.CreateJob(DownloadRequest{Repo: "upstream/source", LocalRepo: "owner/model", Filters: []string{"weights/model.gguf"}, ExactMatch: true}); !errors.Is(err, errSelectionWriterBusy) {
@@ -2423,10 +2423,10 @@ func TestSelectedDeleteBlocksMultiComponentRevisionSnapshotWriter(t *testing.T) 
 	if !blocked {
 		t.Fatal("queued multi-component revision writer crossed selected deletion reservation")
 	}
-	if deleteFirst.jobs.ResumeJob(paused.ID) {
+	if resumeJob(deleteFirst.jobs, paused.ID) {
 		t.Fatal("paused multi-component revision writer resumed through the reservation")
 	}
-	if deleteFirst.jobs.RetryJob(cancelled.ID) {
+	if retryJob(deleteFirst.jobs, cancelled.ID) {
 		t.Fatal("cancelled multi-component revision writer retried through the reservation")
 	}
 	if _, _, err := deleteFirst.jobs.CreateJob(DownloadRequest{Repo: "upstream/source", LocalRepo: "owner/model", Revision: "feature/v2", Filters: []string{"weights/model.gguf"}, ExactMatch: true}); !errors.Is(err, errSelectionWriterBusy) {
@@ -2515,10 +2515,10 @@ func TestJobAdmissionPredicateResolvesSelectedRootAliases(t *testing.T) {
 	if !ok {
 		t.Fatal("could not reserve alias-spelled selected entry")
 	}
-	if s.jobs.ResumeJob(paused.ID) {
+	if resumeJob(s.jobs, paused.ID) {
 		t.Fatal("paused canonical writer resumed through alias-spelled reservation")
 	}
-	if s.jobs.RetryJob(cancelled.ID) {
+	if retryJob(s.jobs, cancelled.ID) {
 		t.Fatal("cancelled canonical writer retried through alias-spelled reservation")
 	}
 	if _, _, err := s.jobs.CreateJob(DownloadRequest{Repo: "upstream/source", LocalRepo: "owner/model", Filters: []string{"Q4_K_M"}}); !errors.Is(err, errSelectionWriterBusy) {
@@ -3008,7 +3008,7 @@ func TestAliasedExcludedRemotePathStillBlocksSelectedEntry(t *testing.T) {
 	var releaseDeleteOnce sync.Once
 	releaseDelete := func() { releaseDeleteOnce.Do(release) }
 	t.Cleanup(releaseDelete)
-	if s.jobs.ResumeJob(paused.ID) || s.jobs.RetryJob(queued.ID) {
+	if resumeJob(s.jobs, paused.ID) || retryJob(s.jobs, queued.ID) {
 		t.Fatal("paused/retry admission crossed selected reservation for alias-excluded writer")
 	}
 	created, _, createErr := s.jobs.CreateJob(DownloadRequest{
@@ -6049,11 +6049,16 @@ func TestSelectedDeleteWaitsAfterCancelAndDismissUntilRunUnwinds(t *testing.T) {
 	s := newTestServerWithConfig(t, Config{CacheDir: filepath.Join(t.TempDir(), "cache"), LocalDir: root, Endpoint: hf.URL, MaxActive: 1})
 	persistEntered, persistRelease := make(chan struct{}), make(chan struct{})
 	var persistOnce sync.Once
+	var persistCalls atomic.Int32
 	s.jobs.persistStateFile = func(string, []*Job) error {
-		persistOnce.Do(func() {
-			close(persistEntered)
-			<-persistRelease
-		})
+		// The first write is the durable admission of the job created below;
+		// the second is the cancellation this test controls.
+		if persistCalls.Add(1) == 2 {
+			persistOnce.Do(func() {
+				close(persistEntered)
+				<-persistRelease
+			})
+		}
 		return nil
 	}
 	job, _, err := s.jobs.CreateJob(DownloadRequest{Repo: "owner/model", Filters: []string{"q4_k_m"}})
@@ -6115,67 +6120,47 @@ func TestSelectedDeleteWaitsAfterCancelAndDismissUntilRunUnwinds(t *testing.T) {
 	}
 }
 
-type selectedDeleteObservedSaveLocker struct {
-	mu     sync.Mutex
-	count  atomic.Int32
-	second chan struct{}
-	once   sync.Once
-}
-
-func (l *selectedDeleteObservedSaveLocker) Lock() {
-	if l.count.Add(1) == 2 {
-		l.once.Do(func() { close(l.second) })
-	}
-	l.mu.Lock()
-}
-
-func (l *selectedDeleteObservedSaveLocker) Unlock() { l.mu.Unlock() }
-
 func TestSelectedDeleteTracksBothRealGenerationsDuringRetry(t *testing.T) {
 	root := t.TempDir()
 	writeSelectionFile(t, filepath.Join(root, "owner", "model"), "model-Q4_K_M.gguf")
+	// The first generation really fails; the retried generation really writes
+	// and is held open at the endpoint so both run records stay live.
+	first, _, _, _ := cacheDownloadFixture(t, "fail")
 	hf, started, releaseDownload := blockingPlanServer(t, "model-Q4_K_M.gguf")
 	defer hf.Close()
-	s := newTestServerWithConfig(t, Config{CacheDir: filepath.Join(t.TempDir(), "cache"), LocalDir: root, Endpoint: hf.URL, MaxActive: 1})
-	locker := &selectedDeleteObservedSaveLocker{second: make(chan struct{})}
-	s.jobs.saveMu = locker
-	persistEntered, persistRelease := make(chan struct{}), make(chan struct{})
-	var persistOnce sync.Once
-	s.jobs.persistStateFile = func(string, []*Job) error {
-		persistOnce.Do(func() {
-			close(persistEntered)
-			<-persistRelease
+	s := newTestServerWithConfig(t, Config{CacheDir: filepath.Join(t.TempDir(), "cache"), LocalDir: root, Endpoint: first.URL, MaxActive: 1})
+
+	historyEntered, releaseHistory := make(chan struct{}), make(chan struct{})
+	var blockOnce, releaseOnce sync.Once
+	releaseHistoryWrite := func() { releaseOnce.Do(func() { close(releaseHistory) }) }
+	t.Cleanup(releaseHistoryWrite)
+	realAppend := s.jobs.appendHistory
+	s.jobs.appendHistory = func(terminal *Job) error {
+		blockOnce.Do(func() {
+			close(historyEntered)
+			<-releaseHistory
 		})
-		return nil
+		return realAppend(terminal)
 	}
+
 	job, _, err := s.jobs.CreateJob(DownloadRequest{Repo: "owner/model", Filters: []string{"q4_k_m"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-started:
+	case <-historyEntered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("first real downloader generation did not start")
+		t.Fatal("first generation did not reach its retained history write")
 	}
-	cancelResult := make(chan bool, 1)
-	go func() { cancelResult <- s.jobs.CancelJob(job.ID) }()
-	select {
-	case <-persistEntered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancellation did not reach persistence")
-	}
-	select {
-	case <-locker.second:
-		// The second state save is the other real operation (CancelJob and the
-		// unwinding run). The first retains saveMu, so the first run cannot exit.
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled run did not reach its serialized persistence boundary")
-	}
-	if got, ok := s.jobs.GetJob(job.ID); !ok || got.Status != JobStatusCancelled {
+	if got, ok := s.jobs.GetJob(job.ID); !ok || got.Status != JobStatusFailed {
 		t.Fatalf("first generation is not terminal before Retry: %#v", got)
 	}
-	if !s.jobs.RetryJob(job.ID) {
-		t.Fatal("explicit Retry was rejected while the old cancelled run unwound")
+	// Point the retried generation at the controllable endpoint.
+	cfg := s.snapshotConfig()
+	cfg.Endpoint = hf.URL
+	s.jobs.UpdateConfig(cfg)
+	if !retryJob(s.jobs, job.ID) {
+		t.Fatal("explicit Retry was rejected while the old run was unwinding")
 	}
 	select {
 	case <-started:
@@ -6193,16 +6178,11 @@ func TestSelectedDeleteTracksBothRealGenerationsDuringRetry(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("one generation cleared another live target writer: status=%d body=%s", w.Code, w.Body.String())
 	}
-	close(persistRelease)
+	releaseHistoryWrite()
 	if !s.jobs.CancelJob(job.ID) {
 		t.Fatal("cancel second generation failed")
 	}
 	releaseDownload()
-	select {
-	case <-cancelResult:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first cancel request did not finish")
-	}
 	runDone := make(chan struct{})
 	go func() { s.jobs.runWG.Wait(); close(runDone) }()
 	select {

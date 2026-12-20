@@ -89,6 +89,16 @@ func validateAppendFilterSubdirRequest(req DownloadRequest) error {
 	return hfdownloader.ValidateAppendFilterSubdirFilters(req.Filters)
 }
 
+// writeAdmissionConflict answers a transition that was superseded before its
+// state was persisted and reports whether it handled err.
+func writeAdmissionConflict(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, errJobAdmissionSuperseded) {
+		return false
+	}
+	writeError(w, http.StatusConflict, "Job changed while the request was processed", err.Error())
+	return true
+}
+
 // handleStartDownload starts a new download job.
 func (s *Server) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 	var req DownloadRequest
@@ -173,6 +183,9 @@ func (s *Server) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, errSelectionWriterBusy) {
 			writeError(w, http.StatusConflict, "Selected GGUF is being deleted", "Retry the download after the selected-file operation finishes")
+			return
+		}
+		if writeAdmissionConflict(w, err) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "Failed to create job", err.Error())
@@ -487,7 +500,15 @@ func (s *Server) handleResumeJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.jobs.ResumeJob(id) {
+	ok, err := s.jobs.ResumeJobResult(id)
+	if err != nil {
+		if writeAdmissionConflict(w, err) {
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to resume job", err.Error())
+		return
+	}
+	if ok {
 		writeJSON(w, http.StatusOK, SuccessResponse{
 			Success: true,
 			Message: "Job resumed",
@@ -506,7 +527,15 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.jobs.RetryJob(id) {
+	ok, err := s.jobs.RetryJobResult(id)
+	if err != nil {
+		if writeAdmissionConflict(w, err) {
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to retry job", err.Error())
+		return
+	}
+	if ok {
 		writeJSON(w, http.StatusOK, SuccessResponse{
 			Success: true,
 			Message: "Job restarted",
