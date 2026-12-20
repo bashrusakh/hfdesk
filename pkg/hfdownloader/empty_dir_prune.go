@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -382,6 +383,12 @@ func pruneEmptyAncestorDirs(ctx context.Context, root *os.Root, anchor, start, b
 			return result
 		}
 		result.Removed = append(result.Removed, dir)
+		// The memo recorded ancestors as kept while this directory existed;
+		// removing it may have emptied them, so a later chain must re-check
+		// them. A kept directory with no removal below it stays validly kept.
+		for ancestor := filepath.Dir(dir); ancestor != boundary && pathWithinOrEqual(boundary, ancestor); ancestor = filepath.Dir(ancestor) {
+			delete(checked, ancestor)
+		}
 	}
 	return result
 }
@@ -519,12 +526,14 @@ func (r *RepoDir) PruneSelectedGGUFChains(ctx context.Context, result SelectedGG
 }
 
 // removeOwnedManifestIfOnlyEntry removes the app-owned manifest when it is the
-// only entry of name under parent and belongs to manifestRepoID. The content is
-// read through the held root and must parse as an HFDesk manifest of that
-// repository (ManifestBelongsToRepo, the same rule the repair path uses); the
-// name alone is never authority. Any other content, or a manifest of another
-// repository, is ordinary content and is left untouched.
-func removeOwnedManifestIfOnlyEntry(parent *os.Root, name, manifestRepoID string) (removed bool, warning string) {
+// only entry of name under parent and belongs to manifestRepoID. The directory
+// is opened as a directory traversal component and bound back to expected with
+// os.SameFile, so a swapped link cannot redirect the removal into a sibling.
+// The content is read through the held root and must parse as an HFDesk
+// manifest of that repository (ManifestBelongsToRepo, the same rule the repair
+// path uses); the name alone is never authority. Any other content, or a
+// manifest of another repository, is ordinary content and is left untouched.
+func removeOwnedManifestIfOnlyEntry(parent *os.Root, name string, expected os.FileInfo, manifestRepoID string) (removed bool, warning string) {
 	if manifestRepoID == "" {
 		return false, ""
 	}
@@ -536,6 +545,12 @@ func removeOwnedManifestIfOnlyEntry(parent *os.Root, name, manifestRepoID string
 		return false, fmt.Sprintf("inspect %s: %v", filepath.Join(parent.Name(), name), err)
 	}
 	defer root.Close()
+	if expected != nil {
+		opened, statErr := root.Stat(".")
+		if statErr != nil || !opened.IsDir() || !os.SameFile(expected, opened) {
+			return false, ""
+		}
+	}
 	handle, err := openDirOnly(root, ".")
 	if err != nil {
 		return false, fmt.Sprintf("read %s: %v", filepath.Join(parent.Name(), name), err)
@@ -548,16 +563,38 @@ func removeOwnedManifestIfOnlyEntry(parent *os.Root, name, manifestRepoID string
 	if len(entries) != 1 || entries[0].Name() != ManifestFilename || entries[0].IsDir() || entries[0].Type()&os.ModeSymlink != 0 {
 		return false, ""
 	}
-	data, err := root.ReadFile(ManifestFilename)
+	// Require a regular, non-symlink entry before opening it: a FIFO named like
+	// the manifest must never block this prune. The open is additionally
+	// non-blocking where the platform supports it, covering a replacement in
+	// the interval between this check and the open.
+	info, err := root.Lstat(ManifestFilename)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return false, ""
+	}
+	manifestFile, err := openManifestEntry(root, ManifestFilename)
 	if err != nil {
 		return false, fmt.Sprintf("read manifest %s: %v", filepath.Join(root.Name(), ManifestFilename), err)
+	}
+	opened, statErr := manifestFile.Stat()
+	if statErr != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
+		_ = manifestFile.Close()
+		return false, ""
+	}
+	data, readErr := io.ReadAll(manifestFile)
+	closeErr := manifestFile.Close()
+	if readErr != nil {
+		return false, fmt.Sprintf("read manifest %s: %v", filepath.Join(root.Name(), ManifestFilename), readErr)
+	}
+	if closeErr != nil {
+		return false, fmt.Sprintf("read manifest %s: %v", filepath.Join(root.Name(), ManifestFilename), closeErr)
 	}
 	manifest, err := ParseManifest(data)
 	if err != nil || !ManifestBelongsToRepo(manifest, manifestRepoID) {
 		return false, ""
 	}
-	info, err := root.Lstat(ManifestFilename)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+	// Re-check the name still is the regular file just read before unlinking it.
+	current, err := root.Lstat(ManifestFilename)
+	if err != nil || !current.Mode().IsRegular() || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(opened, current) {
 		return false, ""
 	}
 	if err := root.Remove(ManifestFilename); err != nil {
@@ -592,7 +629,19 @@ func removeModelRoot(ctx context.Context, parent *os.Root, name string, expected
 	if !entry.IsDir() || entry.Mode()&os.ModeSymlink != 0 || !os.SameFile(expected, entry) {
 		return result
 	}
-	if _, warning := removeOwnedManifestIfOnlyEntry(parent, name, manifestRepoID); warning != "" {
+	// Take the tree admission before touching the manifest: a refused
+	// admission must leave the folder with its repair manifest intact.
+	if admission != nil {
+		release, err := admission.AdmitTreeRemoval(ctx, target)
+		if err != nil {
+			if _, statErr := os.Lstat(target); !os.IsNotExist(statErr) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("keep model folder %s: %v", target, err))
+			}
+			return result
+		}
+		defer release()
+	}
+	if _, warning := removeOwnedManifestIfOnlyEntry(parent, name, entry, manifestRepoID); warning != "" {
 		// The manifest is still there: keep the directory.
 		result.Warnings = append(result.Warnings, warning)
 		return result
@@ -605,16 +654,6 @@ func removeModelRoot(ctx context.Context, parent *os.Root, name string, expected
 	if gone || info == nil || !os.SameFile(expected, info) {
 		// Content, or a replacement of the expected directory, keeps it.
 		return result
-	}
-	if admission != nil {
-		release, err := admission.AdmitTreeRemoval(ctx, target)
-		if err != nil {
-			if _, statErr := os.Lstat(target); !os.IsNotExist(statErr) {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("keep model folder %s: %v", target, err))
-			}
-			return result
-		}
-		defer release()
 	}
 	if err := removeEmptyDirAt(parent, name); err != nil {
 		if !os.IsNotExist(err) {

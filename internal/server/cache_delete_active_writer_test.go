@@ -233,6 +233,55 @@ func TestBeginCacheMutationConflictsWithActiveWriter(t *testing.T) {
 	}
 }
 
+// Two overlapping destructive windows refuse each other: an admitted
+// whole-directory mutation owns its tree until its release.
+func TestBeginCacheMutationRefusesOverlappingWindow(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(root, "tree")
+	nested := filepath.Join(tree, "nested")
+	unrelated := filepath.Join(root, "unrelated")
+	for _, dir := range []string{nested, unrelated} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newJobManagerWithStatePath(Config{}, nil, filepath.Join(root, "state"))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := m.Close(ctx); err != nil {
+			t.Errorf("close manager: %v", err)
+		}
+	})
+	release, ok := m.beginCacheMutation(tree)
+	if !ok {
+		t.Fatal("first destructive window was not admitted")
+	}
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	for _, overlapping := range []string{tree, nested, root} {
+		if _, ok := m.beginCacheMutation(overlapping); ok {
+			t.Fatalf("overlapping destructive window %q was admitted", overlapping)
+		}
+	}
+	unrelatedRelease, ok := m.beginCacheMutation(unrelated)
+	if !ok {
+		t.Fatal("unrelated destructive window was refused")
+	}
+	unrelatedRelease()
+	release()
+	released = true
+	if again, ok := m.beginCacheMutation(tree); !ok {
+		t.Fatal("destructive window was not re-admitted after its release")
+	} else {
+		again()
+	}
+}
+
 // The destructive window must gate the writer side too: while a whole-directory
 // mutation owns a repository, a queued job for it is not dispatched (its
 // activity would otherwise register after admission and be destroyed by the
