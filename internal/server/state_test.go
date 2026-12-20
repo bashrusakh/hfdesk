@@ -216,6 +216,32 @@ func TestEnsureStateDirSyncsEveryCreatedParent(t *testing.T) {
 	}
 }
 
+// TestEnsureStateDirRetryAfterSyncFailure proves a failed parent sync is not
+// silently dropped: the directory it created must not survive as if it were
+// durable, or the retry would find it existing, sync nothing and acknowledge an
+// admission whose parent entry never reached disk.
+func TestEnsureStateDirRetryAfterSyncFailure(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	syncErr := errors.New("sync failed")
+	if err := ensureStateDir(dir, func(string) error { return syncErr }); !errors.Is(err, syncErr) {
+		t.Fatalf("first ensureStateDir = %v, want %v", err, syncErr)
+	}
+
+	var synced []string
+	syncDir := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("retry synced parents %v, want %v", synced, want)
+	}
+}
+
 func TestSaveLoadJobsStatePathHelpers(t *testing.T) {
 	configHome := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", configHome)

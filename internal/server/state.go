@@ -81,7 +81,18 @@ func ensureStateDir(dir string, syncDir func(string) error) error {
 	}
 	for _, d := range created {
 		if err := syncDir(filepath.Dir(d)); err != nil {
-			return fmt.Errorf("sync state directory parent: %w", err)
+			syncErr := fmt.Errorf("sync state directory parent: %w", err)
+			// The directories exist now, so a retry would find nothing missing
+			// and sync nothing: it could acknowledge a save whose parent entry
+			// is still lost by power loss. Undo this call's creation so the
+			// retry repeats both the creation and the sync.
+			var removeErr error
+			for _, createdDir := range created {
+				if err := os.Remove(createdDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+					removeErr = errors.Join(removeErr, fmt.Errorf("remove unsynced state directory %s: %w", createdDir, err))
+				}
+			}
+			return errors.Join(syncErr, removeErr)
 		}
 	}
 	return nil

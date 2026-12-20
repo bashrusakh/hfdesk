@@ -295,10 +295,20 @@ func (h *processKillHub) servePayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	n := writeProcessKillRange(w, h.payload, start, end)
+	h.serveRange(w, start, end, phase)
+}
+
+// serveRange answers one full payload range of the fixture. The range is
+// accounted before its bytes are handed to the connection: the totals are
+// asserted after the child reports completion, so a client that saw the last
+// byte must never observe an incomplete total. A write that aborts fails the
+// transfer itself, before any total is asserted.
+func (h *processKillHub) serveRange(w http.ResponseWriter, start, end int64, phase int) {
+	writeProcessKillRangeHeaders(w, start, end, int64(len(h.payload)))
 	h.mu.Lock()
-	h.served[phase] += n
+	h.served[phase] += end - start + 1
 	h.mu.Unlock()
+	_, _ = w.Write(h.payload[start : end+1])
 }
 
 func writeProcessKillRangeHeaders(w http.ResponseWriter, start, end, size int64) {
@@ -354,6 +364,45 @@ func (h *processKillHub) servedBytes(phase int) int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.served[phase]
+}
+
+// blockingResponseWriter parks Write after signalling entry: the test can then
+// inspect what the fixture has accounted at the instant a client would be
+// receiving bytes.
+type blockingResponseWriter struct {
+	header  http.Header
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingResponseWriter) Header() http.Header { return w.header }
+func (w *blockingResponseWriter) WriteHeader(int)     {}
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
+
+// TestProcessKillHubAccountsRangeBeforeDeliveringIt proves the fixture's byte
+// totals are observable before the transfer they describe: a completed
+// download would otherwise be asserted against a handler that has delivered
+// its last bytes but not yet updated served.
+func TestProcessKillHubAccountsRangeBeforeDeliveringIt(t *testing.T) {
+	payload := []byte("0123456789")
+	hub := &processKillHub{payload: payload, served: make(map[int]int64)}
+	w := &blockingResponseWriter{header: make(http.Header), entered: make(chan struct{}), release: make(chan struct{})}
+
+	done := make(chan struct{})
+	go func() {
+		hub.serveRange(w, 0, int64(len(payload)-1), processKillPhaseAfter)
+		close(done)
+	}()
+	<-w.entered
+	if got, want := hub.servedBytes(processKillPhaseAfter), int64(len(payload)); got != want {
+		t.Fatalf("served bytes while the range is being delivered = %d, want %d accounted before delivery", got, want)
+	}
+	close(w.release)
+	<-done
 }
 
 // processKillRangeCommitted is the durable committed prefix of one range after

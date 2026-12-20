@@ -143,6 +143,9 @@ type jobAdmission struct {
 	// committed reports that this admission's own state reached disk; it is
 	// set under m.mu before saveMu is released.
 	committed bool
+	// written is the owner's snapshot included in that successful write: the
+	// exact state this transition committed, immutable once set.
+	written *Job
 	// done closes when the admission is resolved; create dedup waits on it.
 	done chan struct{}
 }
@@ -395,13 +398,18 @@ func (m *JobManager) saveAdmissionState(owner *jobAdmission) error {
 	loadErr := m.stateLoadErr
 	snapshot := make([]*Job, 0, len(m.jobs))
 	ownerIncluded := false
+	var ownerView *Job
 	for _, j := range m.jobs {
+		view := durableJobViewLocked(j, owner)
+		if view == nil {
+			continue
+		}
+		clone := m.cloneJobLocked(view)
 		if owner != nil && j.admission == owner {
 			ownerIncluded = true
+			ownerView = clone
 		}
-		if view := durableJobViewLocked(j, owner); view != nil {
-			snapshot = append(snapshot, m.cloneJobLocked(view))
-		}
+		snapshot = append(snapshot, clone)
 	}
 	m.mu.RUnlock()
 
@@ -415,6 +423,7 @@ func (m *JobManager) saveAdmissionState(owner *jobAdmission) error {
 		// Mark durable before releasing saveMu so the next save sees it committed.
 		m.mu.Lock()
 		owner.committed = true
+		owner.written = ownerView
 		m.mu.Unlock()
 	}
 	return nil
@@ -936,68 +945,81 @@ resolveRequest:
 			return nil, false, errSelectionWriterBusy
 		}
 		m.opWG.Add(1)
-		snapshot, err := m.admitCreatedJob(job)
+		snapshot, view, err := m.admitCreatedJob(job)
 		m.opWG.Done()
 		if err != nil {
 			return nil, false, err
 		}
-		m.notifyListeners(snapshot)
+		m.notifyListeners(view)
 		return snapshot, false, nil
 	}
 
 	m.opWG.Add(1)
 	defer m.opWG.Done()
 	// The scheduler holds the queued job until this state is durable.
-	snapshot, err := m.admitCreatedJob(job)
+	snapshot, view, err := m.admitCreatedJob(job)
 	if err != nil {
 		return nil, false, err
 	}
-	m.notifyListeners(snapshot)
+	m.notifyListeners(view)
 
 	return snapshot, false, nil
 }
 
 // admitCreatedJob registers a new job and returns only after its state is
-// durable. The caller holds m.mu and the op lease; m.mu is released on return.
-func (m *JobManager) admitCreatedJob(job *Job) (*Job, error) {
+// durable. The returned acknowledged snapshot is what the write committed;
+// broadcast is a replacement durable view for listeners, non-nil only when a
+// newer owner superseded the admission. The caller holds m.mu and the op lease;
+// m.mu is released on return.
+func (m *JobManager) admitCreatedJob(job *Job) (acknowledged, broadcast *Job, err error) {
 	adm := &jobAdmission{done: make(chan struct{})}
 	job.admission = adm
 	m.jobs[job.ID] = job
 	m.signalWriteDecisionLocked()
-	snapshot, err := m.commitCreateAdmission(job, adm)
+	acknowledged, broadcast, err = m.commitCreateAdmission(job, adm)
 	if err != nil {
-		return nil, fmt.Errorf("job %s could not be persisted before it started: %w", job.ID, err)
+		return nil, nil, fmt.Errorf("job %s could not be persisted before it started: %w", job.ID, err)
 	}
-	return snapshot, nil
+	return acknowledged, broadcast, nil
 }
 
-// settleAdmission resolves an admission after its own state write: a
+// settleAdmission resolves an admission after its own state write.
+// acknowledged is exactly the state this admission's write committed;
+// broadcast is the durable projection listeners should see and is non-nil only
+// when a newer owner superseded this admission while it was writing. A
 // superseded admission leaves the newer owner alone and succeeds only if its
 // own state was committed; otherwise rollback runs under m.mu and err is
 // returned. m.mu must be held on entry; it is released before returning.
-func (m *JobManager) settleAdmission(job *Job, adm *jobAdmission, err error, rollback func()) (*Job, error) {
+func (m *JobManager) settleAdmission(job *Job, adm *jobAdmission, err error, rollback func()) (*Job, *Job, error) {
 	m.mu.Lock()
 	registered := m.jobs[job.ID] == job
 	if !registered || job.admission != adm {
-		// Superseded while writing: the newer owner is authoritative, so
-		// acknowledge only the durable view. Cloning the live job would hand
-		// consumers the newer admission's tentative state as if this
-		// transition had persisted it.
+		// Superseded while writing: the newer owner is authoritative for
+		// listeners, so broadcast its durable view. The caller is acknowledged
+		// only with the state this admission actually wrote: the newer owner's
+		// state may not be durable yet, and handing it out as this transition's
+		// result would acknowledge a write that never happened.
 		m.dispatchLocked()
-		var snapshot *Job
+		var acknowledged, broadcast *Job
 		if registered {
 			if view := durableJobViewLocked(job, nil); view != nil {
-				snapshot = m.cloneJobLocked(view)
+				broadcast = m.cloneJobLocked(view)
+			}
+			if adm.committed && adm.written != nil {
+				acknowledged = m.cloneJobLocked(adm.written)
 			}
 		}
 		m.mu.Unlock()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if !adm.committed || snapshot == nil {
-			return nil, supersededAdmissionError(job.ID)
+		if acknowledged == nil {
+			return nil, nil, supersededAdmissionError(job.ID)
 		}
-		return snapshot, nil
+		if broadcast == nil {
+			broadcast = acknowledged
+		}
+		return acknowledged, broadcast, nil
 	}
 	if err != nil {
 		rollback()
@@ -1006,20 +1028,20 @@ func (m *JobManager) settleAdmission(job *Job, adm *jobAdmission, err error, rol
 		// The FIFO head is no longer gated: let a younger durable job start.
 		m.dispatchLocked()
 		m.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
 	job.admission = nil
 	close(adm.done)
 	m.dispatchLocked()
-	snapshot := m.cloneJobLocked(job)
+	acknowledged := m.cloneJobLocked(job)
 	m.mu.Unlock()
-	return snapshot, nil
+	return acknowledged, acknowledged, nil
 }
 
 // commitCreateAdmission makes a just-registered job durable before it may be
 // dispatched: durable or honestly failed, never an untracked transfer. m.mu is
 // held on entry and released on return.
-func (m *JobManager) commitCreateAdmission(job *Job, adm *jobAdmission) (*Job, error) {
+func (m *JobManager) commitCreateAdmission(job *Job, adm *jobAdmission) (*Job, *Job, error) {
 	m.mu.Unlock()
 	err := m.saveAdmissionState(adm)
 	return m.settleAdmission(job, adm, err, func() {
@@ -1208,11 +1230,11 @@ func (m *JobManager) restartJob(id string, retry bool) (bool, error) {
 				m.mu.Unlock()
 				return false, nil
 			}
-			snapshot, err := m.commitRestartAdmission(job, retry)
+			_, view, err := m.commitRestartAdmission(job, retry)
 			if err != nil {
 				return false, fmt.Errorf("job %s could not be persisted before it restarted: %w", job.ID, err)
 			}
-			m.notifyListeners(snapshot)
+			m.notifyListeners(view)
 			return true, nil
 		}
 
@@ -1291,11 +1313,11 @@ func (m *JobManager) restartJob(id string, retry bool) (bool, error) {
 			m.mu.Unlock()
 			return false, nil
 		}
-		snapshot, err := m.commitRestartAdmission(current, retry)
+		_, view, err := m.commitRestartAdmission(current, retry)
 		if err != nil {
 			return false, fmt.Errorf("job %s could not be persisted before it restarted: %w", current.ID, err)
 		}
-		m.notifyListeners(snapshot)
+		m.notifyListeners(view)
 		return true, nil
 	}
 	return false, nil
@@ -1305,7 +1327,7 @@ func (m *JobManager) restartJob(id string, retry bool) (bool, error) {
 // it before dispatch, rolling the visible fields back on a failed write. A
 // superseded admission leaves the newer owner alone and succeeds only if its
 // own state was committed. m.mu is released while persisting.
-func (m *JobManager) commitRestartAdmission(job *Job, retry bool) (*Job, error) {
+func (m *JobManager) commitRestartAdmission(job *Job, retry bool) (*Job, *Job, error) {
 	adm := &jobAdmission{prev: m.cloneJobLocked(job), done: make(chan struct{})}
 	supersedeAdmissionLocked(job)
 	job.admission = adm

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -628,7 +629,8 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 
 	// CreateJob returns its snapshot to the API (202), so the same ownership
 	// rule must hold on the direct-return path, not only on the notification
-	// path exercised above.
+	// path exercised above: the answer describes exactly the state its own
+	// write committed, never a newer transition that has not been written.
 	t.Run("create returns its own durable state", func(t *testing.T) {
 		m := newFencedJobManager(t)
 		queue := installSaveQueue(m)
@@ -641,9 +643,11 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 		releaseSettled := sync.OnceFunc(func() { close(settled) })
 		t.Cleanup(releaseSettled)
 
+		var written []*Job
 		var saves atomic.Int32
 		m.persistStateFile = func(path string, jobs []*Job) error {
 			if saves.Add(1) == 1 {
+				written = jobs
 				close(firstSaveEntered)
 				<-releaseFirstSave
 			} else {
@@ -681,8 +685,14 @@ func TestOverlappingAdmissionsKeepPerTransitionOwnership(t *testing.T) {
 		if created.job == nil || created.existing {
 			t.Fatalf("CreateJob = (%v, existing=%v), want a new job", created.job, created.existing)
 		}
-		if created.job.Status != JobStatusCancelled {
-			t.Fatalf("CreateJob returned the newer tentative state: %#v", created.job)
+		// The cancellation is visible in memory but its save is still queued:
+		// acknowledging it would report a state that was never written. The
+		// answer is the snapshot the create's own write committed.
+		if len(written) != 1 || written[0].Status != JobStatusQueued {
+			t.Fatalf("committed snapshot = %#v, want the queued create", written)
+		}
+		if !reflect.DeepEqual(created.job, written[0]) {
+			t.Fatalf("CreateJob acknowledged %#v, want the committed snapshot %#v", created.job, written[0])
 		}
 
 		if !<-cancelDone {
