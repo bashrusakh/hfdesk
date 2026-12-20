@@ -4993,7 +4993,7 @@ async function loadRepositoryDetails(entry) {
       : outcome.kind === 'success' ? headings.success
       : outcome.kind === 'partial' ? headings.partial
         : headings.error;
-    return `<div class="cache-selection-outcome ${outcome.kind === 'success' ? '' : 'cache-selection-warning'}" role="status">
+    return `<div class="cache-selection-outcome cache-selection-outcome-${outcome.kind}" role="status">
       <h4>${title}</h4>
       <p>Repository ${escapeHtml(context.repo)} — ${escapeHtml(context.location.source)} location <code>${escapeHtml(context.location.path)}</code> — group ${escapeHtml(context.group.label)}.</p>
       ${outcome.message ? `<p>${escapeHtml(outcome.message)}</p>` : ''}

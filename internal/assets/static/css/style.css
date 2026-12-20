@@ -2490,6 +2490,58 @@ a {
   color: var(--color-warning, var(--color-error));
 }
 
+/* Deletion outcome notice. It is a top-level box in the scroll area, so it
+   owns its tint and border instead of reusing the inline warning colour. */
+.cache-selection-outcome {
+  --cache-outcome-color: var(--color-text-secondary);
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--cache-outcome-color) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cache-outcome-color) 40%, var(--color-border));
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cache-selection-outcome-success { --cache-outcome-color: var(--color-success); }
+.cache-selection-outcome-partial { --cache-outcome-color: var(--color-warning); }
+.cache-selection-outcome-error { --cache-outcome-color: var(--color-error); }
+
+.cache-selection-outcome h4 {
+  margin: 0 0 6px;
+  color: var(--cache-outcome-color);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cache-selection-outcome p {
+  margin: 0 0 6px;
+}
+
+.cache-selection-outcome p:last-child,
+.cache-selection-outcome ul:last-child {
+  margin-bottom: 0;
+}
+
+.cache-selection-outcome ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.cache-selection-outcome li {
+  margin: 2px 0;
+}
+
+.cache-selection-outcome code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .cache-selection-readonly {
   color: var(--color-text-secondary);
   font-size: 13px;
