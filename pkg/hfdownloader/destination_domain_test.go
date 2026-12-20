@@ -401,14 +401,8 @@ func TestCacheDstDomainKeyUsesNameBasedIdentityForBothClasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contentFence, err := realm.fenceProof(blobKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pathFence, err := realm.fenceProof(pathDst)
-	if err != nil {
-		t.Fatal(err)
-	}
+	contentFence := mustFenceProof(t, realm, blobKey)
+	pathFence := mustFenceProof(t, realm, pathDst)
 	if contentFence == pathFence {
 		t.Errorf("path-derived item proof aliases the content-addressed blob proof %q", contentFence)
 	}
@@ -455,7 +449,7 @@ func TestPathDerivedDestinationCleanupUsesSameNameBasedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if domain.ownershipFenceProof() == "" {
+	if domain.ownershipFenceProofs().current == "" {
 		t.Fatal("the path-derived destination has no current external fence proof")
 	}
 	released := false

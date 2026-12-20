@@ -140,7 +140,8 @@ type blobDomain struct {
 	entry *blobDomainEntry
 	realm *ownershipRealm
 	scope *ownershipLease
-	proof string
+	// proofs are the held scope's accepted staging-record proofs (current and legacy).
+	proofs ownershipFenceProofs
 	// pruneAfterRelease is the empty-directory chain pruning scheduled by
 	// explicit-cancel cleanup (see scheduleEmptyChainPrune). nil when nothing
 	// was scheduled.
@@ -149,9 +150,9 @@ type blobDomain struct {
 }
 
 type blobDomainFence struct {
-	realm *ownershipRealm
-	scope *ownershipLease
-	proof string
+	realm  *ownershipRealm
+	scope  *ownershipLease
+	proofs ownershipFenceProofs
 }
 
 func acquireBlobDomainScoped(ctx context.Context, key, dst string, realm *ownershipRealm, paths []string, proofPath string) (*blobDomain, error) {
@@ -191,16 +192,12 @@ func acquireBlobDomainScopedWithin(ctx context.Context, key, dst string, realm *
 			}
 			return blobDomainFence{}, err
 		}
-		if !scope.holdsCoverage(realm, proofPath) {
-			scope.Release()
-			return blobDomainFence{}, fmt.Errorf("external ownership lease does not cover its proof key")
-		}
-		proof, err := realm.fenceProofForHeldPath(proofPath)
+		proofs, err := scope.fenceProofsForCoveredPath(realm, proofPath)
 		if err != nil {
 			scope.Release()
 			return blobDomainFence{}, err
 		}
-		return blobDomainFence{realm: realm, scope: scope, proof: proof}, nil
+		return blobDomainFence{realm: realm, scope: scope, proofs: proofs}, nil
 	})
 }
 
@@ -296,7 +293,7 @@ func acquireBlobDomainUsing(ctx context.Context, key, dst string, slotWait time.
 	}
 	return &blobDomain{
 		key: key, dest: dst, entry: entry,
-		realm: fence.realm, scope: fence.scope, proof: fence.proof,
+		realm: fence.realm, scope: fence.scope, proofs: fence.proofs,
 	}, nil
 }
 
@@ -382,11 +379,11 @@ func (d *blobDomain) lockHeld() bool {
 	return d.scope != nil && d.scope.Validate() == nil
 }
 
-func (d *blobDomain) ownershipFenceProof() string {
+func (d *blobDomain) ownershipFenceProofs() ownershipFenceProofs {
 	if d == nil || d.scope == nil || !d.lockHeld() {
-		return ""
+		return ownershipFenceProofs{}
 	}
-	return d.proof
+	return d.proofs
 }
 
 // scheduleEmptyChainPrune schedules removal of the destination's now-empty

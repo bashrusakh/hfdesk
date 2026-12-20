@@ -216,10 +216,7 @@ func TestCheckBlobProbesTheDestinationDomain(t *testing.T) {
 		StartedAt: time.Now().UTC(), Size: 7, Version: stagingMetaVersion,
 		Repo: "owner/model", Path: "model.bin", Ranges: buildRangeLayout(7, 1), LockFenced: true,
 	}
-	meta.OwnershipFence, err = realm.fenceProof(repo.BlobPath(sha))
-	if err != nil {
-		t.Fatal(err)
-	}
+	meta.OwnershipFence = mustFenceProof(t, realm, repo.BlobPath(sha))
 	if err := writeStagingMeta(repo.IncompleteMetaPath(sha), &meta); err != nil {
 		t.Fatal(err)
 	}

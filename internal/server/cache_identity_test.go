@@ -320,11 +320,11 @@ func TestFrozenHubJobCompletedTransitions(t *testing.T) {
 				mgr.dispatchLocked()
 				mgr.mu.Unlock()
 			case "pause", "restart":
-				if !mgr.ResumeJob(job.ID) {
+				if !resumeJob(mgr, job.ID) {
 					t.Fatal("resume failed")
 				}
 			case "retry":
-				if !mgr.RetryJob(job.ID) {
+				if !retryJob(mgr, job.ID) {
 					t.Fatal("retry failed")
 				}
 			}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,10 +53,71 @@ func saveJobsStateLocked(path string, jobs []*Job) error {
 	// The state directory is created with the mode the server owns: an
 	// owner-only directory for a supervised instance, the historical mode
 	// for an interactive run.
-	if err := os.MkdirAll(filepath.Dir(path), serverDirMode()); err != nil {
+	if err := ensureStateDir(filepath.Dir(path), syncStateDir); err != nil {
 		return err
 	}
 	return replaceJobsStateFile(path, data, defaultStateFileOps{})
+}
+
+// stateDirUnsynced records, per state directory, the parent entries whose sync
+// failed on an earlier save. stateMu guards it, since ensureStateDir runs on
+// the serialized save path. Those directories usually survive the failure: the
+// state, history and targets files already live inside them, so they cannot be
+// removed. A retry would then find them existing, sync nothing, and could
+// acknowledge an admission whose parent entry is still not durable. Retrying
+// the recorded parents keeps later saves from adding a directory sync of their
+// own.
+var stateDirUnsynced = map[string][]string{}
+
+// ensureStateDir creates dir like os.MkdirAll and makes every directory it
+// creates durable. Syncing a directory persists its entries, not the
+// directory's own entry in its parent, so a state directory created by this
+// save would otherwise be lost by power loss with the state file inside it.
+// syncDir is the platform directory-sync primitive.
+func ensureStateDir(dir string, syncDir func(string) error) error {
+	var created []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		created = append(created, d)
+		if parent := filepath.Dir(d); parent == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, serverDirMode()); err != nil {
+		return err
+	}
+	// Every created level needs its parent entry synced. Parents recorded from
+	// an earlier failed save are retried as well: their directories may still
+	// exist, so the loop above found nothing left to create or sync.
+	parents := append([]string(nil), stateDirUnsynced[dir]...)
+	for _, d := range created {
+		if parent := filepath.Dir(d); !slices.Contains(parents, parent) {
+			parents = append(parents, parent)
+		}
+	}
+	for i, parent := range parents {
+		if err := syncDir(parent); err != nil {
+			stateDirUnsynced[dir] = parents[i:]
+			syncErr := fmt.Errorf("sync state directory parent: %w", err)
+			// Undoing this call's creation lets the retry repeat both the
+			// creation and the sync. When that cleanup fails, for example
+			// because a history append already wrote into the directory, the
+			// recorded parents make the retry sync them anyway.
+			var removeErr error
+			for _, createdDir := range created {
+				if err := os.Remove(createdDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+					removeErr = errors.Join(removeErr, fmt.Errorf("remove unsynced state directory %s: %w", createdDir, err))
+				}
+			}
+			return errors.Join(syncErr, removeErr)
+		}
+	}
+	delete(stateDirUnsynced, dir)
+	return nil
 }
 
 func saveJobsState(path string, jobs []*Job) error {
@@ -77,6 +139,13 @@ func loadJobsStateLocked(path string) ([]*Job, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			// A missing entry is empty state; an existing one that cannot be
+			// resolved (a dangling symlink) is unreadable, never absent.
+			if _, lerr := os.Lstat(path); lerr == nil {
+				return nil, fmt.Errorf("jobs state %s exists but cannot be read: %w", path, err)
+			} else if !os.IsNotExist(lerr) {
+				return nil, lerr
+			}
 			return nil, nil
 		}
 		return nil, err
@@ -127,6 +196,9 @@ func (defaultStateFileOps) rename(oldpath, newpath string) error {
 func (defaultStateFileOps) remove(path string) error              { return os.Remove(path) }
 func (defaultStateFileOps) stat(path string) (os.FileInfo, error) { return os.Stat(path) }
 
+// errStateReplaceUnsynced marks a state file already replaced but not confirmed durable.
+var errStateReplaceUnsynced = errors.New("jobs state replaced but not confirmed durable")
+
 // replaceJobsStateFile commits a complete state file without truncating the old one.
 func replaceJobsStateFile(path string, data []byte, ops stateFileOps) (retErr error) {
 	tmp, err := ops.createTemp(filepath.Dir(path))
@@ -169,7 +241,11 @@ func replaceJobsStateFile(path string, data []byte, ops stateFileOps) (retErr er
 		return errors.Join(wrapStateErr("write jobs state temp file", writeErr), wrapStateErr("sync jobs state temp file", syncErr), wrapStateErr("close jobs state temp file", closeErr))
 	}
 	if err := ops.rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace jobs state file: %w", err)
+		if !errors.Is(err, errStateReplaceUnsynced) {
+			return fmt.Errorf("replace jobs state file: %w", err)
+		}
+		// Already replaced: keep memory consistent and report the durability limit.
+		jobsLog.Warn("jobs state replaced but not confirmed durable", "path", path, "error", err)
 	}
 	renamed = true
 	return nil

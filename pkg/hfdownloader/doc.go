@@ -370,21 +370,48 @@ configuration carries a safe caveat: on a Windows directory configured
 case-sensitive, `filepath.Rel`'s unconditional case folding (EqualFold element
 matching) can map two lookalike distinct targets to one rel token, so the two
 distinct items spuriously exclude each other — over-locking only, never data
-mixing; staging/destination paths, entry/object keys, fences and resume
-identities stay distinct. A staged record's
-`OwnershipFence` covers both dimensions, so a foreign host's staged record
-never reads as a current proof. Consequences follow the claim's two branches,
-not a blanket re-download: an UNPROVEN record — a foreign host, whose host
-mismatch defeats death evidence, or a same-host live or mixed-version owner
-that cannot be reclaimed — is preserved and refused with
-`ErrStagingOwnershipUnproven`; there is no automatic re-download: the item
-fails with the documented operator recovery (remove the named staging pair to
-retry) and its bytes are never silently reused. A RECLAIMABLE record — the
-owner proven dead or this process, the normal upgrade leftover — is taken over
-with its fence re-bound to the current proof and its committed ranges
-inherited: bytes are reused by resume, not re-downloaded, and only a version,
-range, size or identity mismatch discards the pair and restarts from zero. A
-record fenced under the former flat keys follows these same two branches. Lock
+mixing; staging/destination paths and entry/object keys stay distinct, while
+the resume fence follows the item-path key (case-aliased targets can share it;
+their staging paths and pinned record identity still separate them). A staged
+record's `OwnershipFence` is versioned and mode-specific. Cache mode keeps its
+established proof over the cache node key. Flat mode's current proof (`v3`)
+covers the part of the held lock set that survives host renumbering: the
+persisted realm ID and the realm-relative `item-path` key of the exact
+canonical destination. It therefore identifies the path lock a predecessor
+actually held across a reboot, remount or container recreation that renumbers
+dev:ino; the dev:ino-derived entry/object keys stay in the live lock set for
+alias exclusion but are not part of the resume proof. Two consequences are
+accepted deliberately. A foreign host that shares the realm and resolves the
+same path key may now reclaim a flat staged record, a reclaim the former proof
+(it included the host-local entry key) refused: exclusion comes from the held
+exclusive scope, not from the fence, and the proof names the item-path KEY of
+the exact canonical destination, so paths that merely share an over-broad lock
+keep distinct proofs; what it establishes is equality of those keys, not
+uniqueness of canonical spellings (see the Windows case-folding caveat above).
+And a same-host
+bind-mount alias, whose canonical spelling differs, is not proven by the lock
+held through another alias even though the live lock set still excludes the
+aliases from each other: unless self or death evidence applies, such a record
+stays unproven and needs manual recovery. The former full-identity flat proof
+(`v1`) is legacy: never written, accepted only as an exact match, so a record
+from an earlier release survives a plain restart while the parent directory's
+host-local dev:ino identity (device number and inode) is unchanged and is
+re-bound to the current proof on takeover; if either changed, the legacy fence
+no longer matches and proves nothing - the record is preserved as unproven
+unless independent self or death evidence reclaims it (otherwise manual
+recovery or adoption). Consequences follow the
+claim's two branches, not a blanket re-download: an UNPROVEN record — a foreign host
+without the shared realm/path proof, whose host mismatch defeats death
+evidence, or a same-host live or mixed-version owner that cannot be reclaimed
+— is preserved and refused with `ErrStagingOwnershipUnproven`; there is no
+automatic re-download: the item fails with the documented operator recovery
+(remove the named staging pair to retry) and its bytes are never silently
+reused. A RECLAIMABLE record — the owner proven dead or this process, the
+normal upgrade leftover, or an owner whose exact current (or exact legacy)
+proof the held scope supplies — is taken over with its fence re-bound to the
+current proof and its committed ranges inherited: bytes are reused by resume,
+not re-downloaded, and only a version, range, size or identity mismatch
+discards the pair and restarts from zero. Lock
 files derived from the
 former host-local (device/inode) realm identity, and lock files derived from
 the former absolute-path-spelling flat keys, are harmless residue and are
@@ -475,15 +502,18 @@ flat-mode locks live in the configured external realm. None are payload items.
 
 The multipart claim reuses the held cache or flat scope and takes no second item lock
 or transfer slot. It rejects nil/released/non-covering scopes before mutation and
-records both `LockFenced=true` and a versioned `OwnershipFence` proof for the
-held realm/item key under the per-path metadata gate. That gate serializes
-intra-item transitions, not competing writers. `LockFenced` by itself is legacy
-diagnostic data, not proof for the current cache/flat protocol. A held current
-scope makes only a record carrying its exact current proof stale. Missing,
-unknown or mismatched proofs are preserved/refused unless self-identity or
-same-host owner-death evidence independently permits reclaim; the ownership
-check runs before the record-version branch. Mixed-version writers remain
-unsupported, and age, ambiguous identity or a free cache/flat key are insufficient.
+records both `LockFenced=true` and the current versioned `OwnershipFence` proof
+under the per-path metadata gate: the cache node key in cache mode, the held
+realm and item-path key in flat mode. That gate serializes intra-item
+transitions, not competing writers. `LockFenced` by
+itself is legacy diagnostic data, not proof for the current cache/flat
+protocol. A held scope makes only a record carrying its exact current proof
+stale, or in flat mode its exact legacy proof (see the ownership section); a
+takeover re-binds either to the current proof. Missing, unknown or mismatched
+proofs are preserved/refused unless self-identity or same-host owner-death
+evidence independently permits reclaim; the ownership check runs before the
+record-version branch. Mixed-version writers remain unsupported, and age,
+ambiguous identity or a free cache/flat key are insufficient.
 
 All ownership observations are non-owning shared leases. A refused shared probe
 proves an exclusive scope holder; a granted probe cannot distinguish another
@@ -505,9 +535,13 @@ callers still acquire the scope.
 
 The claim record is diagnostics/resume state, not a freshness-based ownership
 lease. Ownership is the held destination scope; a matching `LockFenced` plus
-`OwnershipFence` record proves only that the predecessor used the same
-realm/key. The record is not rewritten on a timer and has no heartbeat; record
-age is never an ownership signal. The former age-based configuration (`Settings.StaleTimeout`,
+`OwnershipFence` record proves only that the predecessor used the same realm
+and item-path lock (flat mode) or cache node key. It does not prove the same
+host-local entry identity, so a foreign host or bind-mount alias sharing that
+realm and path key can reclaim the record while the held scope excludes
+concurrent writers, and a dev:ino-bound legacy proof that no longer resolves
+exactly stays unproven. The record is not rewritten on a timer and has no
+heartbeat; record age is never an ownership signal. The former age-based configuration (`Settings.StaleTimeout`,
 `HFCache.StaleTimeout` and `DefaultStaleTimeout`) has been removed; do not
 reintroduce an age-based timeout, lease or takeover input. Every mutation
 re-reads claim identity, so a checkpoint cannot resurrect a replaced claim. The
@@ -545,15 +579,16 @@ to it, so an interrupted transfer resumes from its durable high-water marks
 without re-downloading valid bytes — even when the connection count changes
 between runs. Range-record version 4 marks ranges Done only after the response
 body reaches clean EOF. It is the ONLY resumable version. After ownership is
-established by an exact current scope/key proof or independent self/death
-evidence, a record of any other version — including a branch-only version-3
-record whose `legacy_migrated` flag described imported bytes — is discarded
-under the claim's ownership and local metadata serialization, and the file is
-re-downloaded from zero. A legacy `LockFenced` bit without current proof does
-not establish ownership: if its owner cannot independently be proven dead or
-self, the record is refused as unproven before the version-discard branch and
-preserved. Partial downloads from old formats are never migrated; a warning is
-logged when proven-reclaimable old artifacts are discarded.
+established by an exact current scope proof, an exact legacy flat proof, or
+independent self/death evidence, a record of any other version — including a
+branch-only version-3 record whose `legacy_migrated` flag described imported
+bytes — is discarded under the claim's ownership and local metadata
+serialization, and the file is re-downloaded from zero. A legacy `LockFenced`
+bit without either proof does not establish ownership: if its owner cannot
+independently be proven dead or self, the record is refused as unproven before
+the version-discard branch and preserved. Partial downloads from old formats
+are never migrated; a warning is logged when proven-reclaimable old artifacts
+are discarded.
 
 A version-4 record resumes only when repo, resolved commit, path and expected
 size match, both identities are pinned, and SHA values are either both absent
@@ -1056,12 +1091,14 @@ per-entry bounded wait for the link and script funnels, immediately on the
 non-waiting admission surface the mirror already uses for file writes and tree
 removals. These admissions coordinate through the shared control tree's file
 locks like the established file and tree admissions: a foreign machine is
-excluded only when it shares that control filesystem, while the host-identity
-fence model that refuses unproven foreign-host owners governs staging records,
-which entry replacement and directory creation neither read nor write — that
-inter-machine case is not exercised by a single-host test. None of these
-operations performs domain-exclusive placement, so do not extend downloader
-publication guarantees to them.
+excluded only when it shares that control filesystem. Staging records follow
+their own ownership model instead (see the ownership section: flat mode's
+current proof is realm plus item-path, so a shared realm and path key can
+prove ownership across hosts), and entry replacement and directory creation
+neither read nor write those records — that inter-machine case is not
+exercised by a single-host test. None of these operations performs
+domain-exclusive placement, so do not extend downloader publication
+guarantees to them.
 
 # Retry, cancellation and lifecycle
 

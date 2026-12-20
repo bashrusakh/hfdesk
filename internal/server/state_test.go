@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -175,6 +176,122 @@ func TestJobsStateLoadWaitsForReplacement(t *testing.T) {
 	}
 	if got := <-loaded; string(got) != `{"jobs":[{"id":"new"}]}` {
 		t.Fatalf("loader saw %q", got)
+	}
+}
+
+// TestEnsureStateDirSyncsEveryCreatedParent proves a state directory created
+// by a save is itself durable: syncing a directory persists its entries, not
+// its own entry in its parent, so every created level's parent must be synced.
+// An already existing directory needs no sync.
+func TestEnsureStateDirSyncsEveryCreatedParent(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b", "c")
+	var synced []string
+	syncDir := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a", "b"), filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("synced parents = %v, want %v", synced, want)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("state directory not created: %v", err)
+	}
+
+	synced = nil
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 0 {
+		t.Fatalf("existing state directory synced again: %v", synced)
+	}
+
+	syncErr := errors.New("sync failed")
+	if err := ensureStateDir(filepath.Join(root, "other"), func(string) error { return syncErr }); !errors.Is(err, syncErr) {
+		t.Fatalf("parent sync failure = %v, want %v", err, syncErr)
+	}
+}
+
+// TestEnsureStateDirRetryAfterSyncFailure proves a failed parent sync is not
+// silently dropped: the directory it created must not survive as if it were
+// durable, or the retry would find it existing, sync nothing and acknowledge an
+// admission whose parent entry never reached disk.
+func TestEnsureStateDirRetryAfterSyncFailure(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	syncErr := errors.New("sync failed")
+	if err := ensureStateDir(dir, func(string) error { return syncErr }); !errors.Is(err, syncErr) {
+		t.Fatalf("first ensureStateDir = %v, want %v", err, syncErr)
+	}
+
+	var synced []string
+	syncDir := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("retry synced parents %v, want %v", synced, want)
+	}
+}
+
+// TestEnsureStateDirRetryAfterCleanupFailure proves the retry still syncs the
+// parents when the created directory cannot be removed. The state directory
+// also holds the state, history and targets files, so a concurrent history
+// append can leave it non-empty and the cleanup os.Remove fails. Without a
+// recorded retry the next save would find the directory existing, sync
+// nothing and acknowledge an admission whose parent entry never reached disk.
+func TestEnsureStateDirRetryAfterCleanupFailure(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	syncErr := errors.New("sync failed")
+	populated := false
+	syncDir := func(string) error {
+		if !populated {
+			populated = true
+			// A concurrent history append lands in the new state directory
+			// before the failed save tries to undo the creation.
+			if err := os.WriteFile(filepath.Join(dir, "download_history.json"), []byte("{}"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return syncErr
+	}
+	if err := ensureStateDir(dir, syncDir); !errors.Is(err, syncErr) {
+		t.Fatalf("first ensureStateDir = %v, want %v", err, syncErr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "download_history.json")); err != nil {
+		t.Fatalf("state directory unexpectedly removed: %v", err)
+	}
+
+	var synced []string
+	syncOK := func(path string) error {
+		synced = append(synced, path)
+		return nil
+	}
+	if err := ensureStateDir(dir, syncOK); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(root, "a"), root}
+	if !slices.Equal(synced, want) {
+		t.Fatalf("retry synced parents %v, want %v", synced, want)
+	}
+
+	// Once the parents are durable the retry state is dropped: an existing
+	// state directory costs no further directory sync.
+	synced = nil
+	if err := ensureStateDir(dir, syncOK); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 0 {
+		t.Fatalf("durable state directory synced again: %v", synced)
 	}
 }
 

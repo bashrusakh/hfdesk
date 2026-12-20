@@ -186,10 +186,9 @@ func TestCancelJob_RunningDoesNotTouchFiles(t *testing.T) {
 	if !mgr.CancelJob("running-1") {
 		t.Fatal("CancelJob should succeed for running job")
 	}
-	// The running-job path does not call cleanupPausedJobPartFiles
-	// because cleanupPausedJobPartFiles is only invoked when
-	// wasPaused. The live downloader goroutine owns the cleanup,
-	// and the in-flight tracker is empty anyway, so the helper
+	// The running-job path does not call cleanupPausedJobPartFiles: a
+	// claimed run owns its cleanup through the downloader's cancellation
+	// callback. The in-flight tracker is empty anyway, so the helper
 	// would have been a no-op.
 	if _, err := os.Stat(partPath); err != nil {
 		t.Errorf("running-job partial file was removed by CancelJob: %v", err)

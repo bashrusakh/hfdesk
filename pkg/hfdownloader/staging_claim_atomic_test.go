@@ -110,10 +110,7 @@ func TestTakeoverReplacementFailurePreservesAndResumesValidatedRecord(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	old.OwnershipFence, err = realm.fenceProof(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
+	old.OwnershipFence = mustFenceProof(t, realm, dst)
 	old.Ranges = buildRangeLayout(total, 2)
 	old.Ranges[0].Committed, old.Ranges[0].Done = prefix, true
 	if err := writeStagingMeta(metaPath, &old); err != nil {
