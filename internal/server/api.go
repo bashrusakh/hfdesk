@@ -1387,7 +1387,8 @@ func localCacheRoots(cacheDir, localDir string, localScanDirs []string, download
 // configuredRootIdentity resolves an existing configured directory through
 // symlinks. For an ordinary missing suffix, it resolves the nearest existing
 // directory and reconstructs the absent components so adding a missing scan
-// root does not make unrelated selections unavailable.
+// root does not make unrelated selections unavailable. The returned paths are
+// real filesystem paths; callers that compare them apply pathIdentityKey.
 func configuredRootIdentity(name string) (lexical, physical string, ok bool) {
 	lexical, err := filepath.Abs(filepath.Clean(name))
 	if err != nil {
@@ -1411,7 +1412,7 @@ func configuredRootIdentity(name string) (lexical, physical string, ok bool) {
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}
-			return pathIdentityKey(lexical), pathIdentityKey(filepath.Clean(resolved)), true
+			return filepath.Clean(lexical), filepath.Clean(resolved), true
 		}
 		if !os.IsNotExist(statErr) {
 			return lexical, "", false
@@ -1433,6 +1434,8 @@ func (root localCacheRoot) excludedSubrootsWithStatus(roots []localCacheRoot) ([
 	if !rootOK {
 		return nil, false
 	}
+	// Identity resolution returns real paths; comparison keys are derived here.
+	rootLexical, rootPhysical = pathIdentityKey(rootLexical), pathIdentityKey(rootPhysical)
 	var excluded []string
 	seen := make(map[string]bool)
 	complete := true
@@ -1455,6 +1458,8 @@ func (root localCacheRoot) excludedSubrootsWithStatus(roots []localCacheRoot) ([
 			}
 			continue
 		}
+		// Key the resolved real paths only for this comparison.
+		candidateLexical, candidatePhysical = pathIdentityKey(candidateLexical), pathIdentityKey(candidatePhysical)
 		if candidateLexical != rootLexical && withinLocalRoot(rootLexical, candidateLexical) {
 			add(candidateLexical)
 		}

@@ -317,22 +317,40 @@ func hfSelectionFiles(rd *hfdownloader.RepoDir, protectedRoots []string) ([]cach
 // be established, so HF deletion must be refused even though known boundaries
 // remain available for best-effort listing.
 func configuredHFProtectedRoots(cfg Config, rd *hfdownloader.RepoDir) ([]string, bool) {
+	return configuredTreeBoundaries(cfg, rd.SnapshotsDir(), rd.FriendlyPath())
+}
+
+// configuredHFPruneRoots maps every explicit configured local root at or below
+// the repository or friendly model tree to the prune's removal boundaries, so
+// the post-deletion empty-directory prune never removes a configured root
+// wherever it sits (snapshots, blobs, refs, or the model roots themselves). A
+// configured root containing the model tree is deliberately not projected: the
+// prune is bounded at the model roots and can never remove it, and projecting
+// it would protect every path and disable pruning entirely.
+func configuredHFPruneRoots(cfg Config, rd *hfdownloader.RepoDir) ([]string, bool) {
+	return configuredTreeBoundaries(cfg, rd.Path(), rd.FriendlyPath())
+}
+
+// configuredTreeBoundaries projects configured local roots that lie at or below
+// each tree into that tree's lexical namespace. Roots above a tree are skipped
+// for the reason stated on configuredHFPruneRoots.
+func configuredTreeBoundaries(cfg Config, trees ...string) ([]string, bool) {
 	configured := append([]string(nil), cfg.LocalScanDirs...)
 	configured = append(configured, cfg.LocalDir)
 	configured = append(configured, routeDirs(cfg.DownloadRoutes)...)
-	type protectedTree struct {
+	type boundaryTree struct {
 		lexical  string
 		physical string
 	}
-	trees := make([]protectedTree, 0, 2)
+	resolvedTrees := make([]boundaryTree, 0, len(trees))
 	complete := true
-	for _, tree := range []string{rd.SnapshotsDir(), rd.FriendlyPath()} {
+	for _, tree := range trees {
 		lexical, physical, ok := configuredRootIdentity(tree)
 		if !ok {
 			complete = false
 			continue
 		}
-		trees = append(trees, protectedTree{lexical: lexical, physical: physical})
+		resolvedTrees = append(resolvedTrees, boundaryTree{lexical: lexical, physical: physical})
 	}
 	var protected []string
 	seen := map[string]bool{}
@@ -354,31 +372,61 @@ func configuredHFProtectedRoots(cfg Config, rd *hfdownloader.RepoDir) ([]string,
 			// configured alias is lexically elsewhere, its physical relationship
 			// cannot be inferred and deletion remains disabled by complete=false.
 			if rootLexical != "" {
-				for _, tree := range trees {
-					if withinLocalRoot(tree.lexical, rootLexical) {
+				for _, tree := range resolvedTrees {
+					if withinLocalRoot(pathIdentityKey(tree.lexical), pathIdentityKey(rootLexical)) {
 						add(rootLexical)
 					}
 				}
 			}
 			continue
 		}
-		for _, tree := range trees {
-			if rootPhysical != tree.physical && !withinLocalRoot(tree.physical, rootPhysical) {
-				continue
-			}
-			rel, err := filepath.Rel(tree.physical, rootPhysical)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		for _, tree := range resolvedTrees {
+			parts, contained, ok := relativeComponentsByIdentity(tree.physical, rootPhysical)
+			if !ok {
 				complete = false
 				continue
 			}
+			if !contained {
+				continue
+			}
 			boundary := tree.lexical
-			if rel != "." {
-				boundary = filepath.Join(tree.lexical, rel)
+			for _, part := range parts {
+				boundary = filepath.Join(boundary, part)
 			}
 			add(boundary)
 		}
 	}
 	return protected, complete
+}
+
+// relativeComponentsByIdentity returns the components of candidate below tree,
+// walking existing ancestors by filesystem identity so a case-insensitive
+// volume or a directory alias cannot drop a real boundary. The missing suffix
+// of candidate is retained as components. contained=false means candidate is
+// not at or below tree; ok=false means an identity could not be inspected and
+// the caller must fail closed.
+func relativeComponentsByIdentity(tree, candidate string) (parts []string, contained, ok bool) {
+	treeInfo, err := os.Stat(tree)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, true
+		}
+		return nil, false, false
+	}
+	for current := filepath.Clean(candidate); ; current = filepath.Dir(current) {
+		info, statErr := os.Stat(current)
+		if statErr == nil && os.SameFile(treeInfo, info) {
+			return parts, true, true
+		}
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return nil, false, false
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil, false, true
+		}
+		parts = append([]string{filepath.Base(current)}, parts...)
+	}
 }
 
 func hfDeletionScopeWarning(rd *hfdownloader.RepoDir) string {

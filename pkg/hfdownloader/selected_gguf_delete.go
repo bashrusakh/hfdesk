@@ -27,6 +27,10 @@ type SelectedGGUFDeleteResult struct {
 	Removed, Remaining, RetainedBlobs []string
 	Errors                            []string
 	Attempted                         bool
+	// FriendlyRoot is the identity of the friendly model directory observed
+	// while the deletion held it (nil when it did not exist). A later prune
+	// binds to it so a reopened pathname cannot stand in for another directory.
+	FriendlyRoot os.FileInfo
 }
 
 func cleanHFRelative(name string) bool {
@@ -416,6 +420,7 @@ func (r *RepoDir) DeleteSelectedGGUF(entries []SelectedGGUFEntry, protectedRoots
 			result.Errors = append(result.Errors, e.Error())
 			return result
 		}
+		result.FriendlyRoot = info
 		defer friendlyFS.Close()
 	} else if !os.IsNotExist(e) {
 		result.Errors = append(result.Errors, e.Error())
