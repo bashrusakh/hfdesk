@@ -291,10 +291,7 @@ func TestCleanupJobPartFilesFlatModeRespectsTheDestinationDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence, err := realm.fenceProof(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fence := mustFenceProof(t, realm, dst)
 
 	artifacts := map[string]string{
 		dst + ".part":            "the live writer's single-path partial",

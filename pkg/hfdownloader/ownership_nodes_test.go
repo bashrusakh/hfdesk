@@ -48,21 +48,15 @@ func TestCacheOwnedAnchorAndNodeIdentityAcrossHubViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Release()
-	fenceA, err := realmA.fenceProof(pathA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fenceB, err := realmB.fenceProof(pathB)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fenceA := mustFenceProof(t, realmA, pathA)
+	fenceB := mustFenceProof(t, realmB, pathB)
 	if fenceA != fenceB {
 		t.Fatalf("Hub aliases have different v4 fences: %q != %q", fenceA, fenceB)
 	}
-	if !lease.holdsCoverage(realmB, pathB) {
+	if !heldCoverage(lease, realmB, pathB) {
 		t.Fatal("lease does not cover the same path through the Hub alias")
 	}
-	if lease.holdsCoverage(realmB, filepath.Join(alias, "prefix", "lease", "other.gguf")) {
+	if heldCoverage(lease, realmB, filepath.Join(alias, "prefix", "lease", "other.gguf")) {
 		t.Fatal("lease claims coverage for a different item")
 	}
 
@@ -138,14 +132,8 @@ func TestCacheOwnedAnchorsFollowHubAndFriendlyRootsIndependently(t *testing.T) {
 		t.Fatal(err)
 	}
 	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	hubFenceA, err := hubRealmA.fenceProof(repoA.BlobPath(sha))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hubFenceB, err := hubRealmB.fenceProof(repoB.BlobPath(sha))
-	if err != nil {
-		t.Fatal(err)
-	}
+	hubFenceA := mustFenceProof(t, hubRealmA, repoA.BlobPath(sha))
+	hubFenceB := mustFenceProof(t, hubRealmB, repoB.BlobPath(sha))
 	if hubFenceA == hubFenceB {
 		t.Fatal("identical blob names under different Hub roots shared an item fence")
 	}
@@ -156,14 +144,8 @@ func TestCacheOwnedAnchorsFollowHubAndFriendlyRootsIndependently(t *testing.T) {
 		}
 	}
 	friendlyPath := filepath.Join(repoA.FriendlyPath(), "hfd.yaml")
-	friendlyFenceA, err := friendlyRealmA.fenceProof(friendlyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	friendlyFenceB, err := friendlyRealmB.fenceProof(friendlyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	friendlyFenceA := mustFenceProof(t, friendlyRealmA, friendlyPath)
+	friendlyFenceB := mustFenceProof(t, friendlyRealmB, friendlyPath)
 	if friendlyFenceA != friendlyFenceB {
 		t.Fatal("identical friendly paths under one R root did not share an item fence")
 	}
@@ -222,7 +204,7 @@ func TestCacheOwnedMissingParentPromotionAndFileDirectoryReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("promote missing parent nodes: %v", err)
 	}
-	if !lease.holdsCoverage(realm, missing) {
+	if !heldCoverage(lease, realm, missing) {
 		t.Fatal("promoted lease does not cover its requested item")
 	}
 	lease.Release()

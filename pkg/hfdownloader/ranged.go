@@ -51,10 +51,9 @@ var (
 	errStagingPayloadSize = errors.New("staging payload size does not match the expected size")
 )
 
-// removeStagingArtifactsIfUnowned requires the caller's destination domain. It
-// takes the metadata gate and preserves live or unproven records; cleanup is
-// best-effort and skipped removals are logged.
-func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobDomain) {
+// removeStagingArtifactsIfUnowned cleans up best-effort under the metadata
+// gate, preserving live or unproven records; domain may be nil.
+func removeStagingArtifactsIfUnowned(staging, metaPath string, domain *blobDomain) {
 	if stagingArtifactsAbsent(staging, metaPath) {
 		return
 	}
@@ -68,11 +67,11 @@ func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobD
 	meta, err := readStagingMeta(metaPath)
 	switch {
 	case err == nil:
-		var fence string
-		if len(domains) > 0 {
-			fence = domains[0].ownershipFenceProof()
+		var proofs ownershipFenceProofs
+		if domain != nil {
+			proofs = domain.ownershipFenceProofs()
 		}
-		if !stagingMetaOwnershipProven(meta, fence) {
+		if !stagingMetaOwnershipProven(meta, proofs) {
 			log.Printf("warning: skip cleanup of staging file %s: a live claim remains", staging)
 			return
 		}
@@ -85,16 +84,19 @@ func removeStagingArtifactsIfUnowned(staging, metaPath string, domains ...*blobD
 	removeStagingArtifactsLocked(staging, metaPath)
 }
 
-func stagingMetaOwnershipProven(meta *IncompleteMeta, currentFence string) bool {
+// stagingMetaOwnershipProven is the one ownership interpretation for claim,
+// cleanup, finalize and blob status: an exact current or legacy scope proof,
+// or independent self/death evidence.
+func stagingMetaOwnershipProven(meta *IncompleteMeta, proofs ownershipFenceProofs) bool {
 	if meta == nil {
 		return false
 	}
-	return (currentFence != "" && meta.LockFenced && meta.OwnershipFence == currentFence) ||
+	return (meta.LockFenced && proofs.matches(meta.OwnershipFence)) ||
 		stagingOwnerProvablyDead(meta) || stagingOwnerIsSelf(meta)
 }
 
 func setStagingCurrentFence(meta *IncompleteMeta, domain *blobDomain) {
-	proof := domain.ownershipFenceProof()
+	proof := domain.ownershipFenceProofs().current
 	meta.OwnershipFence = proof
 	meta.LockFenced = proof != ""
 }
@@ -151,8 +153,8 @@ func claimStagingWithActivity(ctx context.Context, staging, publish, metaPath st
 	if !domain.coversStaging(staging) {
 		return nil, fmt.Errorf("refuse to claim staging %s: the held destination ownership domain does not cover it", staging)
 	}
-	currentFence := domain.ownershipFenceProof()
-	if currentFence == "" {
+	currentFence := domain.ownershipFenceProofs()
+	if currentFence.current == "" {
 		return nil, fmt.Errorf("refuse to claim staging %s: a current external ownership fence is required", staging)
 	}
 	// Persist the required proof gate before transfer; a resumed claim preserves
@@ -204,12 +206,12 @@ func claimStagingWithActivity(ctx context.Context, staging, publish, metaPath st
 
 // claimStagingLocked evaluates or transitions state under both ownership gates.
 // retry requests a fresh evaluation after unusable state or a create race.
-func claimStagingLocked(staging, metaPath string, it PlanItem, job Job, commit string, commitPinned bool, proofMode bool, currentFence string) (*stagingClaimState, bool, error) {
+func claimStagingLocked(staging, metaPath string, it PlanItem, job Job, commit string, commitPinned bool, proofMode bool, currentFence ownershipFenceProofs) (*stagingClaimState, bool, error) {
 	raw, rerr := os.ReadFile(metaPath)
 	if errors.Is(rerr, os.ErrNotExist) {
 		meta := newClaimMeta(it, job, commit, commitPinned)
 		meta.ProofPending = proofMode
-		meta.OwnershipFence = currentFence
+		meta.OwnershipFence = currentFence.current
 		meta.LockFenced = true
 		return createStagingClaim(metaPath, meta)
 	}
@@ -251,7 +253,7 @@ func claimStagingLocked(staging, metaPath string, it PlanItem, job Job, commit s
 	take.Ranges = ranges
 	take.ProofPending = meta.ProofPending || proofMode
 	// The successor is bound to the current external realm and item key.
-	take.OwnershipFence = currentFence
+	take.OwnershipFence = currentFence.current
 	take.LockFenced = true
 	if err := writeStagingMetaFile(metaPath, &take); err != nil {
 		return nil, false, err

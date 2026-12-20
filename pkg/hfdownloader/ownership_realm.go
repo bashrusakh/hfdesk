@@ -824,57 +824,70 @@ func (r *ownershipRealm) probeWriterClassified(ctx context.Context, paths []stri
 	return classifyOwnershipConflict(conflict, ownScope), nil
 }
 
-func (r *ownershipRealm) fenceProof(path string) (string, error) {
+// ownershipFenceProofs is one resolved path's accepted staging-record proofs.
+type ownershipFenceProofs struct {
+	current string
+	legacy  string
+}
+
+// matches reports whether a record's stored proof is accepted. An empty proof
+// never matches; the legacy value is meaningful only beside a current one and
+// requires exact equality with the identity re-resolved now.
+func (p ownershipFenceProofs) matches(record string) bool {
+	if record == "" || p.current == "" {
+		return false
+	}
+	return record == p.current || (p.legacy != "" && record == p.legacy)
+}
+
+func (r *ownershipRealm) fenceProofs(path string) (ownershipFenceProofs, error) {
 	resolved, err := r.resolveOwnershipPath(path, false)
 	if err != nil {
-		return "", err
+		return ownershipFenceProofs{}, err
 	}
 	return ownershipFenceForResolvedPath(r, path, resolved)
 }
 
-func (r *ownershipRealm) fenceProofForHeldPath(path string) (string, error) {
-	var resolved ownershipResolvedPath
-	var err error
+// resolveHeldOwnershipPath resolves path for checks against an already-held scope.
+func (r *ownershipRealm) resolveHeldOwnershipPath(path string) (ownershipResolvedPath, error) {
 	if r.cacheOwned {
-		resolved, err = r.resolveCacheOwnershipPathReadOnly(path, false)
-	} else {
-		resolved, err = r.resolveOwnershipPath(path, false)
+		return r.resolveCacheOwnershipPathReadOnly(path, false)
 	}
-	if err != nil {
-		return "", err
-	}
-	return ownershipFenceForResolvedPath(r, path, resolved)
+	return r.resolveOwnershipPath(path, false)
 }
 
-func ownershipFenceForResolvedPath(r *ownershipRealm, path string, resolved ownershipResolvedPath) (string, error) {
+func ownershipFenceForResolvedPath(r *ownershipRealm, path string, resolved ownershipResolvedPath) (ownershipFenceProofs, error) {
 	if r.cacheOwned {
 		if len(resolved.itemKeys) == 0 {
-			return "", fmt.Errorf("cache ownership path %q has no resolved node ID", path)
+			return ownershipFenceProofs{}, fmt.Errorf("cache ownership path %q has no resolved node ID", path)
 		}
 		identity := "hfdesk-cache-v4-fence-v2\x00" + resolved.itemKeys[0]
 		sum := sha256.Sum256([]byte(identity))
-		return "v2:" + hex.EncodeToString(sum[:]), nil
+		return ownershipFenceProofs{current: "v2:" + hex.EncodeToString(sum[:])}, nil
 	}
-	identity := "hfdesk-current-fence-v1\x00" + r.id
+	// The flat fence covers exactly what the held path lock covers: the realm ID
+	// and the destination's item-path key; the host-local entry key may be
+	// renumbered, so hashing it would refuse a record whose lock is unchanged.
+	if resolved.itemPathKey == "" {
+		return ownershipFenceProofs{}, fmt.Errorf("flat ownership path %q has no resolved item-path key", path)
+	}
+	sum := sha256.Sum256([]byte("hfdesk-flat-fence-v3\x00" + r.id + "\x00" + resolved.itemPathKey))
+	proofs := ownershipFenceProofs{current: "v3:" + hex.EncodeToString(sum[:])}
+	// The former fence hashed every item key, the entry key included: it stays
+	// usable only while that full identity resolves exactly. Never written.
+	legacyIdentity := "hfdesk-current-fence-v1\x00" + r.id
 	for _, key := range resolved.itemKeys {
-		identity += "\x00" + key
+		legacyIdentity += "\x00" + key
 	}
-	sum := sha256.Sum256([]byte(identity))
-	return "v1:" + hex.EncodeToString(sum[:]), nil
+	legacySum := sha256.Sum256([]byte(legacyIdentity))
+	proofs.legacy = "v1:" + hex.EncodeToString(legacySum[:])
+	return proofs, nil
 }
 
-func (l *ownershipLease) holdsCoverage(r *ownershipRealm, path string) bool {
-	if l == nil || r == nil {
-		return false
-	}
-	var resolved ownershipResolvedPath
-	var err error
-	if r.cacheOwned {
-		resolved, err = r.resolveCacheOwnershipPathReadOnly(path, false)
-	} else {
-		resolved, err = r.resolveOwnershipPath(path, false)
-	}
-	if err != nil {
+// coversResolvedPath reports whether l exclusively holds every item key of the
+// resolved path.
+func (l *ownershipLease) coversResolvedPath(resolved ownershipResolvedPath) bool {
+	if l == nil {
 		return false
 	}
 	l.mu.Lock()
@@ -888,4 +901,21 @@ func (l *ownershipLease) holdsCoverage(r *ownershipRealm, path string) bool {
 		}
 	}
 	return true
+}
+
+// fenceProofsForCoveredPath resolves path once and requires l to cover that
+// exact resolution exclusively; the proofs come from the same resolution, so a
+// parent alias cannot change between the coverage check and the proof.
+func (l *ownershipLease) fenceProofsForCoveredPath(r *ownershipRealm, path string) (ownershipFenceProofs, error) {
+	if l == nil || r == nil {
+		return ownershipFenceProofs{}, fmt.Errorf("external ownership lease is unavailable")
+	}
+	resolved, err := r.resolveHeldOwnershipPath(path)
+	if err != nil {
+		return ownershipFenceProofs{}, err
+	}
+	if !l.coversResolvedPath(resolved) {
+		return ownershipFenceProofs{}, fmt.Errorf("external ownership lease does not cover its proof key")
+	}
+	return ownershipFenceForResolvedPath(r, path, resolved)
 }

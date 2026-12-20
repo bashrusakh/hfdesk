@@ -47,7 +47,10 @@ type ownershipDirectoryKeys struct {
 }
 
 type ownershipResolvedPath struct {
-	canonical    string
+	canonical string
+	// itemPathKey is the realm-scoped path-derived item key: it converges across
+	// hosts, unlike the dev:ino-derived entry key.
+	itemPathKey  string
 	directories  []ownershipDirectoryKeys
 	itemKeys     []string
 	itemRequests []ownershipLockRequest
@@ -390,8 +393,9 @@ func (r *ownershipRealm) resolveOwnershipPath(name string, directory bool) (owne
 		}
 	}
 	entryID := parentToken + "\x00" + nameKey
+	resolved.itemPathKey = r.resourceKey("item-path", itemPathToken)
 	resolved.itemKeys = []string{
-		r.resourceKey("item-path", itemPathToken),
+		resolved.itemPathKey,
 		r.resourceKey("item-entry", entryID),
 	}
 	return resolved, nil
@@ -408,8 +412,10 @@ func (r *ownershipRealm) resolveOwnershipPath(name string, directory bool) (owne
 // aliases unconditionally (EqualFold element matching), so two distinct
 // targets in a case-SENSITIVE directory can map to one token — spurious
 // mutual exclusion between distinct items, in the safe direction only:
-// over-locking, never data mixing; staging/destination paths, entry/object
-// keys, fences and resume identities stay distinct.
+// over-locking, never data mixing; staging/destination paths and entry/object
+// keys stay distinct, while the resume fence follows the item-path key
+// (case-aliased targets can share it; their staging paths and pinned record
+// identity still separate them).
 func (r *ownershipRealm) ownershipRelPathToken(rel string) (string, error) {
 	token := "realm-rel-v1"
 	current := r.root
