@@ -209,6 +209,7 @@ The Windows desktop build has additional GUI resources and is separate from the 
 - [Service reference](docs/SERVICE.md) — service installation, lifecycle, scopes, and platform-specific behavior.
 - [Docker reference](docs/DOCKER.md) — container paths, permissions, Compose, and upgrades.
 - [Downloader contract](pkg/hfdownloader/doc.go) — canonical downloader, resume, verification, and cache-correctness rules.
+- [Project rules](rules/PROJECT_RULES.md) — development and documentation rules; [UI rules](rules/UI_RULES.md), [UI component rules](rules/UI_COMPONENT_RULES.md), and [configuration rules](rules/CONFIGURATION_RULES.md) cover their areas.
 - [Changelog](CHANGELOG.md) and [long-form release notes](docs/releases/README.md).
 - [Contributing](CONTRIBUTING.md) and [agent guidance](AGENTS.md).
 
