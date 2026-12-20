@@ -352,11 +352,12 @@ held through another alias even though the live lock set still excludes the
 aliases from each other: unless self or death evidence applies, such a record
 stays unproven and needs manual recovery. The former full-identity flat proof
 (`v1`) is legacy: never written, accepted only as an exact match, so a record
-from an earlier release survives a plain restart while the device number is
-unchanged and is re-bound to the current proof on takeover; if the device
-number changed, the legacy fence no longer matches and proves nothing - the
-record is preserved as unproven unless independent self or death evidence
-reclaims it (otherwise manual recovery or adoption). Consequences follow the
+from an earlier release survives a plain restart while the parent directory's
+host-local dev:ino identity (device number and inode) is unchanged and is
+re-bound to the current proof on takeover; if either changed, the legacy fence
+no longer matches and proves nothing - the record is preserved as unproven
+unless independent self or death evidence reclaims it (otherwise manual
+recovery or adoption). Consequences follow the
 claim's two branches, not a blanket re-download: an UNPROVEN record — a foreign host
 without the shared realm/path proof, whose host mismatch defeats death
 evidence, or a same-host live or mixed-version owner that cannot be reclaimed
@@ -460,8 +461,9 @@ flat-mode locks live in the configured external realm. None are payload items.
 The multipart claim reuses the held cache or flat scope and takes no second item lock
 or transfer slot. It rejects nil/released/non-covering scopes before mutation and
 records both `LockFenced=true` and the current versioned `OwnershipFence` proof
-for the held realm and item-path key under the per-path metadata gate. That
-gate serializes intra-item transitions, not competing writers. `LockFenced` by
+under the per-path metadata gate: the cache node key in cache mode, the held
+realm and item-path key in flat mode. That gate serializes intra-item
+transitions, not competing writers. `LockFenced` by
 itself is legacy diagnostic data, not proof for the current cache/flat
 protocol. A held scope makes only a record carrying its exact current proof
 stale, or in flat mode its exact legacy proof (see the ownership section); a

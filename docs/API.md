@@ -380,7 +380,7 @@ A well-formed path absent at the revision returns `400 no_file_match` from plan/
 POST /api/download
 ```
 
-Uses the same request shape as `/api/plan`; starts or reuses a job. `revision` defaults to `main`; a real request with `dryRun: true` returns the planning response instead of admitting a job. Success returns the job snapshot; a duplicate active request returns `200` with `message: "Download already in progress"`. A new job is written to the jobs state file before it may start: if that write fails, the request returns `500` and no job is left behind. If a concurrent cancellation or newer transition supersedes the job before that write, the request returns `409` instead of reporting a job it never persisted.
+Uses the same request shape as `/api/plan`; starts or reuses a job. `revision` defaults to `main`; a real request with `dryRun: true` returns the planning response instead of admitting a job. Success returns the job snapshot; a duplicate active request returns `200` with `message: "Download already in progress"`. A new job is written to the jobs state file before it may start: if that write fails, the request returns `500` and no job is left behind. If a concurrent cancellation or newer transition supersedes the job while that write is in flight, the request acknowledges only the durable state: it returns `409` when its own transition was never persisted, and otherwise the durable job snapshot.
 
 `branchVariant` selects one whole EXL2/EXL3 branch named by `revision`. It is model-only and must be unfiltered: `filters` and `excludes` must be empty; `appendFilterSubdir`, `localRepo`, and `dataset: true` return `400`. The revision must have the analyzer branch shape and be a valid completion-manifest path component (slash-separated, no empty/`.`/`..`, no backslash/control characters, components at most 255 bytes). A bitrate token must have digits touching `bpw`; the alternative form is a final `N_M` component. The Hub lookup must resolve a commit, or the job fails `branch variant "<revision>" requires a resolved commit from the Hub` before writing anything.
 
@@ -434,8 +434,8 @@ POST   /api/jobs/{id}/dismiss
 
 | Endpoint | Success | Failure |
 |---|---|---|
-| `GET /api/jobs` | Current job snapshots. | — |
-| `GET /api/jobs/{id}` | One job snapshot. | `404` missing. |
+| `GET /api/jobs` | Durable job snapshots; a tentative admission is represented by its last durable state. | — |
+| `GET /api/jobs/{id}` | One durable job snapshot. | `404` missing, including a job whose admission has no durable state yet. |
 | `DELETE /api/jobs/{id}` | `{success, message}`. | `404` missing or completed. |
 | `POST /api/jobs/{id}/pause` | `{success, message}`. | `404` missing or not running. |
 | `POST /api/jobs/{id}/resume` | `{success, message}`. | `404` missing or not paused; `409` superseded by a newer transition; `500` state could not be persisted. |
@@ -444,7 +444,7 @@ POST   /api/jobs/{id}/dismiss
 
 Retry restarts a failed or cancelled job with the same ID and original parameters, reusing retained partial data.
 
-A job or restart acknowledged by these endpoints is written to the jobs state file before it may start; when that write fails, `POST /api/download` answers `500` and resume/retry answer `500` after rolling the job back, rather than starting an untracked transfer. If a newer transition (for example a cancellation) supersedes a restart whose write is still in flight, the older request reports its own failure without clearing or starting the newer state: it answers `409` when its transition was never written, and a duplicate `POST /api/download` waits for an in-flight admission to resolve before reporting the job. An existing state file that cannot be read at startup is preserved: later state writes fail instead of replacing it with an empty baseline.
+A job or restart acknowledged by these endpoints is written to the jobs state file before it may start; when that write fails, `POST /api/download` answers `500` and resume/retry answer `500` after rolling their own reset back (unless a newer transition already superseded it), rather than starting an untracked transfer. If a newer transition (for example a cancellation) supersedes a restart whose write is still in flight, the older request resolves only its own transition without clearing or starting the newer state: it answers `409` when that transition was never written, otherwise it acknowledges the durable snapshot (never the newer tentative state). A duplicate `POST /api/download` waits for an in-flight admission to resolve before reporting the job. An existing state file that cannot be read at startup is preserved: later state writes fail instead of replacing it with an empty baseline.
 
 `dismiss` removes terminal jobs from UI/state; running or queued jobs must be cancelled first. A job reporting `completed` means every requested file is present and reachable at its snapshot/friendly path. A file owned by another live writer is not a completed skip: the item waits bounded (up to five minutes), then downloads it or fails with an actionable error. A failed link creation fails the affected item in both transfer and skip paths. A disabled friendly view is not an error. Skipped same-SHA items are reconciled after all files finish.
 
