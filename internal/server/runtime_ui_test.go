@@ -68,14 +68,14 @@ func runtimeUIFixtureForTest() runtimeUIFixture {
 //
 // An empty group runs every group in one process.
 //
-// The harness needs Node: without it the test is skipped, because the
+// The harness needs Bun: without it the test is skipped, because the
 // view is browser code and only the browser can run it.
 func runRuntimeUIHarness(t *testing.T, group string) {
 	t.Helper()
 
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/runtime-ui.cjs with Node to verify the runtime view")
+		t.Skip("bun unavailable: run testdata/runtime-ui.cjs with Bun to verify the runtime view")
 	}
 
 	payload, err := json.Marshal(runtimeUIFixtureForTest())
@@ -83,7 +83,7 @@ func runRuntimeUIHarness(t *testing.T, group string) {
 		t.Fatalf("encode runtime UI fixture: %v", err)
 	}
 
-	cmd := exec.Command(node, "testdata/runtime-ui.cjs")
+	cmd := exec.Command(bun, "testdata/runtime-ui.cjs")
 	cmd.Env = append(os.Environ(),
 		"HFDESK_RUNTIME_FIXTURE="+string(payload),
 		"HFDESK_RUNTIME_SCENARIO="+group)
@@ -105,7 +105,7 @@ func runRuntimeUIHarness(t *testing.T, group string) {
 // because it is a snapshot that is behind the records the client already
 // has.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIRestartResync(t *testing.T) {
@@ -169,7 +169,7 @@ func TestRuntimeUIHiddenPageResumesTheLiveFeed(t *testing.T) {
 // different in another process. A server that does not report a run id
 // leaves the run of the client unknown, which is never read as a restart.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIRunID(t *testing.T) {
@@ -185,7 +185,7 @@ func TestRuntimeUIRunID(t *testing.T) {
 // registration, no enabled item in a transition — and a read that proves
 // nothing has no control at all.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceMenuFollowsActions(t *testing.T) {
@@ -196,7 +196,7 @@ func TestRuntimeUIServiceMenuFollowsActions(t *testing.T) {
 // the actions — the plain browser on the page of a service host — shows the
 // same line as a static chip instead of a dead menu.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceMenuOwnerless(t *testing.T) {
@@ -208,7 +208,7 @@ func TestRuntimeUIServiceMenuOwnerless(t *testing.T) {
 // answer, the status is read again right away, no success report is added
 // beside the host's own, and a disabled item never calls anybody.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceMenuAction(t *testing.T) {
@@ -220,7 +220,7 @@ func TestRuntimeUIServiceMenuAction(t *testing.T) {
 // on, Escape closes the menu and returns the focus, and a click outside
 // closes it.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceMenuKeyboard(t *testing.T) {
@@ -232,7 +232,7 @@ func TestRuntimeUIServiceMenuKeyboard(t *testing.T) {
 // page of a desktop host performs it over the endpoint, and a build without
 // the endpoint says so once and withdraws the item.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceMenuInstallEndpoint(t *testing.T) {
@@ -243,7 +243,7 @@ func TestRuntimeUIServiceMenuInstallEndpoint(t *testing.T) {
 // read does not leave the service control behind with the claim of its last
 // render.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIServiceStatusOffline(t *testing.T) {
@@ -255,7 +255,7 @@ func TestRuntimeUIServiceStatusOffline(t *testing.T) {
 // global, and normalizes, filters, builds the row and the copy line the
 // view has always used.
 //
-// Node's built-in VM loads the shipped logview.js and runtime.js, so the
+// Bun's built-in VM loads the shipped logview.js and runtime.js, so the
 // harness exercises the shipped renderer and not a copy of its rules.
 func TestRuntimeUILogViewRenderer(t *testing.T) {
 	runRuntimeUIHarness(t, "logview")
@@ -271,7 +271,7 @@ func TestRuntimeUILogViewRenderer(t *testing.T) {
 // the user's desktop — and the host path claims nothing beside the
 // host's own native report.
 //
-// Node's built-in VM drives the shipped runtime.js with DOM and fetch
+// Bun's built-in VM drives the shipped runtime.js with DOM and fetch
 // stubs, so the harness exercises the view itself and not a copy of its
 // rules.
 func TestRuntimeUIOpenLogActions(t *testing.T) {
@@ -288,7 +288,7 @@ func TestRuntimeUIOpenLogActions(t *testing.T) {
 // a dropped timer makes the view skip the next batch, and the records that
 // wait in the buffer are never rendered.
 //
-// Node's built-in VM drives the shipped runtime.js, so the harness
+// Bun's built-in VM drives the shipped runtime.js, so the harness
 // exercises the view itself and not a copy of its rules.
 func TestRuntimeUIAllScenarioGroups(t *testing.T) {
 	runRuntimeUIHarness(t, "")

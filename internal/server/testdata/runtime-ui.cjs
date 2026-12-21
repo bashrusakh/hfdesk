@@ -1,7 +1,7 @@
 // Run through the runtime UI tests of internal/server: the real runtime.js
 // view.
 //
-// The harness loads the shipped runtime.js inside Node's VM with DOM and
+// The harness loads the shipped runtime.js inside Bun's VM with DOM and
 // fetch stubs. It drives the actual owners of the view (the status refresh,
 // the poll and the re-sync) instead of reimplementing their rules here, so a
 // regression in the shipped view is caught and not only a regression of this

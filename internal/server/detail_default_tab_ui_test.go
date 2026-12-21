@@ -9,17 +9,17 @@ import (
 )
 
 // TestDetailDefaultTabUI drives the shipped app.js analysis renderer inside
-// Node's VM. The default Model Details tab is decided by whether the analysis
+// Bun's VM. The default Model Details tab is decided by whether the analysis
 // is recognized, not by whether it produced selectable items: a plain
 // Transformers base model with no selectable items opens on Overview, and only
 // an unrecognized/generic repository opens on Files.
 func TestDetailDefaultTabUI(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/detail-default-tab-ui.cjs with Node to verify the default detail tab")
+		t.Skip("bun unavailable: run testdata/detail-default-tab-ui.cjs with Bun to verify the default detail tab")
 	}
 
-	cmd := exec.Command(node, "testdata/detail-default-tab-ui.cjs")
+	cmd := exec.Command(bun, "testdata/detail-default-tab-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("detail default tab regression: %v\n%s", err, out)

@@ -15,12 +15,12 @@ import (
 // the real sanitizer output. Comment HTML is sanitized server-side and keeps
 // each anchor's external href while dropping repository-navigation attributes,
 // so the panel must classify repository roots from the href when they are
-// clicked. The Node harness drives the shipped app.js delegation with anchors
+// clicked. The Bun harness drives the shipped app.js delegation with anchors
 // rendered by the actual sanitizer.
 func TestCommunityLinkNavigationUI(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/community-link-navigation-ui.cjs with Node to verify community link routing")
+		t.Skip("bun unavailable: run testdata/community-link-navigation-ui.cjs with Bun to verify community link routing")
 	}
 
 	const (
@@ -81,7 +81,7 @@ func TestCommunityLinkNavigationUI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(node, "testdata/community-link-navigation-ui.cjs")
+	cmd := exec.Command(bun, "testdata/community-link-navigation-ui.cjs")
 	cmd.Env = append(os.Environ(), "HFDESK_COMMUNITY_FIXTURE="+string(fixture))
 	out, err := cmd.CombinedOutput()
 	if err != nil {

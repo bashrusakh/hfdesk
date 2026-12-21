@@ -87,17 +87,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v7
-        if: ${{ needs.changes.outputs.validate_config == 'true' }}
+      # Bun runs the Renovate configuration validator and the Go UI test
+      # harnesses under internal/server/testdata.
+      - uses: oven-sh/setup-bun@v2
+        if: ${{ needs.changes.outputs.validate_config == 'true' || needs.changes.outputs.skip_app != 'true' }}
         with:
-          node-version: '26'
-          check-latest: true
-          package-manager-cache: false
+          bun-version: '1.x'
       - name: Validate Renovate configuration
         if: ${{ needs.changes.outputs.validate_config == 'true' }}
+        env:
+          # Bun cannot load Renovate's native re2 addon; Renovate's documented
+          # fallback disables re2.
+          RENOVATE_X_IGNORE_RE2: 'true'
         run: |
           test -f renovate.json
-          npx --yes --package renovate@45.30.1 -- renovate-config-validator --no-global renovate.json
+          bunx --bun --package renovate@45.30.1 -- renovate-config-validator --no-global renovate.json
       - name: Set up Go
         if: ${{ needs.changes.outputs.skip_app != 'true' }}
         uses: actions/setup-go@v7

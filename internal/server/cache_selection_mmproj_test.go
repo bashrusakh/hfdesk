@@ -1077,15 +1077,15 @@ func TestCacheSelectionMMProjNumberedSplitGroupsAsOneArtifact(t *testing.T) {
 	}
 }
 
-// The shipped cache-selection UI is exercised through the Node harness in
+// The shipped cache-selection UI is exercised through the Bun harness in
 // testdata/cache-selection-ui.cjs, which covers the companion group rendering
 // and its exact DELETE body.
 func TestCacheSelectionUICompanionGroups(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/cache-selection-ui.cjs with Node to verify cache-selection UI")
+		t.Skip("bun unavailable: run testdata/cache-selection-ui.cjs with Bun to verify cache-selection UI")
 	}
-	cmd := exec.Command(node, "testdata/cache-selection-ui.cjs")
+	cmd := exec.Command(bun, "testdata/cache-selection-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("cache-selection UI regression: %v\n%s", err, out)
