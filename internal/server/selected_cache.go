@@ -55,7 +55,11 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 	}
 	// Index published blobs once. SameFile covers symlinks and hard links
 	// without trusting arbitrary link targets or hashing model weights.
-	blobs := make(map[int64][]os.FileInfo)
+	type stamp struct{ size, mtime int64 }
+	key := func(info os.FileInfo) stamp {
+		return stamp{info.Size(), info.ModTime().UnixNano()}
+	}
+	blobs := make(map[stamp][]os.FileInfo)
 	entries, err := os.ReadDir(rd.BlobsDir())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -68,7 +72,7 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 			continue
 		}
 		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
-			blobs[info.Size()] = append(blobs[info.Size()], info)
+			blobs[key(info)] = append(blobs[key(info)], info)
 		}
 	}
 
@@ -92,7 +96,7 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 				return nil
 			}
 			file := CachedFileInfo{Name: name, Size: target.Size()}
-			for _, blob := range blobs[target.Size()] {
+			for _, blob := range blobs[key(target)] {
 				if os.SameFile(target, blob) {
 					file.SHA256 = blob.Name()
 					break
@@ -116,6 +120,12 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 	commit, err := rd.ReadRef("main")
 	if err != nil {
 		return nil, err
+	}
+	if commit == "" {
+		commit, err = rd.ReadRef("master")
+		if err != nil {
+			return nil, err
+		}
 	}
 	if commit == "" && len(snapshots) == 1 {
 		commit = snapshots[0]

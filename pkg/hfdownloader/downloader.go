@@ -532,6 +532,11 @@ LOOP:
 				}
 			}
 
+			trackVersion := !useHFCache && !job.BranchVariant && it.LFS && it.SHA256 != ""
+			var existing os.FileInfo
+			if trackVersion {
+				existing, _ = os.Lstat(publishPath)
+			}
 			alreadyOK, reason, err := skipCheck()
 			if err != nil {
 				select {
@@ -541,7 +546,11 @@ LOOP:
 				return
 			}
 			if alreadyOK && !useHFCache {
-				recordSkippedBlobLink(it, finalRel, filterSubdir)
+				if existing != nil && LocalFileVersion(ownership.root, publishPath, existing) != it.SHA256 {
+					if err := recordLocalVersion(ownership.root, publishPath, it.SHA256, existing); err != nil {
+						downloadLog.Warn("cannot record verified local version", "path", publishPath, "error", err)
+					}
+				}
 				if _, loaded := skipOnce.LoadOrStore(finalRel, struct{}{}); !loaded {
 					emit(ProgressEvent{Event: "file_done", Path: finalRel, Message: "skip (" + reason + ")"})
 					atomic.AddInt64(&skippedCount, 1)
@@ -884,8 +893,8 @@ LOOP:
 			}
 
 			// Capture the installed version before releasing the destination.
-			if !useHFCache && !job.BranchVariant && it.LFS && it.SHA256 != "" {
-				if err := recordLocalVersion(ownership.root, publishPath, it.SHA256); err != nil {
+			if trackVersion {
+				if err := recordLocalVersion(ownership.root, publishPath, it.SHA256, nil); err != nil {
 					downloadLog.Warn("cannot record local file version", "path", publishPath, "error", err)
 				}
 			}

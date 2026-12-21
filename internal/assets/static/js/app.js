@@ -2121,9 +2121,10 @@ async function loadRepositoryDetails(entry) {
     const isBranch = item => item.branch_variant && item.revision;
     const options = getConfiguredRouteOptions();
     const suggested = routeKeyForAnalysis(data);
-    const route = isDataset ? '' : data === currentAnalysis
-      ? routeSelectValue('quantRouteSelect') || routeSelectValue('nonSelectableRoute')
-      : options.find(option => option.key === suggested)?.key || '';
+    let route = options.find(option => option.key === suggested)?.key || '';
+    if (data === currentAnalysis && !isDataset) {
+      route = routeSelectValue($('#quantRouteSelect') ? 'quantRouteSelect' : 'nonSelectableRoute');
+    }
     const destination = route ? '&destination=selected&routeKey=' + encodeURIComponent(route) : '&destination=selected';
     let cached = new Map();
     try {
@@ -2182,7 +2183,9 @@ async function loadRepositoryDetails(entry) {
   }
 
   function selectableDisplayStatus(map, key) {
-    return map[key] === 'done' ? analysisVersions.get(key) || 'done' : map[key] || '';
+    if (map[key] !== 'done') return map[key] || '';
+    if (key.startsWith('artifact:') || key.startsWith('branchVariant:')) return analysisVersions.get(key) || '';
+    return 'done';
   }
 
   function normalizeRepoPath(path) {
@@ -2548,6 +2551,8 @@ async function loadRepositoryDetails(entry) {
         presenceRequest++;
         analysisCachedFiles = null;
         analysisVersions.clear();
+        updateSelectableRowStatuses(data.selectable_items);
+        updateFileTreeStatuses();
         scheduleLiveAnalysisReconcile({ syncCache: true });
       });
     }
@@ -2793,6 +2798,7 @@ async function loadRepositoryDetails(entry) {
 
   function fileTreeChipHtml(st) {
     if (st.active) return selectableStatusChip(st.active);
+    if (st.version === 'unknown') return '<span class="quant-dl-btn" title="Downloaded — version unknown">?</span>';
     if (st.version === 'update') return '<span class="quant-dl-btn" title="Update available" aria-label="Update available">↻</span>';
     return st.cached ? selectableStatusChip('done') : '';
   }
@@ -3150,6 +3156,7 @@ async function loadRepositoryDetails(entry) {
   // Clear analysis and reset to initial state
   window.clearAnalysis = function() {
     analyzeRequestId++;
+    presenceRequest++;
     readmeRequestId++;
     currentAnalysis = null;
     currentGatedState = null;

@@ -21,13 +21,18 @@ func localVersionPath(root, path string) string {
 	return filepath.Join(root, fmt.Sprintf("version-%x", sha256.Sum256([]byte(abs))))
 }
 
-func recordLocalVersion(root, path, digest string) error {
+func recordLocalVersion(root, path, digest string, verified os.FileInfo) error {
 	if !canonicalSHA256(digest) {
 		return nil
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return err
+	}
+	// Hash-based skips happen before writer admission. Never attach that
+	// result to a replacement that appeared while the old file was read.
+	if verified != nil && (!os.SameFile(info, verified) || verified.Size() != info.Size() || !verified.ModTime().Equal(info.ModTime())) {
+		return nil
 	}
 	data := fmt.Sprintf("%d %d %s", info.Size(), info.ModTime().UnixNano(), digest)
 	return writeFileAtomic(localVersionPath(root, path), []byte(data))

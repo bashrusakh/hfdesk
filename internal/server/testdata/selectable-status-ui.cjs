@@ -436,6 +436,28 @@ function downloadButton(payload) {
 const scenarios = [];
 function scenario(name, fn) { scenarios.push({ name, fn }); }
 
+scenario('cache lookup follows preselection, explicit default and route changes', async () => {
+  const item = artifactItem(FILES);
+  reset({ cacheFiles: FILES });
+  ui.state.settings = { downloadRoutes: { audio: '/audio' } };
+  const data = { repo: REPO, type: 'audio', selectable_items: [item] };
+  await ui.syncLocalAnalysisStatus(data);
+  match(lastCacheRequest(), /&routeKey=audio$/, 'initial lookup follows the suggested route');
+  ui.setCurrentAnalysis(data);
+  ui.renderSelectableItems([item], 'selectableItems');
+  const select = { value: '-1', dataset: { optionCount: '1' } };
+  domNodes.set('#quantRouteSelect', select);
+  try {
+    await ui.syncLocalAnalysisStatus(data);
+    doesNotMatch(lastCacheRequest(), /routeKey/, 'explicit default overrides the suggestion');
+    select.value = '0';
+    await ui.syncLocalAnalysisStatus(data);
+    match(lastCacheRequest(), /&routeKey=audio$/, 'manual route selection');
+  } finally {
+    domNodes.delete('#quantRouteSelect');
+  }
+});
+
 scenario('updates compare all shards and reuse the exact artifact request', async () => {
   const item = artifactItem(FILES);
   const old = 'a'.repeat(64);
