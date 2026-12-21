@@ -1,0 +1,134 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+
+	"github.com/bashrusakh/hfdesk/pkg/hfdownloader"
+)
+
+// selectedCacheFiles serves analysis only. Library discovery can search all
+// roots, but an update must inspect the destination the job will write.
+func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, route string) ([]CachedFileInfo, error) {
+	_, local, _, err := resolveDownloadDestination(cfg, DownloadRequest{
+		Repo: repo, Dataset: kind == hfdownloader.RepoTypeDataset, RouteKey: route,
+	})
+	if err != nil {
+		return nil, err
+	}
+	files := []CachedFileInfo{}
+	if local != "" {
+		dir, err := hfdownloader.DestinationBase(local, repo)
+		if err != nil {
+			return nil, err
+		}
+		roots := localCacheRoots(cfg.cacheRoot(), cfg.LocalDir, cfg.LocalScanDirs, cfg.DownloadRoutes)
+		root := localCacheRoot{Path: local}
+		metadata := hfdownloader.DefaultOwnershipDir()
+		err = walkLocalCacheRepo(dir, root.excludedSubroots(roots), func(path string, info os.FileInfo, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil || !info.Mode().IsRegular() {
+				return err
+			}
+			name, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			files = append(files, CachedFileInfo{
+				Name: name, Size: info.Size(), SHA256: hfdownloader.LocalFileVersion(metadata, path, info),
+			})
+			return nil
+		})
+		return files, err
+	}
+
+	rd, err := cfg.cache().Repo(repo, kind)
+	if err != nil {
+		return nil, err
+	}
+	// Index published blobs once. SameFile covers symlinks and hard links
+	// without trusting arbitrary link targets or hashing model weights.
+	blobs := make(map[int64][]os.FileInfo)
+	entries, err := os.ReadDir(rd.BlobsDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if len(entry.Name()) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(entry.Name()); err != nil {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+			blobs[info.Size()] = append(blobs[info.Size()], info)
+		}
+	}
+
+	// Selective downloads from different commits coexist in the friendly
+	// view. Fall back to the referenced snapshot for Hub-only entries.
+	seen := make(map[string]bool)
+	collect := func(dir string) error {
+		return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil || info.IsDir() {
+				return err
+			}
+			name, err := filepath.Rel(dir, path)
+			if err != nil || seen[name] || name == hfdownloader.ManifestFilename {
+				return err
+			}
+			target, err := os.Stat(path)
+			if err != nil || !target.Mode().IsRegular() {
+				return nil
+			}
+			file := CachedFileInfo{Name: name, Size: target.Size()}
+			for _, blob := range blobs[target.Size()] {
+				if os.SameFile(target, blob) {
+					file.SHA256 = blob.Name()
+					break
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 && file.SHA256 == "" {
+				return nil
+			}
+			seen[name] = true
+			files = append(files, file)
+			return nil
+		})
+	}
+	if err := collect(rd.FriendlyPath()); err != nil {
+		return nil, err
+	}
+	snapshots, err := rd.ListSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	commit, err := rd.ReadRef("main")
+	if err != nil {
+		return nil, err
+	}
+	if commit == "" && len(snapshots) == 1 {
+		commit = snapshots[0]
+	}
+	for _, snapshot := range snapshots {
+		if snapshot == commit {
+			dir, err := rd.SnapshotDir(snapshot)
+			if err != nil {
+				return nil, err
+			}
+			err = collect(dir)
+			return files, err
+		}
+	}
+	return files, nil
+}

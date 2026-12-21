@@ -559,6 +559,24 @@ POST   /api/cache/rebuild
 DELETE /api/cache/{owner}/{repo}?type=model
 ```
 
+### Versions at the selected destination
+
+For analysis, add `?type=model&destination=selected` to the repository lookup.
+An optional `routeKey` follows download routing, including parent fallback.
+Omitting the key selects the server default. Datasets ignore it.
+The response contains `files` with relative `name`, byte `size` and optional
+`sha256`. Missing installations return an empty list. A branch variant lookup
+with `destination=selected` also stays within that destination.
+
+HFDesk uses the installed blob identity or a recorded local LFS version.
+This identifies the downloaded version without reading the weights again.
+It does not verify local integrity. A missing digest leaves a same-size LFS
+file available for manual re-download. A changed digest or known size makes
+the complete artifact eligible for Update. A missing shard takes precedence
+and keeps Download available. Whole EXL variants compare branch commits.
+
+### Cache staging
+
 Cache surfaces share one name-based staging classifier:
 
 | Staging shape | Meaning |

@@ -293,6 +293,9 @@ func TestBranchVariantPresenceFindsConfiguredRouteWithoutSelector(t *testing.T) 
 		return got
 	}
 
+	if got := request("&destination=selected"); got.Downloaded {
+		t.Fatal("explicit default must not inherit another route's version")
+	}
 	got := request("")
 	if !got.Downloaded || got.DownloadStatus != "complete" || got.StorageMode != "local" {
 		t.Fatalf("unqualified route presence = %+v", got)

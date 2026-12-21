@@ -883,6 +883,13 @@ LOOP:
 				finalSHA256 = it.SHA256
 			}
 
+			// Capture the installed version before releasing the destination.
+			if !useHFCache && !job.BranchVariant && it.LFS && it.SHA256 != "" {
+				if err := recordLocalVersion(ownership.root, publishPath, it.SHA256); err != nil {
+					downloadLog.Warn("cannot record local file version", "path", publishPath, "error", err)
+				}
+			}
+
 			// After successful single-path fallback, attempt claim-checked cleanup of
 			// obsolete ranged state while the destination domain is still held.
 			if obsoleteVersionedStaging != "" {

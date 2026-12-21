@@ -139,7 +139,7 @@ const fetch = async (rawPath, options = {}) => {
       ok: cacheState.status >= 200 && cacheState.status < 300,
       json: async () => {
         if (cacheState.parseError) throw cacheState.parseError;
-        return { files: cacheState.files.map(name => ({ name })) };
+        return { files: cacheState.files.map(file => typeof file === 'string' ? { name: file } : file) };
       }
     };
   }
@@ -274,10 +274,10 @@ function reset({
   branchState = { status: branchStatus, downloaded: branchDownloaded, error: branchError, parseError: branchParseError };
 }
 
-async function reconcile(items, { dataset = false } = {}) {
+async function reconcile(items, { dataset = false, files = [], refs = [] } = {}) {
   const isDataset = !!dataset;
   ui.setCurrentAnalysis({ repo: REPO, is_dataset: isDataset, selectable_items: items });
-  const data = { repo: REPO, is_dataset: isDataset, selectable_items: items };
+  const data = { repo: REPO, is_dataset: isDataset, selectable_items: items, files, refs };
   ui.refreshDlStatusFromJobs(REPO, items, isDataset);
   await ui.syncLocalAnalysisStatus(data);
   ui.refreshDlStatusFromJobs(REPO, items, isDataset);
@@ -435,6 +435,44 @@ function downloadButton(payload) {
 
 const scenarios = [];
 function scenario(name, fn) { scenarios.push({ name, fn }); }
+
+scenario('updates compare all shards and reuse the exact artifact request', async () => {
+  const item = artifactItem(FILES);
+  const old = 'a'.repeat(64);
+  const next = 'b'.repeat(64);
+  const files = FILES.map(path => ({ path, size: 100, sha256: old }));
+  const cacheFiles = FILES.map(name => ({ name, size: 100, sha256: old }));
+  reset({ cacheFiles });
+  assertDone((await reconcile([item], { files })).html, '', 'same weights');
+  files[1].sha256 = next;
+  const { html } = await reconcile([item], { files });
+  match(html, /title="Update this artifact"/, 'same size, changed digest');
+  assert.deepEqual(downloadPayload(html).files, FILES);
+  doesNotMatch(storage.get(MODEL_STORAGE), /update/, 'version not persisted');
+  reset({ cacheFiles: cacheFiles.slice(1) });
+  assertIdle((await reconcile([item], { files })).html, '', 'missing shard');
+  reset({ cacheFiles, jobs: [liveJob({ status: 'running' })] });
+  assertRunning((await reconcile([item], { files })).html, 'running beats update');
+  cacheFiles[1].sha256 = next;
+  reset({ cacheFiles });
+  assertDone((await reconcile([item], { files })).html, '', 'updated shard');
+  delete cacheFiles[1].sha256;
+  match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy remains downloadable');
+  files[1].size++;
+  match((await reconcile([item], { files })).html, /Update this artifact/, 'size differs');
+});
+
+scenario('branch update compares the matching branch, not main or a same-named tag', async () => {
+  const item = branchItem();
+  reset({ branchDownloaded: true });
+  const refs = [
+    { type: 'tag', name: BRANCH_REVISION, commit: 'a'.repeat(40) },
+    { type: 'branch', name: BRANCH_REVISION, commit: BRANCH_COMMIT }
+  ];
+  assertBranchDone((await reconcile([item], { refs })).html, BRANCH_REVISION, 'same branch');
+  refs[1].commit = 'c'.repeat(40);
+  match((await reconcile([item], { refs })).html, /Update this EXL variant/, 'moved branch');
+});
 
 // The regression: both shards requested, shard 2 excluded. The completed job
 // and cache contain only shard 1, so the artifact must stay downloadable.
@@ -660,7 +698,7 @@ scenario('live progress and completion reconcile open analysis rows', async () =
     })
   });
   await ui.flushLiveReconcile();
-  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model$/, 'completion re-reads the model namespace');
+  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model&destination=selected$/, 'completion re-reads the model namespace');
   eq(ui.getDlStatus(REPO, false)[ARTIFACT_KEY], 'done', 'cache presence finalizes done after completion');
   eq(rows[0].dataset.dlStatus, 'done', 'completed row leaves running/queued state');
   match(rows[0].chip.outerHTML, /quant-dl-btn-done/, 'done chip after cache presence');
@@ -673,7 +711,7 @@ scenario('initial socket snapshot reconciles a job that finished while disconnec
   const rows = installRows([item], { [ARTIFACT_KEY]: 'queued' });
   ui.handleWSMessage({ type: 'init', data: { jobs: [completedJob({ id: 'offline' })] } });
   await ui.flushLiveReconcile();
-  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model$/, 'initial snapshot re-reads cache presence');
+  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model&destination=selected$/, 'initial snapshot re-reads cache presence');
   eq(ui.getDlStatus(REPO, false)[ARTIFACT_KEY], 'done', 'initial snapshot completes from cache');
   eq(rows[0].dataset.dlStatus, 'done', 'initial snapshot updates the open rows');
 });
@@ -703,7 +741,7 @@ scenario('post-load reconciliation catches a completion from the load window', a
   eq(ui.hasLiveReconcileTimer(), true, 'post-load reconciliation is scheduled');
   await ui.flushLiveReconcile();
 
-  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model$/, 'post-load reconciliation reads the committed namespace');
+  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model&destination=selected$/, 'post-load reconciliation reads the committed namespace');
   eq(cacheRequests.length, 1, 'post-load reconciliation uses one coalesced cache read');
   eq(ui.getDlStatus(REPO, false)[ARTIFACT_KEY], 'done', 'completion from the load window is finalized from cache');
   eq(rows[0].dataset.dlStatus, 'done', 'post-load reconciliation updates the rendered row');
@@ -809,7 +847,7 @@ scenario('model and dataset cache namespaces stay isolated', async () => {
   reset({ cacheFiles: FILES });
   let result = await reconcile([item]);
   eq(result.map[ARTIFACT_KEY], 'done', 'model cache presence is done');
-  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model$/, 'model analysis requests type=model');
+  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=model&destination=selected$/, 'model analysis requests type=model');
   eq(storage.has(MODEL_STORAGE), true, 'model status is stored under the model namespace');
   eq(storage.has(DATASET_STORAGE), false, 'dataset namespace is untouched');
 
@@ -820,7 +858,7 @@ scenario('model and dataset cache namespaces stay isolated', async () => {
   cacheRequests.length = 0;
   cacheState = { status: 404, files: [], error: null, parseError: null };
   result = await reconcile([item], { dataset: true });
-  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=dataset$/, 'dataset analysis requests type=dataset');
+  match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?type=dataset&destination=selected$/, 'dataset analysis requests type=dataset');
   eq(result.map[ARTIFACT_KEY], undefined, 'dataset 404 is not done');
   eq(ui.getDlStatus(REPO, false)[ARTIFACT_KEY], 'done', 'dataset sync leaves the model namespace intact');
   eq(storage.has(DATASET_STORAGE), false, 'empty dataset status is removed from its own key');
@@ -940,7 +978,7 @@ scenario('branch variant reported present is done', async () => {
   assertBranchDone(html, BRANCH_REVISION, 'present branch variant');
   match(lastCacheRequest(), /^\/api\/cache\/owner\/model\?branchVariant=true&revision=/, 'branch presence uses the qualified lookup');
   const branchQuery = new URLSearchParams({ branchVariant: 'true', revision: BRANCH_REVISION }).toString();
-  eq(lastCacheRequest(), `/api/cache/${REPO}?${branchQuery}`, 'the qualified lookup names the branch revision');
+  eq(lastCacheRequest(), `/api/cache/${REPO}?${branchQuery}&destination=selected`, 'the qualified lookup names the branch revision');
   eq(cacheRequests.length, 1, 'a branch-only analysis does not read the repository file list');
 });
 
