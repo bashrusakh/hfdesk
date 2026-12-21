@@ -21,3 +21,34 @@ These rules are mandatory for all HFDesk development and documentation. They app
 10. **PR-10 — Clarity and relevance.** Use concise, direct language and logical structure. Retain information that helps readers understand, decide, or act. Explain material constraints and their consequences.
 11. **PR-11 — Separate behavior from history.** Describe current functionality in documentation. Keep implementation history, superseded decisions, commit reports, and release changes in their appropriate records (`CHANGELOG.md`, `docs/releases/`, `plans/`).
 12. **PR-12 — Continuous consistency.** Update affected documentation with the corresponding change. Remove obsolete and redundant material while preserving meaningful contracts and operational guidance.
+
+### Writing and reviewing Markdown
+
+This standard covers the root README, component READMEs and all other project Markdown. Choose the patterns that fit the page. A short answer can stand alone.
+
+#### Start with the reader’s question
+
+| Document | What readers should find first |
+| --- | --- |
+| README | What this project or component does, who needs it and the shortest working path to a first result. Link to the full guides. |
+| Guide | The outcome, prerequisites and how to choose a path. Put the common case first and separate alternatives where the steps diverge. |
+| Reference or contract | Scope and a way to find the relevant term, setting or rule. Keep defaults, constraints, exceptions and examples beside the item they qualify. |
+| Troubleshooting | The observable symptom, a check that distinguishes likely causes, the corrective action and how to confirm recovery. |
+| Design note | The problem, the decision and its consequences. Follow with the trade-offs. |
+| Change record | What changed, who is affected and any action they need to take. |
+
+#### Make the page easy to scan
+
+- Give each section one job. Use headings that name the task or subject, short paragraphs for explanations and bullets for independent points.
+- On long pages, group jump links by reader goal. Use compact tables for choices or lookups.
+- Move rare cases and background below the main path, behind a link or into expandable details where supported.
+- Number dependent steps. Put warnings before the risky action. Keep required decisions, safety limits and recovery prerequisites visible.
+- Put copyable commands and configuration in language-tagged fences. State where to run them, mark placeholders and separate expected output from input. Give an observable success check.
+
+For example, let readers choose between running the binary, using Docker and installing a service before showing commands. Put the network exposure warning beside the step that publishes a port.
+
+#### Review the rendered change
+
+- Scan the opening and headings. Can you find the right task or rule without reading unrelated sections?
+- Follow the changed path. Check that the reader can identify its limits, exceptions and expected result.
+- Verify links, tables, nested lists and code blocks. Keep published anchors working when moving or renaming sections.
