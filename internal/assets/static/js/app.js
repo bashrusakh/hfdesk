@@ -809,6 +809,9 @@ function prepareDetailForAnalysis(repo, isDataset = false) {
   // A transition away from an analysis invalidates its cache-presence
   // snapshot: the tree's done markers may only come from the current lookup.
   analysisCachedFiles = null;
+  analysisVersions.clear();
+  presenceRequest++;
+  currentAnalysis = null;
 
   const nextRepo = normalizeCommunityRepo(repo);
   if (!communityState.repo) {
@@ -2097,118 +2100,98 @@ async function loadRepositoryDetails(entry) {
   // Make analyzeRepo available globally for legacy/direct entry points.
   window.analyzeRepo = analyzeRepo;
 
-  // Cache presence for the open analysis's file list, normalized the way
-  // syncLocalAnalysisStatus normalizes cache entries. The Files tree reads it
-  // for per-file done markers: null means "not known" (a failed or skipped
-  // lookup), so no row may claim done. Cleared on every analysis transition.
+  // Presence is persisted for compatibility. Version comparisons belong only
+  // to this analysis and destination, never to a previous visit or job.
   let analysisCachedFiles = null;
+  let analysisVersions = new Map();
+  let presenceRequest = 0;
+
+  function fileVersion(local, remote) {
+    if (!remote) return 'done';
+    if (remote.size > 0 && Number.isSafeInteger(local.size) && local.size !== remote.size) return 'update';
+    if (!/^[a-f0-9]{64}$/i.test(remote.sha256 || '')) return remote.is_lfs ? 'unknown' : 'done';
+    if (!/^[a-f0-9]{64}$/i.test(local.sha256 || '')) return 'unknown';
+    return local.sha256.toLowerCase() === remote.sha256.toLowerCase() ? 'done' : 'update';
+  }
 
   async function syncLocalAnalysisStatus(data) {
     if (!data?.repo || (!data.selectable_items?.length && !data.files?.length)) return;
+    const request = ++presenceRequest;
     const isDataset = !!data.is_dataset;
-    try {
-      const map = getDlStatus(data.repo, isDataset);
-      let changed = false;
-
-      // Branch-variant rows are whole-revision downloads. Their presence is a
-      // qualified lookup keyed by the revision, not the ordinary file list of
-      // the repository. The server searches the default destination and every
-      // configured route; the stored status is per revision.
-      const isBranchItem = item => item?.branch_variant === true && !!item?.revision;
-      const selectableItems = data.selectable_items || [];
-      const ordinaryItems = selectableItems.filter(item => !isBranchItem(item));
-      const branchItems = selectableItems.filter(isBranchItem);
-      // The repository file list also feeds the Files tree's done markers, so
-      // a file-only analysis (no selectable items) still needs the lookup.
-      const wantsRepoFiles = Array.isArray(data.files) && data.files.length > 0;
-
-      if (ordinaryItems.length || wantsRepoFiles) {
-        // /api/cache/<repo> without a type prefers the model namespace. A repo
-        // that exists as both model and dataset must be looked up in the
-        // namespace the open analysis actually represents.
-        const repoType = isDataset ? 'dataset' : 'model';
-        const resp = await fetch(`/api/cache/${data.repo}?type=${repoType}`);
-
-        if (resp.status === 404) {
-          analysisCachedFiles = new Set();
-          ordinaryItems.forEach(item => {
-            const key = selectableStatusKey(item);
-            if (!key || map[key] !== 'done') return;
-            delete map[key];
-            changed = true;
-          });
-        } else {
-          if (!resp.ok) throw new Error(`cache lookup failed: ${resp.status}`);
-
-          const cached = await resp.json();
-          const cachedFiles = new Set((cached.files || []).map(f => normalizeRepoPath(f.name)));
-          analysisCachedFiles = cachedFiles;
-
-          ordinaryItems.forEach(item => {
-            const key = selectableStatusKey(item);
-            const files = (item.files || []).map(normalizeRepoPath).filter(Boolean);
-            if (!key || !files.length) return;
-
-            const isPresent = files.every(f => cachedFiles.has(f));
-            const isActive = map[key] === 'running' || map[key] === 'queued';
-            if (isPresent) {
-              if (map[key] !== 'done' && !isActive) {
-                map[key] = 'done';
-                changed = true;
-              }
-            } else if (map[key] === 'done') {
-              delete map[key];
-              changed = true;
-            }
-          });
-        }
-      }
-
-      for (const item of branchItems) {
-        const key = selectableStatusKey(item);
-        if (!key) continue;
-        const params = new URLSearchParams({ branchVariant: 'true', revision: item.revision });
-        const resp = await fetch(`/api/cache/${data.repo}?${params.toString()}`);
-        let downloaded = false;
-        if (resp.ok) {
-          const presence = await resp.json();
-          downloaded = presence?.downloaded === true;
-        }
-        const isActive = map[key] === 'running' || map[key] === 'queued';
-        if (downloaded) {
-          if (map[key] !== 'done' && !isActive) {
-            map[key] = 'done';
-            changed = true;
-          }
-        } else if (map[key] === 'done') {
-          delete map[key];
-          changed = true;
-        }
-      }
-
-      if (changed) saveDlStatus(data.repo, isDataset, map);
-    } catch {
-      // Cache lookup is best-effort; remote analysis should still render. Cache
-      // presence is nevertheless the only authority for artifact and branch
-      // 'done', so a transient lookup/parse failure must not leave a stale
-      // downloaded artifact hiding its Download button. Legacy non-artifact
-      // token statuses keep their last-known-good value. The Files tree follows
-      // the same rule: an unknown lookup clears its done snapshot entirely.
-      analysisCachedFiles = null;
-      const map = getDlStatus(data.repo, isDataset);
-      let changed = false;
-      (data.selectable_items || []).forEach(item => {
-        const key = selectableStatusKey(item);
-        if ((!String(key).startsWith('artifact:') && !String(key).startsWith('branchVariant:')) || map[key] !== 'done') return;
-        delete map[key];
-        changed = true;
-      });
-      if (changed) saveDlStatus(data.repo, isDataset, map);
+    const items = data.selectable_items || [];
+    const versions = new Map();
+    const isBranch = item => item.branch_variant && item.revision;
+    const options = getConfiguredRouteOptions();
+    const suggested = routeKeyForAnalysis(data);
+    let route = options.find(option => option.key === suggested)?.key || '';
+    if (data === currentAnalysis && !isDataset) {
+      route = routeSelectValue($('#quantRouteSelect') ? 'quantRouteSelect' : 'nonSelectableRoute');
     }
+    const destination = route ? '&destination=selected&routeKey=' + encodeURIComponent(route) : '&destination=selected';
+    let cached = new Map();
+    try {
+      if (data.files?.length || items.some(item => !isBranch(item))) {
+        const type = isDataset ? 'dataset' : 'model';
+        const resp = await fetch(`/api/cache/${data.repo}?type=${type}${destination}`);
+        if (!resp.ok && resp.status !== 404) throw new Error('Cache lookup failed');
+        const result = resp.ok ? await resp.json() : {};
+        const remote = new Map((data.files || []).map(f => [normalizeRepoPath(f.path), f]));
+        for (const file of result.files || []) {
+          const path = normalizeRepoPath(file.name);
+          cached.set(path, fileVersion(file, remote.get(path)));
+        }
+        for (const item of items) {
+          if (isBranch(item) || !item.files?.length) continue;
+          const states = item.files.map(path => cached.get(normalizeRepoPath(path)));
+          if (states.some(state => !state)) continue;
+          const status = states.includes('update') ? 'update' : states.includes('unknown') ? 'unknown' : 'done';
+          versions.set(selectableStatusKey(item), status);
+        }
+      }
+
+      for (const item of items.filter(isBranch)) {
+        const params = new URLSearchParams({ branchVariant: 'true', revision: item.revision });
+        const resp = await fetch(`/api/cache/${data.repo}?${params}${destination}`);
+        if (!resp.ok) continue;
+        const presence = await resp.json();
+        if (!presence?.downloaded) continue;
+        const commit = data.refs?.find(ref => ref.type === 'branch' && ref.name === item.revision)?.commit;
+        const moved = commit && presence.commit && commit !== presence.commit;
+        versions.set(selectableStatusKey(item), moved ? 'update' : 'done');
+      }
+    } catch {
+      cached = null;
+      versions.clear();
+    }
+    if (request !== presenceRequest) return;
+    analysisCachedFiles = cached;
+    analysisVersions = versions;
+    const map = getDlStatus(data.repo, isDataset);
+    let changed = false;
+    for (const item of items) {
+      const key = selectableStatusKey(item);
+      if (!key || map[key] === 'running' || map[key] === 'queued') continue;
+      if (versions.has(key)) {
+        if (map[key] === 'done') continue;
+        map[key] = 'done';
+      } else {
+        const artifact = key.startsWith('artifact:') || key.startsWith('branchVariant:');
+        if (map[key] !== 'done' || (!artifact && (!cached || !item.files?.length))) continue;
+        delete map[key];
+      }
+      changed = true;
+    }
+    if (changed) saveDlStatus(data.repo, isDataset, map);
+  }
+
+  function selectableDisplayStatus(map, key) {
+    if (map[key] !== 'done') return map[key] || '';
+    if (key.startsWith('artifact:') || key.startsWith('branchVariant:')) return analysisVersions.get(key) || '';
+    return 'done';
   }
 
   function normalizeRepoPath(path) {
-    return String(path || '').replace(/\\/g, '/').toLowerCase();
+    return String(path || '').replace(/\\/g, '/');
   }
 
   // Labels are scoped per warning code: both_namespace_detection_degraded
@@ -2291,7 +2274,7 @@ async function loadRepositoryDetails(entry) {
   // carry repository-relative paths. Strip that root prefix on both sides so
   // a filter and the file it selects compare in the same path space.
   function normalizeArtifactPath(path) {
-    return normalizeRepoPath(String(path || '').replace(/^\.\//, ''));
+    return normalizeRepoPath(String(path || '').replace(/^\.\//, '')).toLowerCase();
   }
 
   function artifactJobPaths(filters) {
@@ -2563,6 +2546,18 @@ async function loadRepositoryDetails(entry) {
     if (scroller) scroller.scrollTop = 0;
     renderDetailTabs(true);
     renderFilesTab(data);
+    const destinations = [$('#quantRouteSelect'), $('#nonSelectableRoute')].filter(Boolean);
+    for (const select of destinations) {
+      select.addEventListener('change', () => {
+        for (const other of destinations) other.value = select.value;
+        presenceRequest++;
+        analysisCachedFiles = null;
+        analysisVersions.clear();
+        updateSelectableRowStatuses(data.selectable_items);
+        updateFileTreeStatuses();
+        scheduleLiveAnalysisReconcile({ syncCache: true });
+      });
+    }
     updateScrollArrows();
     loadReadmePreview(data);
     bindAnalysisWarningRetry(data);
@@ -2727,7 +2722,8 @@ async function loadRepositoryDetails(entry) {
     fileTreeState.files.forEach(f => {
       const path = f.path || f.name || '';
       if (!path) return;
-      states.set(path, { cached: !!(cached && cached.has(normalizeRepoPath(path))), active: '' });
+      const version = cached?.get(normalizeRepoPath(path));
+      states.set(path, { cached: !!version, version, active: '' });
     });
     const byPath = new Map();
     states.forEach((st, path) => {
@@ -2804,6 +2800,8 @@ async function loadRepositoryDetails(entry) {
 
   function fileTreeChipHtml(st) {
     if (st.active) return selectableStatusChip(st.active);
+    if (st.version === 'unknown') return '<span class="quant-dl-btn" title="Downloaded — version unknown">?</span>';
+    if (st.version === 'update') return '<span class="quant-dl-btn" title="Update available" aria-label="Update available">↻</span>';
     return st.cached ? selectableStatusChip('done') : '';
   }
 
@@ -3160,6 +3158,7 @@ async function loadRepositoryDetails(entry) {
   // Clear analysis and reset to initial state
   window.clearAnalysis = function() {
     analyzeRequestId++;
+    presenceRequest++;
     readmeRequestId++;
     currentAnalysis = null;
     currentGatedState = null;
@@ -7129,7 +7128,8 @@ async function loadRepositoryDetails(entry) {
     const statusKey = isBranch ? selectableStatusKey(item) : (exactArtifact ? selectableStatusKey(item) : fv);
     const dlRepo = item.upstream_repo || repo;
     const statusRepo = repo;
-    const dlIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14">
+    const update = status === 'update';
+    const dlIcon = update ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 10a9 9 0 0 1 16-4l2 3M21 14a9 9 0 0 1-16 4l-2-3"/></svg>' : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14">
                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                  <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
                </svg>`;
@@ -7151,7 +7151,7 @@ async function loadRepositoryDetails(entry) {
       };
       const title = status === 'done'
         ? 'Downloaded — click to download this variant again'
-        : 'Download this EXL variant';
+        : update ? 'Update this EXL variant' : 'Download this EXL variant';
       const className = status === 'done' ? 'quant-dl-btn quant-dl-btn-done' : 'quant-dl-btn';
       const style = status === 'done' ? ' style="cursor:pointer"' : '';
       return {
@@ -7162,9 +7162,11 @@ async function loadRepositoryDetails(entry) {
     }
     const chip = selectableStatusChip(status);
     if (chip) return { statusKey, html: chip };
+    const title = update ? 'Update this artifact' : status === 'unknown'
+      ? 'Downloaded — version unknown. Download again' : 'Download this quantization';
     return {
       statusKey,
-      html: `<button class="quant-dl-btn" title="Download this quantization" onclick="downloadQuantFromButton(this)"
+      html: `<button class="quant-dl-btn" title="${title}" aria-label="${escapeHtmlAttribute(title + ': ' + (item.label || fv))}" onclick="downloadQuantFromButton(this)"
                data-download="${encodeURIComponent(JSON.stringify({repo: dlRepo, filterValue: fv, statusKey, isDataset: !!currentAnalysis?.is_dataset, label: item.label || '', localRepo: item.upstream_repo ? repo : '', statusRepo, files: exactArtifact ? files : null}))}">${dlIcon}</button>`
     };
   }
@@ -7187,7 +7189,7 @@ async function loadRepositoryDetails(entry) {
       try { statusKey = decodeURIComponent(row.dataset?.statusKey || ''); } catch { continue; }
       const item = itemByKey.get(statusKey);
       if (!item) continue;
-      const status = map[statusKey] || '';
+      const status = selectableDisplayStatus(map, statusKey);
       if ((row.dataset?.dlStatus || '') === status) continue;
       const control = selectableDownloadControl(item, status);
       const controlNode = row.querySelector?.('.quant-dl-btn');
@@ -7258,7 +7260,7 @@ async function loadRepositoryDetails(entry) {
 
         const fv = item.filter_value || item.id || '';
         const statusKey = selectableStatusKey(item);
-        const dlStatus = dlMap[statusKey] || '';
+        const dlStatus = selectableDisplayStatus(dlMap, statusKey);
         // Left control: a Download button when idle; otherwise it is REPLACED by
         // a status chip reflecting the quant's state in the download queue
         // (done / downloading / queued) so it can't be started twice.

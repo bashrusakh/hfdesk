@@ -239,6 +239,12 @@ and holds it through transfer, proof, publication/store and cancel cleanup.
 Cache-link creation scopes the actual snapshot path under H and the enabled
 friendly path under R while the blob item domain remains held.
 
+Ordinary flat LFS transfers record the expected content version, installed size
+and modification time in an advisory version-<SHA256 of absolute output path>
+file under the external ownership root. A later transfer replaces that path's
+record. Removing these records loses version hints only. Size or mtime drift
+invalidates a hint. Verification, skip decisions and ownership never use it.
+
 `Settings.OwnershipDir` selects the external realm only for flat `OutputDir`
 mode; empty uses the per-user default `<UserConfigDir>/HFDesk/ownership` (or the
 documented home fallback). A non-empty value in cache mode is rejected rather
