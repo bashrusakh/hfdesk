@@ -51,6 +51,8 @@ Run focused tests while iterating, then the full suite for cross-package changes
 - Analysis: `go test ./pkg/smartdl`
 - Service: `go test ./internal/service`
 
+Server UI regression tests run the JS harnesses under `internal/server/testdata` with `bun`; they are skipped when `bun` is unavailable.
+
 For documentation-only changes, tests are normally unnecessary; validate links, anchors, commands, and claims against the implementation. For UI changes, perform a browser smoke test when feasible. Do not claim validation that was not performed.
 
 ## Invariants to preserve

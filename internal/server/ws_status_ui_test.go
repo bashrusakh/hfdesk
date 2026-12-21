@@ -9,16 +9,16 @@ import (
 )
 
 // TestWebSocketStatusUI drives the shipped app.js connection-status path with
-// Node's built-in VM. The harness exercises the real threshold probe, its
+// Bun's built-in VM. The harness exercises the real threshold probe, its
 // deadline, the connection-session guard, the recovered healthy status and
 // the file-preview label against DOM, fetch, timer and WebSocket stubs.
 func TestWebSocketStatusUI(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/ws-status-ui.cjs with Node to verify WebSocket status rendering")
+		t.Skip("bun unavailable: run testdata/ws-status-ui.cjs with Bun to verify WebSocket status rendering")
 	}
 
-	cmd := exec.Command(node, "testdata/ws-status-ui.cjs")
+	cmd := exec.Command(bun, "testdata/ws-status-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("websocket status regression: %v\n%s", err, out)

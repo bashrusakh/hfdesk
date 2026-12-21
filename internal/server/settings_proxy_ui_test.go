@@ -16,17 +16,17 @@ import (
 	"github.com/bashrusakh/hfdesk/pkg/hfdownloader"
 )
 
-// Node's built-in VM drives the shipped app.js settings save path with DOM and
+// Bun's built-in VM drives the shipped app.js settings save path with DOM and
 // fetch stubs. The harness clicks the real Save handler and inspects the POST
 // body it produces, so the WebUI's proxy-clear wire contract is verified against
 // the shipped script rather than a reimplementation of its rules.
 func TestSettingsProxyUI(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/settings-proxy-ui.cjs with Node to verify proxy clearing")
+		t.Skip("bun unavailable: run testdata/settings-proxy-ui.cjs with Bun to verify proxy clearing")
 	}
 
-	cmd := exec.Command(node, "testdata/settings-proxy-ui.cjs")
+	cmd := exec.Command(bun, "testdata/settings-proxy-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("settings proxy UI regression: %v\n%s", err, out)
@@ -35,9 +35,9 @@ func TestSettingsProxyUI(t *testing.T) {
 }
 
 func TestSettingsProxyUIRealServer(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable")
+		t.Skip("bun unavailable")
 	}
 	s := newTestServerWithConfig(t, Config{
 		CacheDir: t.TempDir(), Concurrency: 9, Retries: 6,
@@ -78,7 +78,7 @@ func TestSettingsProxyUIRealServer(t *testing.T) {
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	cmd := exec.Command(node, "testdata/settings-proxy-ui.cjs")
+	cmd := exec.Command(bun, "testdata/settings-proxy-ui.cjs")
 	cmd.Env = append(os.Environ(), "SETTINGS_PROXY_UI_BASE="+server.URL)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -1,6 +1,6 @@
 // Run through TestWebSocketStatusUI: real app.js connection-status flow.
 //
-// The harness loads the shipped app.js in Node's VM with DOM, fetch, fake
+// The harness loads the shipped app.js in Bun's VM with DOM, fetch, fake
 // timer and WebSocket stubs. It drives initWebSocket / handleWSFailure /
 // probeHealth rather than reimplementing the threshold, deadline or
 // connection-session rules here, so a regression in the shipped view fails.

@@ -10,14 +10,14 @@ import (
 	"testing"
 )
 
-// Node's built-in VM drives the shipped app.js navigation/history and README
+// Bun's built-in VM drives the shipped app.js navigation/history and README
 // click-delegation code with DOM and fetch stubs. The server-rendered README
 // HTML is produced by the real Go renderer, so the harness consumes the
 // server's link classification instead of reimplementing it in JavaScript.
 func TestNavigationUIHistory(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/navigation-ui.cjs with Node to verify navigation UI")
+		t.Skip("bun unavailable: run testdata/navigation-ui.cjs with Bun to verify navigation UI")
 	}
 
 	const (
@@ -60,7 +60,7 @@ func TestNavigationUIHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(node, "testdata/navigation-ui.cjs")
+	cmd := exec.Command(bun, "testdata/navigation-ui.cjs")
 	cmd.Env = append(os.Environ(), "HFDESK_NAV_FIXTURE="+string(fixture))
 	out, err := cmd.CombinedOutput()
 	if err != nil {

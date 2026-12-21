@@ -1,4 +1,4 @@
-// Run through TestCacheDetailResizeUI: the shipped app.js is loaded in Node's
+// Run through TestCacheDetailResizeUI: the shipped app.js is loaded in Bun's
 // VM with DOM stubs and driven through the real Repository Details renderer.
 //
 // Contract covered here: the grip and its accessible name exist only while

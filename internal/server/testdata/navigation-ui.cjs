@@ -1,7 +1,7 @@
 // Run through TestNavigationUIHistory: real app.js navigation, history and
 // README link delegation.
 //
-// The harness loads the shipped app.js inside Node's VM with DOM and fetch
+// The harness loads the shipped app.js inside Bun's VM with DOM and fetch
 // stubs. It drives the actual navigation owner (openRepositoryInDetails,
 // traverseRepoHistory, analyzeRepo, README link delegation, search rows and
 // related-download entry points) rather than reimplementing its rules here.

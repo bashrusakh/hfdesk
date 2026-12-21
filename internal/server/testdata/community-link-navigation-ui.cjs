@@ -1,7 +1,7 @@
 // Run through TestCommunityLinkNavigationUI: real app.js Community link
 // delegation against sanitized comment HTML.
 //
-// The harness loads the shipped app.js inside Node's VM with DOM and fetch
+// The harness loads the shipped app.js inside Bun's VM with DOM and fetch
 // stubs. The fixture HTML is produced by the real Go sanitizer, so the anchors
 // carry exactly what the browser receives: the external href, no
 // repository-navigation attributes. The harness drives the panel's registered
