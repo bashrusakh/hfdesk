@@ -23,6 +23,7 @@ let detailsSizeHuman = '1 GB';
 let detailsFileCount = 30;
 let deleteMode = 'success';
 let detailsStatus = 200;
+let selectionMissing = false;
 let deletedBodies = [];
 let pendingDelete = null;
 function fakeButton(dataset = {}) {
@@ -217,6 +218,7 @@ const context = {
       }
       return { ok: true, status: call.status, json: async () => result };
     } else if (path.startsWith('/api/cache-selection')) {
+      if (selectionMissing) return { ok: false, status: 404, json: async () => ({ error: 'Selection unavailable' }) };
       if (delayNextSelection) {
         const delay = delayNextSelection;
         delayNextSelection = null;
@@ -828,7 +830,7 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(nodes.get('#cacheSelectionSection').html.includes('/cache/hub/org--model'), 'the switched location renders its own groups');
 
   // Removing the final group can leave files, a different copy, or no model.
-  async function deleteLastGroup(status) {
+  async function deleteLastGroup(status, missingSelection = false) {
     await openLocalDetails();
     currentSelection.locations = currentSelection.locations.slice(0, 1);
     currentSelection.locations[0].groups = currentSelection.locations[0].groups.slice(0, 1);
@@ -836,9 +838,11 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
     await window.test.showCacheDetails('org/model', 'model');
     const id = await startGroupConfirmation(0);
     detailsStatus = status;
+    selectionMissing = missingSelection;
     detailsFiles = [{ name: 'config.json', sizeHuman: '2 KB' }];
     await confirmButton(id).click();
     detailsStatus = 200;
+    selectionMissing = false;
     assert.equal(currentSelection.locations.length, 0);
   }
 
@@ -848,6 +852,9 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(nodes.get('#modalBackdrop').classList.contains('active'));
   assert(modalHTML.includes('config.json') && !modalHTML.includes('deleted.gguf'), 'remaining files come from fresh details');
   assert(!modalHTML.includes('previously selected location') && !modalHTML.includes('snapshot from when Details opened'));
+  await deleteLastGroup(200, true);
+  assert(nodes.get('#modalBackdrop').classList.contains('active') && modalHTML.includes('Selection unavailable'));
+  assert(modalHTML.includes('config.json') && modalHTML.includes('Q4_K_M removed'));
   await deleteLastGroup(500);
   assert(nodes.get('#modalBackdrop').classList.contains('active') && modalHTML.includes('Details unavailable'));
   assert(modalHTML.includes('Q4_K_M removed') && !modalHTML.includes('deleted.gguf'));
@@ -863,6 +870,14 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(calls.some(call => call.method === 'DELETE' && call.status === 207), 'fixture models HTTP 207 while response.ok remains true');
   assert(modalHTML.includes('Removed paths') && modalHTML.includes('Remaining') && modalHTML.includes('Fixture unlink failed'));
   assert(modalHTML.includes('family/file-24.gguf'), 'remaining long member list is visible after partial result');
+  // Even if the model disappears during refresh, a partial result needs attention.
+  await openLocalDetails();
+  sequence = await startGroupConfirmation(0);
+  detailsStatus = 404;
+  await confirmButton(sequence).click();
+  detailsStatus = 200;
+  assert(nodes.get('#modalBackdrop').classList.contains('active') && modalHTML.includes('Fixture unlink failed'));
+  assert(modalHTML.includes('partly removed') && modalHTML.includes('Details unavailable'));
   deleteMode = 'success';
 
   // Busy/stale conflict is targeted, refreshed, and never retried automatically.
