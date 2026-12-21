@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/bashrusakh/hfdesk/pkg/hfdownloader"
+	"github.com/bashrusakh/hfdesk/pkg/smartdl"
 )
 
 // selectedCacheFiles serves analysis only. Library discovery can search all
@@ -65,9 +66,13 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 		}
 		// Model inventory requires a recognized weight or a recorded download.
 		// Dataset layouts have no universal weight/file extension.
-		if kind == hfdownloader.RepoTypeModel && !hasLocalWeightFile(dir, excluded) {
+		if kind == hfdownloader.RepoTypeModel {
 			for _, file := range files {
-				if file.SHA256 != "" {
+				// WeightFileModelKey reports recognized weight formats even
+				// when their names cannot be reduced to a unique model key.
+				// GGUF companions also count as selectable artifacts.
+				_, weight, _ := smartdl.WeightFileModelKey(file.Name)
+				if file.SHA256 != "" || weight || smartdl.IsGGUFFileName(file.Name) {
 					return files, nil
 				}
 			}
@@ -139,11 +144,8 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 			return nil
 		})
 	}
-	library := localCacheRoot{Path: cache.ModelsDir()}
-	if kind == hfdownloader.RepoTypeDataset {
-		library.Path = cache.DatasetsDir()
-	}
-	if err := collect(rd.FriendlyPath(), library.excludedSubroots(roots)); err != nil {
+	friendly := localCacheRoot{Path: rd.FriendlyPath()}
+	if err := collect(friendly.Path, friendly.excludedSubroots(roots)); err != nil {
 		return nil, err
 	}
 	snapshots, err := rd.ListSnapshots()

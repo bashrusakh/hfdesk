@@ -55,7 +55,7 @@ func TestSelectedCacheVersions(t *testing.T) {
 		t.Logf("symlinks unavailable: %v", err)
 	}
 	nested := filepath.Join(rd.FriendlyPath(), "nested")
-	cfg.LocalScanDirs = append(cfg.LocalScanDirs, nested)
+	cfg.LocalScanDirs = append(cfg.LocalScanDirs, filepath.Dir(rd.FriendlyPath()), nested)
 	link(nested, "unrelated.gguf", old)
 	if err := rd.WriteRef("main", next[:40]); err != nil {
 		t.Fatal(err)
@@ -105,6 +105,19 @@ func TestSelectedCacheVersions(t *testing.T) {
 	if got := read("&routeKey=llm%2Fgguf"); len(got) != 0 {
 		t.Fatalf("unrelated directory exposed: %+v", got)
 	}
+	// Imported non-GGUF weights qualify without an advisory digest.
+	for _, name := range []string{"pytorch_model.bin", "weights.pt", "weights.pth", "model.onnx"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("weights"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := read("&routeKey=llm%2Fgguf")[name]; got.Size != 7 || got.SHA256 != "" {
+			t.Fatalf("imported %s missing from selected inventory: %+v", name, got)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Symlink(rd.BlobPath(old), filepath.Join(dir, "model.gguf")); err == nil {
 		if got := read("&routeKey=llm%2Fgguf")["model.gguf"]; got.Size != 4 {
 			t.Fatalf("local linked weight missing: %+v", got)
@@ -112,5 +125,31 @@ func TestSelectedCacheVersions(t *testing.T) {
 	}
 	if w := cacheRequest(t, s, "GET", url+"&routeKey=invalid", ""); w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid route returned %d", w.Code)
+	}
+}
+
+func TestSelectedDatasetFriendlyRoots(t *testing.T) {
+	cfg := Config{CacheDir: t.TempDir()}
+	rd, err := cfg.cache().Repo("owner/dataset", hfdownloader.RepoTypeDataset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := rd.FriendlyPath()
+	nested := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "train.parquet"), filepath.Join(nested, "unrelated.parquet")} {
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.LocalScanDirs = []string{filepath.Dir(dir), nested}
+	files, err := selectedCacheFiles(cfg, "owner/dataset", hfdownloader.RepoTypeDataset, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Name != "train.parquet" {
+		t.Fatalf("selected dataset should retain its friendly files without nested roots: %+v", files)
 	}
 }
