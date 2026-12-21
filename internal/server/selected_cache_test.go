@@ -153,3 +153,31 @@ func TestSelectedDatasetFriendlyRoots(t *testing.T) {
 		t.Fatalf("selected dataset should retain its friendly files without nested roots: %+v", files)
 	}
 }
+
+func TestSelectedCacheWithoutRefsUsesOneSnapshot(t *testing.T) {
+	cfg := Config{CacheDir: t.TempDir()}
+	rd, err := cfg.cache().Repo("owner/model", hfdownloader.RepoTypeModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, commit := range []string{strings.Repeat("a", 40), strings.Repeat("b", 40)} {
+		dir, err := rd.SnapshotDir(commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		name := []string{"first.gguf", "second.gguf"}[i]
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("weights"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := selectedCacheFiles(cfg, "owner/model", hfdownloader.RepoTypeModel, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Name != "first.gguf" {
+		t.Fatalf("expected one deterministic snapshot, got %+v", files)
+	}
+}

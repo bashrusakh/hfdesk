@@ -570,6 +570,9 @@ with `destination=selected` also stays within that destination. Flat model
 folders must contain a recognized weight or a recorded LFS download. Dataset
 lookups enumerate the explicitly selected flat dataset folder because datasets
 do not have a universal weight format. Nested configured roots are excluded.
+For Hub-only files, the main or master ref selects the snapshot. If neither
+ref exists, the first snapshot in directory-name order is used, matching the
+legacy fallback. Files from different snapshots are not combined.
 
 HFDesk uses the installed blob identity or a recorded local LFS version.
 This identifies the downloaded version without reading the weights again.

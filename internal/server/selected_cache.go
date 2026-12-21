@@ -162,7 +162,9 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 			return nil, err
 		}
 	}
-	if commit == "" && len(snapshots) == 1 {
+	// With no ref, preserve the legacy first-snapshot fallback. ListSnapshots
+	// follows os.ReadDir ordering, so this is deterministic without merging revisions.
+	if commit == "" && len(snapshots) > 0 {
 		commit = snapshots[0]
 	}
 	for _, snapshot := range snapshots {
