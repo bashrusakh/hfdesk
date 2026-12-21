@@ -22,34 +22,62 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 		return nil, err
 	}
 	files := []CachedFileInfo{}
+	roots := localCacheRoots(cfg.cacheRoot(), cfg.LocalDir, cfg.LocalScanDirs, cfg.DownloadRoutes)
 	if local != "" {
 		dir, err := hfdownloader.DestinationBase(local, repo)
 		if err != nil {
 			return nil, err
 		}
-		roots := localCacheRoots(cfg.cacheRoot(), cfg.LocalDir, cfg.LocalScanDirs, cfg.DownloadRoutes)
-		root := localCacheRoot{Path: local}
+		// Only boundaries strictly below the selected repository can exclude its files.
+		root := localCacheRoot{Path: dir}
+		excluded := root.excludedSubroots(roots)
 		metadata := hfdownloader.DefaultOwnershipDir()
-		err = walkLocalCacheRepo(dir, root.excludedSubroots(roots), func(path string, info os.FileInfo, err error) error {
+		err = walkLocalCacheRepo(dir, excluded, func(path string, info os.FileInfo, err error) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			if err != nil || !info.Mode().IsRegular() {
+			if err != nil || info.IsDir() {
 				return err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				info, err = os.Stat(path)
+				if err != nil {
+					return nil
+				}
+			}
+			if !info.Mode().IsRegular() {
+				return nil
 			}
 			name, err := filepath.Rel(dir, path)
 			if err != nil {
 				return err
+			}
+			if inCacheBlobsNamespace(dir, name) && isBlobStagingArtifactName(filepath.Base(path)) {
+				return nil
 			}
 			files = append(files, CachedFileInfo{
 				Name: name, Size: info.Size(), SHA256: hfdownloader.LocalFileVersion(metadata, path, info),
 			})
 			return nil
 		})
-		return files, err
+		if err != nil {
+			return nil, err
+		}
+		// Model inventory requires a recognized weight or a recorded download.
+		// Dataset layouts have no universal weight/file extension.
+		if kind == hfdownloader.RepoTypeModel && !hasLocalWeightFile(dir, excluded) {
+			for _, file := range files {
+				if file.SHA256 != "" {
+					return files, nil
+				}
+			}
+			return []CachedFileInfo{}, nil
+		}
+		return files, nil
 	}
 
-	rd, err := cfg.cache().Repo(repo, kind)
+	cache := cfg.cache()
+	rd, err := cache.Repo(repo, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -65,10 +93,7 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 		return nil, err
 	}
 	for _, entry := range entries {
-		if len(entry.Name()) != 64 {
-			continue
-		}
-		if _, err := hex.DecodeString(entry.Name()); err != nil {
+		if isBlobStagingArtifactName(entry.Name()) {
 			continue
 		}
 		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
@@ -79,8 +104,8 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 	// Selective downloads from different commits coexist in the friendly
 	// view. Fall back to the referenced snapshot for Hub-only entries.
 	seen := make(map[string]bool)
-	collect := func(dir string) error {
-		return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+	collect := func(dir string, excluded []string) error {
+		return walkLocalCacheRepo(dir, excluded, func(path string, info os.FileInfo, err error) error {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
@@ -96,13 +121,17 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 				return nil
 			}
 			file := CachedFileInfo{Name: name, Size: target.Size()}
+			published := false
 			for _, blob := range blobs[key(target)] {
 				if os.SameFile(target, blob) {
-					file.SHA256 = blob.Name()
+					published = true
+					if _, err := hex.DecodeString(blob.Name()); len(blob.Name()) == 64 && err == nil {
+						file.SHA256 = blob.Name()
+					}
 					break
 				}
 			}
-			if info.Mode()&os.ModeSymlink != 0 && file.SHA256 == "" {
+			if info.Mode()&os.ModeSymlink != 0 && !published {
 				return nil
 			}
 			seen[name] = true
@@ -110,7 +139,11 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 			return nil
 		})
 	}
-	if err := collect(rd.FriendlyPath()); err != nil {
+	library := localCacheRoot{Path: cache.ModelsDir()}
+	if kind == hfdownloader.RepoTypeDataset {
+		library.Path = cache.DatasetsDir()
+	}
+	if err := collect(rd.FriendlyPath(), library.excludedSubroots(roots)); err != nil {
 		return nil, err
 	}
 	snapshots, err := rd.ListSnapshots()
@@ -136,7 +169,7 @@ func selectedCacheFiles(cfg Config, repo string, kind hfdownloader.RepoType, rou
 			if err != nil {
 				return nil, err
 			}
-			err = collect(dir)
+			err = collect(dir, nil)
 			return files, err
 		}
 	}

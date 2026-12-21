@@ -566,7 +566,10 @@ An optional `routeKey` follows download routing, including parent fallback.
 Omitting the key selects the server default. Datasets ignore it.
 The response contains `files` with relative `name`, byte `size` and optional
 `sha256`. Missing installations return an empty list. A branch variant lookup
-with `destination=selected` also stays within that destination.
+with `destination=selected` also stays within that destination. Flat model
+folders must contain a recognized weight or a recorded LFS download. Dataset
+lookups enumerate the explicitly selected flat dataset folder because datasets
+do not have a universal weight format. Nested configured roots are excluded.
 
 HFDesk uses the installed blob identity or a recorded local LFS version.
 This identifies the downloaded version without reading the weights again.

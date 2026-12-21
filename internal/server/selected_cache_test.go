@@ -16,7 +16,11 @@ import (
 
 func TestSelectedCacheVersions(t *testing.T) {
 	root, route := t.TempDir(), t.TempDir()
-	cfg := Config{CacheDir: root, DownloadRoutes: map[string]string{"llm": route}}
+	cfg := Config{
+		CacheDir:       root,
+		DownloadRoutes: map[string]string{"llm": route},
+		LocalScanDirs:  []string{filepath.Join(route, "owner")},
+	}
 	rd, err := cfg.cache().Repo("owner/model", hfdownloader.RepoTypeModel)
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +45,18 @@ func TestSelectedCacheVersions(t *testing.T) {
 		link(filepath.Join(rd.SnapshotsDir(), digest[:40]), "model.gguf", digest)
 	}
 	link(rd.FriendlyPath(), "other.gguf", old)
+	gitBlob := strings.Repeat("c", 40)
+	if err := os.WriteFile(rd.BlobPath(gitBlob), []byte("config"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(rd.SnapshotsDir(), next[:40])
+	link(snapshot, "config.json", gitBlob)
+	if err := os.Symlink(rd.BlobPath(gitBlob), filepath.Join(snapshot, "tokenizer.json")); err != nil {
+		t.Logf("symlinks unavailable: %v", err)
+	}
+	nested := filepath.Join(rd.FriendlyPath(), "nested")
+	cfg.LocalScanDirs = append(cfg.LocalScanDirs, nested)
+	link(nested, "unrelated.gguf", old)
 	if err := rd.WriteRef("main", next[:40]); err != nil {
 		t.Fatal(err)
 	}
@@ -69,11 +85,30 @@ func TestSelectedCacheVersions(t *testing.T) {
 		}
 		return result
 	}
-	if got := read(""); len(got) != 2 || got["model.gguf"].SHA256 != next || got["other.gguf"].SHA256 != old {
+	if got := read(""); got["model.gguf"].SHA256 != next || got["other.gguf"].SHA256 != old || got["config.json"].Size != 6 || got["config.json"].SHA256 != "" || got[filepath.Join("nested", "unrelated.gguf")].Name != "" {
 		t.Fatalf("expected main plus previously installed artifact, got %+v", got)
+	}
+	if _, err := os.Lstat(filepath.Join(snapshot, "tokenizer.json")); err == nil {
+		if got := read("")["tokenizer.json"]; got.Size != 6 || got.SHA256 != "" {
+			t.Fatalf("published Git-blob symlink missing: %+v", got)
+		}
 	}
 	if got := read("&routeKey=llm%2Fgguf"); len(got) != 1 || got["model.gguf"].Size != 5 || got["model.gguf"].SHA256 != "" {
 		t.Fatalf("expected only the selected local copy, got %+v", got)
+	}
+	if err := os.Remove(filepath.Join(dir, "model.gguf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("&routeKey=llm%2Fgguf"); len(got) != 0 {
+		t.Fatalf("unrelated directory exposed: %+v", got)
+	}
+	if err := os.Symlink(rd.BlobPath(old), filepath.Join(dir, "model.gguf")); err == nil {
+		if got := read("&routeKey=llm%2Fgguf")["model.gguf"]; got.Size != 4 {
+			t.Fatalf("local linked weight missing: %+v", got)
+		}
 	}
 	if w := cacheRequest(t, s, "GET", url+"&routeKey=invalid", ""); w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid route returned %d", w.Code)

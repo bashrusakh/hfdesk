@@ -811,6 +811,7 @@ function prepareDetailForAnalysis(repo, isDataset = false) {
   analysisCachedFiles = null;
   analysisVersions.clear();
   presenceRequest++;
+  currentAnalysis = null;
 
   const nextRepo = normalizeCommunityRepo(repo);
   if (!communityState.repo) {
@@ -2108,7 +2109,7 @@ async function loadRepositoryDetails(entry) {
   function fileVersion(local, remote) {
     if (!remote) return 'done';
     if (remote.size > 0 && Number.isSafeInteger(local.size) && local.size !== remote.size) return 'update';
-    if (!/^[a-f0-9]{64}$/i.test(remote.sha256 || '')) return 'done';
+    if (!/^[a-f0-9]{64}$/i.test(remote.sha256 || '')) return remote.is_lfs ? 'unknown' : 'done';
     if (!/^[a-f0-9]{64}$/i.test(local.sha256 || '')) return 'unknown';
     return local.sha256.toLowerCase() === remote.sha256.toLowerCase() ? 'done' : 'update';
   }
@@ -2190,7 +2191,7 @@ async function loadRepositoryDetails(entry) {
   }
 
   function normalizeRepoPath(path) {
-    return String(path || '').replace(/\\/g, '/').toLowerCase();
+    return String(path || '').replace(/\\/g, '/');
   }
 
   // Labels are scoped per warning code: both_namespace_detection_degraded
@@ -2273,7 +2274,7 @@ async function loadRepositoryDetails(entry) {
   // carry repository-relative paths. Strip that root prefix on both sides so
   // a filter and the file it selects compare in the same path space.
   function normalizeArtifactPath(path) {
-    return normalizeRepoPath(String(path || '').replace(/^\.\//, ''));
+    return normalizeRepoPath(String(path || '').replace(/^\.\//, '')).toLowerCase();
   }
 
   function artifactJobPaths(filters) {

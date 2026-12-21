@@ -547,7 +547,11 @@ LOOP:
 			}
 			if alreadyOK && !useHFCache {
 				if existing != nil && LocalFileVersion(ownership.root, publishPath, existing) != it.SHA256 {
-					if err := recordLocalVersion(ownership.root, publishPath, it.SHA256, existing); err != nil {
+					// No transfer follows this skip; do not hold a download slot while waiting.
+					lease.release()
+					if err := withExternalWriter(fileCtx, ownership, publishPath, func() error {
+						return recordLocalVersion(ownership.root, publishPath, it.SHA256, existing)
+					}); err != nil {
 						downloadLog.Warn("cannot record verified local version", "path", publishPath, "error", err)
 					}
 				}

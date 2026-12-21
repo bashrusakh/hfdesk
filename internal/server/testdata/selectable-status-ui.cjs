@@ -24,7 +24,7 @@ const FILES = [SHARD1, SHARD2];
 // downloadQuant sends root-level artifact files through artifactRequestPaths,
 // which prefixes bare names with "./".
 const JOB_FILTERS = FILES.map(name => './' + name);
-const ARTIFACT_KEY = `artifact:${JSON.stringify(FILES.map(name => name.toLowerCase()))}`;
+const ARTIFACT_KEY = `artifact:${JSON.stringify(FILES)}`;
 const MODEL_STORAGE = `dlStatus:${REPO}:model`;
 const DATASET_STORAGE = `dlStatus:${REPO}:dataset`;
 const LEGACY_STORAGE = `dlStatus:${REPO}`;
@@ -224,6 +224,7 @@ const hook = `
     selectableStatusKey,
     hasLiveReconcileTimer() { return liveStatusReconcileTimer !== null; },
     setCurrentAnalysis(value) { currentAnalysis = value; },
+    prepareDetailForAnalysis,
     async flushLiveReconcile() {
       if (liveStatusReconcileTimer !== null) {
         clearTimeout(liveStatusReconcileTimer);
@@ -456,6 +457,34 @@ scenario('cache lookup follows preselection, explicit default and route changes'
   } finally {
     domNodes.delete('#quantRouteSelect');
   }
+});
+
+scenario('navigation invalidates pending reconciliation of the previous analysis', async () => {
+  const item = artifactItem(FILES);
+  reset({ cacheFiles: FILES, items: [item] });
+  ui.reconcileAnalysisAfterLoad();
+  ui.prepareDetailForAnalysis('other/model');
+  const next = { repo: 'other/model', selectable_items: [item] };
+  const lookup = ui.syncLocalAnalysisStatus(next);
+  await ui.flushLiveReconcile();
+  await lookup;
+  ui.setCurrentAnalysis(next);
+  assertDone(ui.renderSelectableItems([item], 'selectableItems'), '', 'new analysis keeps its presence result');
+});
+
+scenario('case-distinct artifacts keep independent versions', async () => {
+  const names = ['A.gguf', 'a.gguf'];
+  const old = 'a'.repeat(64), next = 'b'.repeat(64);
+  const items = names.map(name => artifactItem([name], name));
+  const files = names.map(path => ({ path, size: 100, sha256: old, is_lfs: true }));
+  reset({ cacheFiles: names.map(name => ({ name, size: 100, sha256: old })) });
+  files[1].sha256 = next;
+  let result = await reconcile(items, { files });
+  assertDone(result.html, names[0], 'uppercase artifact is current');
+  match(rowFor(result.html, names[1]), /Update this artifact/, 'lowercase artifact changed');
+  delete files[1].sha256;
+  result = await reconcile(items, { files });
+  match(rowFor(result.html, names[1]), /version unknown/, 'missing remote LFS digest');
 });
 
 scenario('updates compare all shards and reuse the exact artifact request', async () => {
