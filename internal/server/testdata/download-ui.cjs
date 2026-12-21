@@ -546,10 +546,7 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({type: 'transformers', transformers: {task: 'feature-extraction'}}), 'embedding');
   assert.equal(ui.routeKeyForAnalysis({type: 'diffusers'}), 'diffusion');
   assert.equal(ui.routeKeyForAnalysis({type: 'unknown'}), '');
-  // Hub pipeline_tag refines only the ambiguous mappings. The search result is
-  // the one place the UI already knows the Hub's declared task, so a speech
-  // model opened from search must prefill Audio instead of LLM while the
-  // established structural mappings keep precedence.
+  // Search reports the task even when analysis only identifies a weight format.
   nodes.set('#modelsResultList', makeNode());
   ui.renderModelsResultList([
     {id: 'fixture/asr', pipelineTag: 'automatic-speech-recognition'},
@@ -596,9 +593,20 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/stale', type: 'transformers'}), 'llm/safetensors',
     'a dropped hint must fall back to the structural route');
   assert(ui.searchPipelineTags.has('fixture/asr'), 'a repository absent from the later list keeps its hint');
-  // Structural mappings keep precedence over the pipeline hint.
-  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'gguf'}), 'llm/gguf',
-    'GGUF keeps its established route over a pipeline hint');
+  for (const type of ['gguf', 'gptq', 'awq']) {
+    for (const [repo, want] of [
+      ['fixture/asr', 'audio'], ['fixture/tts', 'audio'],
+      ['fixture/emb', 'embedding'], ['fixture/sim', 'embedding'],
+      ['fixture/t2i', 'diffusion']
+    ]) {
+      assert.equal(ui.routeKeyForAnalysis({repo, type}), want, `${repo}/${type}`);
+    }
+    const fallback = type === 'gguf' ? 'llm/gguf' : 'llm/safetensors';
+    assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/llm', type}), fallback);
+    assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/plain', type}), fallback);
+  }
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'gguf', is_dataset: true}), '');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/t2i', type: 'audio'}), 'audio');
   assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'diffusers'}), 'diffusion',
     'Diffusers keeps its established route over a pipeline hint');
   assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/asr', type: 'audio'}), 'audio');
@@ -606,6 +614,16 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
     assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'transformers'}), 'audio',
       'a speech model opened from search must select the configured Audio destination');
   }
+  ui.state.settings.downloadRoutes = {llm: '/llm', audio: '/audio', embedding: '/emb', diffusion: '/diff'};
+  for (const id of ['quantRouteSelect', 'nonSelectableRoute', 'dlModalRoute']) {
+    assert.equal(select(id, {repo: 'fixture/asr', type: 'gguf'}), 'audio');
+    assert.equal(select(id, {repo: 'fixture/sim', type: 'gguf'}), 'embedding');
+    assert.equal(select(id, {repo: 'fixture/t2i', type: 'gguf'}), 'diffusion');
+  }
+  ui.state.settings.downloadRoutes = {llm: '/llm'};
+  assert.equal(select('quantRouteSelect', {repo: 'fixture/asr', type: 'gguf'}), '',
+    'an unconfigured Audio folder must leave the server default selected');
+  ui.state.settings.downloadRoutes = oldRoutes;
   // Cold start: the initial search can start before settings or health have
   // resolved the endpoint. Learning it while the request is in flight is not an
   // endpoint change, so the completion still renders and records its hints.
