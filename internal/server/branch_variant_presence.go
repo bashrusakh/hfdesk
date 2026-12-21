@@ -64,7 +64,12 @@ func (s *Server) handleBranchVariantPresence(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	presence, err := branchVariantPresenceFor(s.snapshotConfig(), repo, revision, query.Get("routeKey"), query.Get("localDir"))
+	cfg := s.snapshotConfig()
+	if query.Get("destination") == "selected" && query.Get("routeKey") == "" {
+		// The default destination was selected explicitly. Do not search other routes.
+		cfg.DownloadRoutes = nil
+	}
+	presence, err := branchVariantPresenceFor(cfg, repo, revision, query.Get("routeKey"), query.Get("localDir"))
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, errInvalidRouteKey) || errors.Is(err, errInvalidBranchVariantPresence) {

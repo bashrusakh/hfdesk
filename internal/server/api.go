@@ -1255,6 +1255,7 @@ type CachedRepoInfo struct {
 
 // CachedFileInfo represents a file in the cache.
 type CachedFileInfo struct {
+	SHA256    string `json:"sha256,omitempty"`
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
 	SizeHuman string `json:"sizeHuman"`
@@ -2138,6 +2139,19 @@ func (s *Server) handleCacheInfo(w http.ResponseWriter, r *http.Request) {
 		repoType = hfdownloader.RepoType(repoTypeValue[0])
 	}
 	cfg := s.snapshotConfig()
+	if r.URL.Query().Get("destination") == "selected" {
+		files, err := selectedCacheFiles(cfg, repo, repoType, r.URL.Query().Get("routeKey"))
+		if err != nil {
+			if errors.Is(err, errInvalidRouteKey) {
+				writeError(w, http.StatusBadRequest, "Invalid download route", err.Error())
+			} else {
+				writeError(w, http.StatusInternalServerError, "Cannot inspect download destination", err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"files": files})
+		return
+	}
 	cacheDir := cfg.cacheRoot()
 	cache := cfg.cache()
 

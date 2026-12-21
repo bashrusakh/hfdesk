@@ -559,6 +559,30 @@ POST   /api/cache/rebuild
 DELETE /api/cache/{owner}/{repo}?type=model
 ```
 
+### Versions at the selected destination
+
+For analysis, add `?type=model&destination=selected` to the repository lookup.
+An optional `routeKey` follows download routing, including parent fallback.
+Omitting the key selects the server default. Datasets ignore it.
+The response contains `files` with relative `name`, byte `size` and optional
+`sha256`. Missing installations return an empty list. A branch variant lookup
+with `destination=selected` also stays within that destination. Flat model
+folders must contain a recognized weight or a recorded LFS download. Dataset
+lookups enumerate the explicitly selected flat dataset folder because datasets
+do not have a universal weight format. Nested configured roots are excluded.
+For Hub-only files, the main or master ref selects the snapshot. If neither
+ref exists, the first snapshot in directory-name order is used, matching the
+legacy fallback. Files from different snapshots are not combined.
+
+HFDesk uses the installed blob identity or a recorded local LFS version.
+This identifies the downloaded version without reading the weights again.
+It does not verify local integrity. A missing digest leaves a same-size LFS
+file available for manual re-download. A changed digest or known size makes
+the complete artifact eligible for Update. A missing shard takes precedence
+and keeps Download available. Whole EXL variants compare branch commits.
+
+### Cache staging
+
 Cache surfaces share one name-based staging classifier:
 
 | Staging shape | Meaning |
