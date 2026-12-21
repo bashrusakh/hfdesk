@@ -471,6 +471,7 @@
       const error = new Error(message);
       error.details = data.error_detail?.details || data.details || '';
       error.code = data.error_detail?.code || '';
+      error.status = res.status;
       error.payload = data;
       throw error;
     }
@@ -4518,9 +4519,9 @@ async function loadRepositoryDetails(entry) {
     return cacheDetailDangerHTML(data, includeTarget);
   }
 
-  function updateCacheDangerHost(context, location) {
+  function updateCacheDangerHost(context, location, hide = false) {
     const host = $('#cacheDangerHost');
-    if (host) host.innerHTML = cacheDetailDangerFor(context, location);
+    if (host) host.innerHTML = hide ? '' : cacheDetailDangerFor(context, location);
   }
 
   function cacheDetailFilesHTML(files) {
@@ -4594,11 +4595,12 @@ async function loadRepositoryDetails(entry) {
     return window.showCacheDetails(context.repo, context.type, context.selectedLocationID || '');
   };
 
-  window.showCacheDetails = async function(repo, type, preferredLocationID = '') {
+  window.showCacheDetails = async function(repo, type, preferredLocationID = '', afterDelete = null) {
     const requestID = ++cacheDetailsRequest;
     const context = { requestID, repo, type: type === 'dataset' ? 'dataset' : 'model', selectedLocationID: preferredLocationID };
     activeCacheDetailsContext = context;
     const requestedType = context.type;
+    const notice = afterDelete?.notice || '';
     try {
       showModal('Repository Details', cacheDetailsLoadingHTML(repo, requestedType));
       const data = await api('GET', `/cache/${encodeURIComponent(repo)}?type=${encodeURIComponent(requestedType)}`);
@@ -4617,7 +4619,7 @@ async function loadRepositoryDetails(entry) {
           <section id="cacheSelectionSection" class="cache-detail-section" role="status" aria-live="polite" aria-busy="${dataset ? 'false' : 'true'}">
             ${cacheContentsSectionHTML(context, null, initialBody, !dataset)}
           </section>
-          <div id="cacheDangerHost" class="cache-detail-danger-host">${cacheDetailDangerFor(context, null)}</div>
+          <div id="cacheDangerHost" class="cache-detail-danger-host">${afterDelete ? '' : cacheDetailDangerFor(context, null)}</div>
           <div class="cache-detail-actions">
             <button class="btn btn-ghost" type="button" onclick="refreshCacheDetails()">Refresh</button>
             <button class="btn btn-ghost" type="button" onclick="hideModal()">Close</button>
@@ -4632,13 +4634,19 @@ async function loadRepositoryDetails(entry) {
         const defaultLocation = preferredLocationID
           ? preferred
           : selection.locations?.find(location => location.path === data.path) || selection.locations?.[0];
-        renderCacheSelection(selection, defaultLocation?.id || preferredLocationID || '', context, '');
+        renderCacheSelection(selection, defaultLocation?.id || preferredLocationID || '', context, notice, afterDelete || {});
       }
     } catch (e) {
       if (!cacheDetailsContextIsCurrent(context)) return;
       const section = $('#cacheSelectionSection');
       if (!section) return;
-      const body = `<p class="cache-selection-warning">Unable to load repository details: ${escapeHtml(e.message)}</p>${cacheAllFilesHeadingHTML(context)}${context.filesHTML || ''}`;
+      // Only a missing typed detail record confirms removal. A selection
+      // request can fail independently, and non-GGUF files may remain.
+      if (afterDelete?.deleteSucceeded && !context.detailData && e.status === 404) {
+        hideModal();
+        return;
+      }
+      const body = `${notice}<p class="cache-selection-warning">Unable to load repository details: ${escapeHtml(e.message)}</p>${cacheAllFilesHeadingHTML(context)}${context.filesHTML || ''}`;
       section.innerHTML = cacheContentsSectionHTML(context, null, body);
       section.setAttribute('aria-busy', 'false');
     }
@@ -4747,6 +4755,7 @@ async function loadRepositoryDetails(entry) {
     const location = locations.find(item => item.id === selectedLocationID);
     const groups = location?.groups || [];
     const hasGroups = Boolean(location && groups.length);
+    const removedLocation = options.deleteSucceeded && !location;
     const groupRows = groups.length
       ? groups.map((group, index) => cacheSelectionGroupRowHTML(group, index, repo, location)).join('')
       : '';
@@ -4755,8 +4764,8 @@ async function loadRepositoryDetails(entry) {
     const otherFilesHtml = !hasGroups || !otherFiles.length ? '' : `<details class="cache-selection-other"><summary>Other files (${otherFiles.length})</summary><p class="cache-selection-readonly">Config, tokenizer, and other non-GGUF files from the opening snapshot.</p><ul>${otherFiles.map(file => `<li>${file.isLfs ? '<span class="lfs-badge">LFS</span> ' : ''}<code>${escapeHtml(file.name)}</code>${file.sizeHuman ? ` <span>${escapeHtml(file.sizeHuman)}</span>` : ''}</li>`).join('')}</ul></details>`;
     const bodyHTML = `${outcomeHTML}
       ${location?.warning ? `<p class="cache-selection-warning">${escapeHtml(location.warning)}</p>` : ''}
-      ${selectedLocationID && !location ? '<p class="cache-selection-warning">The previously selected location is no longer available. Showing the copy this view was opened for; no other location was selected automatically.</p>' : ''}
-      ${!locations.length ? '<p class="cache-selection-readonly">No selectable model locations are available.</p>' : ''}
+      ${selectedLocationID && !location && !removedLocation ? '<p class="cache-selection-warning">The previously selected location is no longer available. Showing the copy this view was opened for; no other location was selected automatically.</p>' : ''}
+      ${!locations.length ? `<p class="cache-selection-readonly">${removedLocation ? 'No GGUF groups remain.' : 'No selectable model locations are available.'}</p>` : ''}
       ${location ? `<div class="cache-selection-groups">${groupRows || '<p class="cache-selection-readonly">No GGUF groups were found in this location.</p>'}</div>` : ''}
       ${hasGroups ? otherFilesHtml : ''}
       ${location ? '' : `${cacheAllFilesHeadingHTML(context)}${context.filesHTML || ''}`}`;
@@ -4773,7 +4782,7 @@ async function loadRepositoryDetails(entry) {
     }
     section.setAttribute('aria-busy', 'false');
     section.innerHTML = cacheContentsSectionHTML(context, location, bodyHTML, false, { locations, selectedLocationID });
-    updateCacheDangerHost(context, location);
+    updateCacheDangerHost(context, location, removedLocation && locations.length > 0);
     context.selection = selection;
     context.selectedLocationID = selectedLocationID;
     section.querySelectorAll('.cache-selection-delete').forEach(button => button.addEventListener('click', () => {
@@ -4783,7 +4792,6 @@ async function loadRepositoryDetails(entry) {
       if (pendingSelectedCacheDeletes.has(deleteKey)) return;
       openSelectedCacheDeleteConfirmation({
         context,
-        detailsHTML: $('#modalBody').innerHTML,
         restoreScrollTop: Number($('#cacheContentsScroll')?.scrollTop) || 0,
         repo,
         location: { id: location.id, source: location.source, path: location.path },
@@ -4957,7 +4965,6 @@ async function loadRepositoryDetails(entry) {
       };
       await submitSelectedCacheDelete({
         detailsContext,
-        detailsHTML: context.detailsHTML,
         restoreScrollTop,
         repo,
         location,
@@ -5031,10 +5038,6 @@ async function loadRepositoryDetails(entry) {
     </div>`;
   }
 
-  function insertCacheDetailsFreshnessNotice() {
-    $('#cacheContentsScroll')?.insertAdjacentHTML('afterbegin', '<p class="cache-selection-readonly">This copy and the general file list are the snapshot from when Details opened; GGUF groups were refreshed for the selected location.</p>');
-  }
-
   async function submitSelectedCacheDelete(context) {
     let outcome;
     try {
@@ -5060,7 +5063,7 @@ async function loadRepositoryDetails(entry) {
       outcome = {
         kind: 'error',
         reason: reason || 'The deletion request failed.',
-        message: 'No fallback deletion was attempted; the current selection was refreshed.'
+        message: 'No fallback deletion was attempted.'
       };
     }
 
@@ -5074,32 +5077,12 @@ async function loadRepositoryDetails(entry) {
       return;
     }
 
-    const notice = selectedCacheDeleteOutcomeHTML(outcome, context);
-    try {
-      const freshSelection = await api('GET', `/cache-selection?repo=${encodeURIComponent(context.repo)}&type=model`);
-      if (!context.isCurrent()) return;
-      $('#modalTitle').textContent = 'Repository Details';
-      setModalContent(context.detailsHTML);
-      renderCacheSelection(freshSelection, context.location.id, context.detailsContext, notice, {
-        restoreScrollTop: context.restoreScrollTop,
-        focusGroupId: context.group.id
-      });
-      insertCacheDetailsFreshnessNotice();
-    } catch (error) {
-      if (!context.isCurrent()) return;
-      $('#modalTitle').textContent = 'Repository Details';
-      setModalContent(context.detailsHTML);
-      const section = $('#cacheSelectionSection');
-      if (section) {
-        section.setAttribute('aria-busy', 'false');
-        section.innerHTML = cacheContentsSectionHTML(context.detailsContext, null, `${notice}<p class="cache-selection-warning">Unable to refresh GGUF locations: ${escapeHtml(error.message)}. Close and reopen Details before another delete.</p>`);
-        updateCacheDangerHost(context.detailsContext, context.location);
-        const scroll = $('#cacheContentsScroll');
-        if (scroll) scroll.scrollTop = Number(context.restoreScrollTop) || 0;
-      }
-      insertCacheDetailsFreshnessNotice();
-      $('#cacheContentsHeading')?.focus?.();
-    }
+    await window.showCacheDetails(context.repo, 'model', context.location.id, {
+      deleteSucceeded: outcome.kind === 'success',
+      notice: selectedCacheDeleteOutcomeHTML(outcome, context),
+      restoreScrollTop: context.restoreScrollTop,
+      focusGroupId: context.group.id
+    });
   }
 
   // Rebuild cache (regenerate friendly view symlinks)

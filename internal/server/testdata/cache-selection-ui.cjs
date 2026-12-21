@@ -22,6 +22,7 @@ let detailsCommit = 'abcdef1234567890';
 let detailsSizeHuman = '1 GB';
 let detailsFileCount = 30;
 let deleteMode = 'success';
+let detailsStatus = 200;
 let deletedBodies = [];
 let pendingDelete = null;
 function fakeButton(dataset = {}) {
@@ -233,6 +234,7 @@ const context = {
         delayNextDetails = null;
         await delay.promise;
       }
+      if (detailsStatus !== 200) return { ok: false, status: detailsStatus, json: async () => ({ error: 'Details unavailable' }) };
       const dataset = path.includes('type=dataset');
       result = { repo: dataset ? 'org/data' : 'org/model', type: dataset ? 'dataset' : 'model', owner: 'org', name: dataset ? 'data' : 'model', files: detailsFiles, path: dataset ? '/datasets/data' : detailsPath, friendlyPath: detailsFriendlyPath, sizeHuman: detailsSizeHuman, fileCount: detailsFileCount, source: dataset ? datasetSource : detailsSource, commit: detailsCommit, downloadStatus: detailsDownloadStatus, manifest: detailsManifest, wholeFolderDeletable: detailsWholeFolder, wholeFolderDeleteReason: detailsWholeFolderReason };
     } else if (path === '/api/cache') {
@@ -825,6 +827,31 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(!nodes.get('#cacheSelectionSection').html.includes('cache-selection-outcome'), 'switching locations clears the previous deletion notice');
   assert(nodes.get('#cacheSelectionSection').html.includes('/cache/hub/org--model'), 'the switched location renders its own groups');
 
+  // Removing the final group can leave files, a different copy, or no model.
+  async function deleteLastGroup(status) {
+    await openLocalDetails();
+    currentSelection.locations = currentSelection.locations.slice(0, 1);
+    currentSelection.locations[0].groups = currentSelection.locations[0].groups.slice(0, 1);
+    detailsFiles = [{ name: 'deleted.gguf', sizeHuman: '1 GB' }];
+    await window.test.showCacheDetails('org/model', 'model');
+    const id = await startGroupConfirmation(0);
+    detailsStatus = status;
+    detailsFiles = [{ name: 'config.json', sizeHuman: '2 KB' }];
+    await confirmButton(id).click();
+    detailsStatus = 200;
+    assert.equal(currentSelection.locations.length, 0);
+  }
+
+  await deleteLastGroup(404);
+  assert(!nodes.get('#modalBackdrop').classList.contains('active'), 'missing model closes Details after success');
+  await deleteLastGroup(200);
+  assert(nodes.get('#modalBackdrop').classList.contains('active'));
+  assert(modalHTML.includes('config.json') && !modalHTML.includes('deleted.gguf'), 'remaining files come from fresh details');
+  assert(!modalHTML.includes('previously selected location') && !modalHTML.includes('snapshot from when Details opened'));
+  await deleteLastGroup(500);
+  assert(nodes.get('#modalBackdrop').classList.contains('active') && modalHTML.includes('Details unavailable'));
+  assert(modalHTML.includes('Q4_K_M removed') && !modalHTML.includes('deleted.gguf'));
+
   // HTTP 207 is successful at the transport level but must render a partial
   // result from the JSON ok:false payload without hiding remaining members.
   await openLocalDetails();
@@ -846,7 +873,7 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   await confirmButton(sequence).click();
   assert.equal(deletedBodies.length, beforeConflict + 1, 'conflict is not automatically retried');
   assert(modalHTML.includes('<h4>Q4_K_M not confirmed removed</h4>') && modalHTML.includes('Selected GGUF is busy'));
-  assert(modalHTML.includes('No fallback deletion was attempted; the current selection was refreshed.'), 'the error details keep the recovery note');
+  assert(modalHTML.includes('No fallback deletion was attempted.'), 'the error details keep the recovery note');
   assert(modalHTML.includes('/scan/one'), 'conflict keeps the selected location in context');
   assert(deleteControl(0).focused, 'a kept row receives focus after a refused delete');
   deleteMode = 'success';
@@ -895,8 +922,9 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert(modalHTML.includes('<h4>Group removed</h4>'));
   assert(modalHTML.includes('1 link removed · weight files remain'));
   assert(modalHTML.includes('/scan/one'), 'result retains the location from which the link was removed');
-  assert(modalHTML.includes('no other location was selected automatically'));
+  assert(!modalHTML.includes('previously selected location'), 'an intentional removal is not a stale-location warning');
   assert.equal(nodes.get('#cacheSelectionLocation').value, '-1');
+  assert(!modalHTML.includes('Delete entire model folder'), 'no destructive default while choosing another copy');
   assert(modalHTML.includes('/cache/hub/org--model'), 'the other location remains available but unselected');
 
   // Replacing Details during a pending write cannot let its old response
