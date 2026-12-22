@@ -5710,6 +5710,15 @@ async function loadRepositoryDetails(entry) {
         ? parseFloat(value.toFixed(stepDecimals))
         : Math.trunc(value);
 
+      // Decimal places a field value actually carries. Exponential notation
+      // falls back to the step's own precision.
+      const valueDecimals = text => {
+        const s = String(text);
+        if (/e/i.test(s)) return 0;
+        const dot = s.indexOf('.');
+        return dot === -1 ? 0 : s.length - dot - 1;
+      };
+
       const currentValue = () => {
         const n = parseFloat(input.value);
         return Number.isNaN(n) ? 0 : n;
@@ -5730,7 +5739,16 @@ async function loadRepositoryDetails(entry) {
       };
 
       const adjust = (delta) => {
-        input.value = String(normalize(clampValue(currentValue() + delta)));
+        const next = currentValue() + delta;
+        if (stepDecimals > 0) {
+          // Keep the precision the operands carry instead of the step's
+          // alone: 12.34 + 0.5 is 12.84, not 12.8. toFixed also removes
+          // binary floating-point noise (2.675 + 0.5).
+          const decimals = Math.max(stepDecimals, valueDecimals(input.value));
+          input.value = String(clampValue(parseFloat(next.toFixed(decimals))));
+        } else {
+          input.value = String(normalize(clampValue(next)));
+        }
         updateButtons();
         notifyInput(input);
       };
@@ -5747,11 +5765,21 @@ async function loadRepositoryDetails(entry) {
           }
         } else {
           const val = parseFloat(input.value);
-          input.value = Number.isNaN(val)
-            ? (allowEmpty ? '' : (input.dataset.default || input.min || '0'))
-            : String(normalize(clampValue(val)));
+          if (Number.isNaN(val)) {
+            input.value = allowEmpty ? '' : (input.dataset.default || input.min || '0');
+          } else {
+            const clamped = clampValue(val);
+            // Blur only clamps. Rounding to the step here would discard
+            // legitimate precision: the speed cap carries two decimals from
+            // the server while its step is only 0.5. Integer fields keep
+            // their whole-number normalization.
+            input.value = String(stepDecimals > 0 ? clamped : normalize(clamped));
+          }
         }
         updateButtons();
+        // The write above bypasses user input, so notify the field's
+        // listeners (preset highlighting, button state) explicitly.
+        notifyInput(input);
       });
 
       // Initialize button states
