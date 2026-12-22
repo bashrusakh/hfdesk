@@ -401,6 +401,7 @@ function assertIdle(html, label, message) {
   const row = label ? rowFor(html, label) : html;
   match(row, /data-download=/, `${message}: Download button`);
   doesNotMatch(row, /quant-dl-btn-done/, `${message}: no done chip`);
+  doesNotMatch(row, /quant-dl-btn-update|quant-dl-btn-unverified|btn-label/, `${message}: plain download control`);
 }
 function assertRunning(html, message) {
   match(html, /quant-dl-btn-running/, `${message}: running chip`);
@@ -524,10 +525,22 @@ scenario('legacy copy without digest falls back to the Hub size', async () => {
   reset({ cacheFiles });
   assertDone((await reconcile([item], { files })).html, '', 'legacy copy with equal size');
   cacheFiles[1].size = 99;
-  match((await reconcile([item], { files })).html, /Update this artifact/, 'legacy copy with a different size');
+  const updateHtml = (await reconcile([item], { files })).html;
+  match(updateHtml, /Update this artifact/, 'legacy copy with a different size');
+  match(rowFor(updateHtml, 'Q4_0'), /quant-dl-btn-update/, 'update control is visibly distinct');
+  match(rowFor(updateHtml, 'Q4_0'), /<span class="btn-label">Update<\/span>/, 'update control is labeled');
+  match(rowFor(updateHtml, 'Q4_0'), /title="Update this artifact"/, 'update control keeps its title');
+  match(rowFor(updateHtml, 'Q4_0'), /aria-label="Update[^"]*"/, 'update accessible name contains the visible label');
+  assert.deepEqual(downloadPayload(updateHtml).files, FILES, 'update control keeps its payload');
   cacheFiles[1].size = 100;
   files[0].size = 0;
-  match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy without a Hub size');
+  const unknownHtml = (await reconcile([item], { files })).html;
+  match(unknownHtml, /version unknown/, 'legacy copy without a Hub size');
+  match(rowFor(unknownHtml, 'Q4_0'), /quant-dl-btn-unverified/, 'unverified control is visibly distinct');
+  match(rowFor(unknownHtml, 'Q4_0'), /<span class="btn-label">Unverified<\/span>/, 'unverified control is labeled');
+  match(rowFor(unknownHtml, 'Q4_0'), /title="Downloaded — version unknown\. Download again"/, 'unverified control keeps its title');
+  match(rowFor(unknownHtml, 'Q4_0'), /aria-label="Unverified[^"]*"/, 'unverified accessible name contains the visible label');
+  assert.deepEqual(downloadPayload(unknownHtml).files, FILES, 'unverified control keeps its payload');
   files[0].size = 100;
   cacheFiles[1].size = '100';
   match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy with a non-numeric size');
@@ -542,7 +555,11 @@ scenario('branch update compares the matching branch, not main or a same-named t
   ];
   assertBranchDone((await reconcile([item], { refs })).html, BRANCH_REVISION, 'same branch');
   refs[1].commit = 'c'.repeat(40);
-  match((await reconcile([item], { refs })).html, /Update this EXL variant/, 'moved branch');
+  const movedHtml = (await reconcile([item], { refs })).html;
+  match(movedHtml, /Update this EXL variant/, 'moved branch');
+  match(rowFor(movedHtml, BRANCH_REVISION), /quant-dl-btn-update/, 'moved branch is visibly distinct');
+  match(rowFor(movedHtml, BRANCH_REVISION), /<span class="btn-label">Update<\/span>/, 'moved branch is labeled');
+  match(rowFor(movedHtml, BRANCH_REVISION), /aria-label="Update this EXL variant"/, 'moved branch keeps its specific accessible name');
 });
 
 // The regression: both shards requested, shard 2 excluded. The completed job

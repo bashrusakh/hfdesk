@@ -2800,8 +2800,8 @@ async function loadRepositoryDetails(entry) {
 
   function fileTreeChipHtml(st) {
     if (st.active) return selectableStatusChip(st.active);
-    if (st.version === 'unknown') return '<span class="quant-dl-btn" title="Downloaded — version unknown">?</span>';
-    if (st.version === 'update') return '<span class="quant-dl-btn" title="Update available" aria-label="Update available">↻</span>';
+    if (st.version === 'unknown') return '<span class="quant-dl-btn quant-dl-btn-unverified" title="Downloaded — version unknown">?</span>';
+    if (st.version === 'update') return '<span class="quant-dl-btn quant-dl-btn-update" title="Update available" aria-label="Update available">↻</span>';
     return st.cached ? selectableStatusChip('done') : '';
   }
 
@@ -7195,6 +7195,7 @@ async function loadRepositoryDetails(entry) {
     const dlRepo = item.upstream_repo || repo;
     const statusRepo = repo;
     const update = status === 'update';
+    const unknown = status === 'unknown';
     const dlIcon = update ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 10a9 9 0 0 1 16-4l2 3M21 14a9 9 0 0 1-16 4l-2-3"/></svg>' : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14">
                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                  <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
@@ -7218,22 +7219,32 @@ async function loadRepositoryDetails(entry) {
       const title = status === 'done'
         ? 'Downloaded — click to download this variant again'
         : update ? 'Update this EXL variant' : 'Download this EXL variant';
-      const className = status === 'done' ? 'quant-dl-btn quant-dl-btn-done' : 'quant-dl-btn';
+      const className = status === 'done' ? 'quant-dl-btn quant-dl-btn-done'
+        : update ? 'quant-dl-btn quant-dl-btn-update quant-dl-btn-labeled' : 'quant-dl-btn';
       const style = status === 'done' ? ' style="cursor:pointer"' : '';
+      const aria = update ? ` aria-label="${escapeHtmlAttribute(title)}"` : '';
       return {
         statusKey,
-        html: `<button class="${className}"${style} title="${title}" onclick="downloadQuantFromButton(this)"
-                 data-download="${encodeURIComponent(JSON.stringify(payload))}">${dlIcon}</button>`
+        html: `<button class="${className}"${style}${aria} title="${title}" onclick="downloadQuantFromButton(this)"
+                 data-download="${encodeURIComponent(JSON.stringify(payload))}">${dlIcon}${update ? '<span class="btn-label">Update</span>' : ''}</button>`
       };
     }
     const chip = selectableStatusChip(status);
     if (chip) return { statusKey, html: chip };
     const title = update ? 'Update this artifact' : status === 'unknown'
       ? 'Downloaded — version unknown. Download again' : 'Download this quantization';
+    // The accessible name must contain the visible label (WCAG 2.5.3), so a
+    // labeled state names itself before the tooltip text.
+    const controlName = unknown ? 'Unverified: ' + title : title;
+    const controlClass = update ? 'quant-dl-btn quant-dl-btn-update quant-dl-btn-labeled'
+      : unknown ? 'quant-dl-btn quant-dl-btn-unverified quant-dl-btn-labeled' : 'quant-dl-btn';
+    const controlIcon = unknown ? '<span class="btn-icon" aria-hidden="true">?</span>' : dlIcon;
+    const controlLabel = update ? '<span class="btn-label">Update</span>'
+      : unknown ? '<span class="btn-label">Unverified</span>' : '';
     return {
       statusKey,
-      html: `<button class="quant-dl-btn" title="${title}" aria-label="${escapeHtmlAttribute(title + ': ' + (item.label || fv))}" onclick="downloadQuantFromButton(this)"
-               data-download="${encodeURIComponent(JSON.stringify({repo: dlRepo, filterValue: fv, statusKey, isDataset: !!currentAnalysis?.is_dataset, label: item.label || '', localRepo: item.upstream_repo ? repo : '', statusRepo, files: exactArtifact ? files : null}))}">${dlIcon}</button>`
+      html: `<button class="${controlClass}" title="${title}" aria-label="${escapeHtmlAttribute(controlName + ': ' + (item.label || fv))}" onclick="downloadQuantFromButton(this)"
+               data-download="${encodeURIComponent(JSON.stringify({repo: dlRepo, filterValue: fv, statusKey, isDataset: !!currentAnalysis?.is_dataset, label: item.label || '', localRepo: item.upstream_repo ? repo : '', statusRepo, files: exactArtifact ? files : null}))}">${controlIcon}${controlLabel}</button>`
     };
   }
 
