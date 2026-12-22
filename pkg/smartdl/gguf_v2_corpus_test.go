@@ -85,7 +85,9 @@ func loadGGUFV2Corpus(t *testing.T) []ggufV2CorpusRepo {
 		if err := scanner.Err(); err != nil {
 			t.Fatalf("scan fixture %s: %v", entry.Name(), err)
 		}
-		file.Close()
+		if err := file.Close(); err != nil {
+			t.Fatalf("close fixture %s: %v", entry.Name(), err)
+		}
 		if repo.ID == "" {
 			t.Fatalf("fixture %s has no repo header", entry.Name())
 		}
@@ -189,8 +191,9 @@ func TestGGUFV2CorpusSpotExpectations(t *testing.T) {
 
 // TestGGUFV2CorpusMirroredShardsCollapse is corpus assertion (b) for
 // directory-agnostic grouping: the root and Q2_K-Fast/ copies of the same
-// shards form one row whose size and part count are not double-counted, while
-// every mirror path stays listed.
+// shards form one row whose size and part count are not double-counted, and the
+// row publishes exactly one representative path per unique shard (mirrors are
+// deduplicated, not listed).
 func TestGGUFV2CorpusMirroredShardsCollapse(t *testing.T) {
 	corpus := loadGGUFV2Corpus(t)
 	repo := corpusRepo(t, corpus, "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
@@ -208,19 +211,26 @@ func TestGGUFV2CorpusMirroredShardsCollapse(t *testing.T) {
 		t.Fatalf("got %d Q2_K_FAST rows, want exactly 1: %+v", len(fast), quantLabels(info))
 	}
 	row := fast[0]
-	rootPaths, nestedPaths := 0, 0
-	for _, path := range row.Files {
-		if strings.HasPrefix(path, "Q2_K-Fast/") {
-			nestedPaths++
-		} else {
-			rootPaths++
-		}
-	}
-	if rootPaths != 7 || nestedPaths != 7 {
-		t.Fatalf("mirror paths root/nested = %d/%d, want 7/7: %v", rootPaths, nestedPaths, row.Files)
-	}
 	if row.Parts != 7 {
 		t.Fatalf("Parts = %d, want 7 (mirrors not double-counted)", row.Parts)
+	}
+	if len(row.Files) != 7 {
+		t.Fatalf("Files = %v, want 7 representative shard paths, not the mirrored copies", row.Files)
+	}
+	known := make(map[string]bool, len(repo.Files))
+	for _, f := range repo.Files {
+		known[f.Path] = true
+	}
+	shards := make(map[string]bool, len(row.Files))
+	for _, path := range row.Files {
+		if !known[path] {
+			t.Fatalf("representative path %q is not a repository file", path)
+		}
+		base := filepath.Base(path)
+		if shards[base] {
+			t.Fatalf("duplicate mirror shard %q in %v", base, row.Files)
+		}
+		shards[base] = true
 	}
 	var wantSize int64
 	seen := make(map[string]bool)
@@ -304,8 +314,8 @@ func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 		if audioRow.Category == "quantization" {
 			t.Fatalf("VAE weights row category = %q", audioRow.Category)
 		}
-		if len(audioRow.Files) != 2 {
-			t.Fatalf("mirror row files = %v, want both copies", audioRow.Files)
+		if len(audioRow.Files) != 1 {
+			t.Fatalf("mirror row files = %v, want one representative path", audioRow.Files)
 		}
 		if audioRow.Size != 605254808 {
 			t.Fatalf("mirror row size = %d, want one copy 605254808", audioRow.Size)
@@ -393,9 +403,13 @@ func analyzeCorpusRepo(t *testing.T, repo ggufV2CorpusRepo, version int) *RepoIn
 		switch {
 		case strings.Contains(r.URL.Path, "/tree/"):
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(tree)
+			if err := json.NewEncoder(w).Encode(tree); err != nil {
+				t.Errorf("encode tree for %s: %v", r.URL.Path, err)
+			}
 		case strings.HasSuffix(r.URL.Path, "/refs"):
-			io.WriteString(w, `{"branches":[]}`)
+			if _, err := io.WriteString(w, `{"branches":[]}`); err != nil {
+				t.Errorf("write refs for %s: %v", r.URL.Path, err)
+			}
 		default:
 			// auth-check and optional metadata fetches are not implemented by
 			// this fake mirror.

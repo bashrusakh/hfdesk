@@ -5,6 +5,10 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in Analyzer 2 GGUF analysis (`?analyzer=2`): an unrecognized quantization token keeps a structured label instead of an `Unknown` row, duplicate mirror copies collapse into one row, LoRA/adapter/draft GGUFs appear as variants and weight-like non-GGUF files as format rows. The Model Details header gains an Analyzer 1/Analyzer 2 switch.
+
 ### Changed
 
 - The web UI is more keyboard- and screen-reader-accessible: buttons follow their form type (dialog actions in the footer with the primary action first), dialogs contain and restore focus, navigation and toggle groups expose their state, clickable cache/model/target rows work with Enter and Space, form fields have programmatic names, the sidebar and model-list resize handles are keyboard separators, and Save and the mirror actions are single-flight (#304).

@@ -301,6 +301,13 @@ type GGUFQuantization struct {
 	// its non-MTP twin but is a distinct, separately downloadable option, so it
 	// must not be merged into the same row as the plain quant.
 	IsMTP bool `json:"is_mtp,omitempty"`
+
+	// CustomRuntime reports whether this quantization requires a custom
+	// llama.cpp fork (the PrismML PTQ*/PQ* ternary packings). The structural
+	// analyzer sets it from the parsed chain because the display label may add
+	// qualifiers (PTQ1_0_FAST) that the exact-name check cannot recognize.
+	// Analyzer 1 leaves it false, so its output is unchanged.
+	CustomRuntime bool `json:"custom_runtime,omitempty"`
 }
 
 // DiffusersInfo contains Diffusers-specific analysis results.

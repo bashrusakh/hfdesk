@@ -147,7 +147,7 @@ var ggufV2ChainModifiers = map[string]bool{
 // bounds the quant chain instead of joining it.
 func ggufV2RoleSegment(seg string) bool {
 	switch strings.ToUpper(seg) {
-	case "MTP", "MMPROJ", "LORA", "ADAPTER", "IMATRIX":
+	case "MTP", "MMPROJ", "LORA", "ADAPTER", "IMATRIX", "DRAFT":
 		return true
 	}
 	return false
@@ -238,6 +238,12 @@ func ggufV2QuantChain(segs []string) (start, end int, strong bool) {
 			end--
 		}
 		if end == 0 {
+			return 0, 0, false
+		}
+		// A parameter count is model identity, never a quant descriptor, and
+		// an anchorless fallback has nothing to bound it from the left:
+		// "Llama-3.1-8B" must stay Unknown instead of becoming an "8B" row.
+		if ggufV2ParamCountPattern.MatchString(strings.ToUpper(segs[end-1])) {
 			return 0, 0, false
 		}
 		start = end - 1
@@ -363,10 +369,21 @@ func ggufV2QualityAndDescription(label string) (int, string) {
 	return 3, "GGUF quantization"
 }
 
-// ggufV2DedupFiles returns one representative per exact (basename, size)
-// mirror and the deduplicated total size. Callers keep every path for the
-// artifact's Files list but must not double-count mirrored copies in Parts or
-// the displayed size.
+// ggufV2FileIdentity is the content identity of one file: its basename plus
+// the SHA256 when the tree provides it, otherwise its size. A hash identifies
+// content independently of a possibly stale size, so copies with equal hashes
+// collapse while differing hashes never merge.
+func ggufV2FileIdentity(f FileInfo) string {
+	if f.SHA256 != "" {
+		return f.Name + "\x00sha256:" + strings.ToLower(f.SHA256)
+	}
+	return f.Name + "\x00size:" + strconv.FormatInt(f.Size, 10)
+}
+
+// ggufV2DedupFiles returns one representative per mirror identity and the
+// deduplicated total size. Callers publish only these representatives in the
+// artifact's Files list, so Files describes exactly the set that Parts and the
+// displayed size count.
 func ggufV2DedupFiles(files []FileInfo) ([]FileInfo, int64) {
 	sorted := append([]FileInfo(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -379,7 +396,7 @@ func ggufV2DedupFiles(files []FileInfo) ([]FileInfo, int64) {
 	unique := make([]FileInfo, 0, len(sorted))
 	var total int64
 	for _, f := range sorted {
-		key := f.Name + "\x00" + strconv.FormatInt(f.Size, 10)
+		key := ggufV2FileIdentity(f)
 		if seen[key] {
 			continue
 		}
@@ -398,6 +415,81 @@ func ggufV2FilePaths(files []FileInfo) []string {
 	}
 	sort.Strings(paths)
 	return paths
+}
+
+// ggufV2Sharded reports whether name carries a recognized shard suffix, so the
+// single-file and split forms of one quantization are never one artifact.
+func ggufV2Sharded(name string) bool {
+	base := filepath.Base(name)
+	if stripSplitSuffix(base) != base {
+		return true
+	}
+	return ggufV2PartSuffixPattern.MatchString(trimGGUFSuffix(base))
+}
+
+// ggufV2MirrorPartitions splits one structural group into artifact rows. Files
+// form a candidate artifact per directory and shard shape (a complete single
+// file is not the same artifact as a split form), and candidates merge only
+// when their sorted unique file identities agree. Exact mirrors therefore
+// collapse into one row, while same-named copies with different content or
+// size stay separate rows.
+func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
+	if len(files) == 0 {
+		return nil
+	}
+
+	var order []string
+	sets := make(map[string][]FileInfo)
+	for _, f := range files {
+		dir := filepath.Dir(f.Path)
+		if f.Path == "" {
+			dir = filepath.Dir(f.Name)
+		}
+		shard := "single"
+		if ggufV2Sharded(f.Name) {
+			shard = "split"
+		}
+		key := dir + "\x00" + shard
+		if _, ok := sets[key]; !ok {
+			order = append(order, key)
+		}
+		sets[key] = append(sets[key], f)
+	}
+
+	merged := make(map[string]int, len(sets))
+	partitions := make([][]FileInfo, 0, len(sets))
+	for _, key := range order {
+		set := sets[key]
+		identities := make([]string, 0, len(set))
+		for _, f := range set {
+			identities = append(identities, ggufV2FileIdentity(f))
+		}
+		sort.Strings(identities)
+		var signature strings.Builder
+		for i, identity := range identities {
+			if i > 0 && identities[i-1] == identity {
+				continue
+			}
+			signature.WriteString(identity)
+			signature.WriteByte('\x00')
+		}
+		if idx, ok := merged[signature.String()]; ok {
+			partitions[idx] = append(partitions[idx], set...)
+			continue
+		}
+		merged[signature.String()] = len(partitions)
+		partitions = append(partitions, set)
+	}
+	for _, files := range partitions {
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].Name != files[j].Name {
+				return files[i].Name < files[j].Name
+			}
+			return files[i].Path < files[j].Path
+		})
+	}
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i][0].Path < partitions[j][0].Path })
+	return partitions
 }
 
 // ggufV2Quantization assembles one quantization row from every file of a
@@ -423,21 +515,52 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 		EstimatedRAMHuman: humanSize(ram),
 		Description:       description,
 		Parts:             len(unique),
-		Files:             ggufV2FilePaths(files),
+		Files:             ggufV2FilePaths(unique),
 		IsMTP:             desc.MTP,
+		CustomRuntime:     ggufV2CustomRuntime(desc.Chain),
 	}
+}
+
+// ggufV2CustomRuntime reports whether a normalized quant chain carries a
+// delimiter-bounded custom-runtime packing base (the PrismML PTQ*/PQ* ternary
+// families). The display label may append qualifiers (PTQ1_0_FAST), so the
+// exact-name check alone cannot recognize these.
+func ggufV2CustomRuntime(chain []string) bool {
+	for _, seg := range chain {
+		s := strings.ToUpper(seg)
+		for _, family := range []string{"PTQ", "PQ"} {
+			if strings.HasPrefix(s, family) && len(s) > len(family) && s[len(family)] >= '0' && s[len(family)] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ggufV2PathRole reports whether f's path carries one of the delimiter-bounded
+// role words (case-insensitive).
+func ggufV2PathRole(f FileInfo, roles ...string) bool {
+	for _, seg := range ggufV2Segments(f.Path) {
+		for _, role := range roles {
+			if strings.EqualFold(seg, role) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ggufV2AdapterFile reports whether a GGUF artifact is a LoRA/adapter
 // companion, recognized by a "lora"/"adapter" segment in its basename or path.
 func ggufV2AdapterFile(f FileInfo) bool {
-	for _, seg := range ggufV2Segments(f.Path) {
-		switch strings.ToLower(seg) {
-		case "lora", "adapter":
-			return true
-		}
-	}
-	return false
+	return ggufV2PathRole(f, "lora", "adapter")
+}
+
+// ggufV2DraftFile reports whether a GGUF artifact is a speculative-decoding
+// draft model, recognized by a "draft" segment in its basename or path. Drafts
+// are separate artifacts, never quantization choices of the main model.
+func ggufV2DraftFile(f FileInfo) bool {
+	return ggufV2PathRole(f, "draft")
 }
 
 // ggufV2WeightExtension reports whether ext (without dot, lowercase) is a
@@ -460,6 +583,7 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 	info := &GGUFInfo{}
 
 	var llmFiles []FileInfo
+	var adapterFiles []FileInfo
 	for _, f := range files {
 		if !isGGUFFileName(f.Name) {
 			continue
@@ -475,20 +599,30 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 			continue
 		}
 		if ggufV2AdapterFile(f) {
+			adapterFiles = append(adapterFiles, f)
+			continue
+		}
+		if ggufV2DraftFile(f) {
 			continue
 		}
 		llmFiles = append(llmFiles, f)
 	}
 
-	if len(llmFiles) == 0 && len(info.MMProjFiles) == 0 {
+	// Adapter-only repositories still produce GGUF info: the model-provenance
+	// chain and upstream discovery are gated on it, and adapters never become
+	// quantization rows (they are extra variant items).
+	if len(llmFiles) == 0 && len(info.MMProjFiles) == 0 && len(adapterFiles) == 0 {
 		return nil
 	}
 
 	var nameSource string
-	if len(llmFiles) > 0 {
+	switch {
+	case len(llmFiles) > 0:
 		nameSource = llmFiles[0].Name
-	} else {
+	case len(info.MMProjFiles) > 0:
 		nameSource = info.MMProjFiles[0].Name
+	default:
+		nameSource = adapterFiles[0].Name
 	}
 	if matches := modelNamePattern.FindStringSubmatch(nameSource); len(matches) > 1 {
 		info.ModelName = strings.ReplaceAll(matches[1], "-", " ")
@@ -518,7 +652,9 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 
 	for _, key := range order {
 		g := groups[key]
-		info.Quantizations = append(info.Quantizations, ggufV2Quantization(g.desc, g.files))
+		for _, files := range ggufV2MirrorPartitions(g.files) {
+			info.Quantizations = append(info.Quantizations, ggufV2Quantization(g.desc, files))
+		}
 	}
 
 	// Same ordering contract as Analyzer 1 (largest first, then label, then
@@ -537,22 +673,38 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 	return info
 }
 
+// ggufV2AuxiliaryFile reports whether a non-GGUF companion is auxiliary state
+// rather than model weights: tokenizer vocabularies, training arguments and
+// optimizer state share weight-like extensions (.bin/.pt) but are not
+// downloadable weight choices. Segments are delimiter-bounded, so a real weight
+// named model.bin or weights.pt stays listed.
+func ggufV2AuxiliaryFile(name string) bool {
+	for _, seg := range ggufV2Segments(filepath.Base(name)) {
+		switch strings.ToLower(seg) {
+		case "tokenizer", "training", "optimizer", "args":
+			return true
+		}
+	}
+	return false
+}
+
 // ggufV2ExtraItems builds the non-quantization selectable rows that Analyzer 2
-// adds: LoRA/adapter GGUF artifacts and weight-like non-GGUF formats.
+// adds: LoRA/adapter and draft GGUF artifacts and weight-like non-GGUF formats.
 func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 	type extraGroup struct {
-		category string
-		label    string
-		format   string
-		files    []FileInfo
+		category    string
+		label       string
+		format      string
+		description string
+		files       []FileInfo
 	}
 	var order []string
 	groups := make(map[string]*extraGroup)
 
-	add := func(key, category, label, format string, f FileInfo) {
+	add := func(key, category, label, format, description string, f FileInfo) {
 		g := groups[key]
 		if g == nil {
-			g = &extraGroup{category: category, label: label, format: format}
+			g = &extraGroup{category: category, label: label, format: format, description: description}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -561,43 +713,50 @@ func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 
 	for _, f := range files {
 		if isGGUFFileName(f.Name) {
-			if !ggufV2AdapterFile(f) || IsMMProjFile(f.Name) || isGGUFImatrixFile(f.Name) || isGGUFMTPFile(f.Name) {
+			if IsMMProjFile(f.Name) || isGGUFImatrixFile(f.Name) || isGGUFMTPFile(f.Name) {
 				continue
 			}
 			stem := ggufV2ArtifactStem(f.Name)
-			add("adapter\x00"+strings.ToLower(stem), "variant", stem, "gguf", f)
+			switch {
+			case ggufV2AdapterFile(f):
+				add("adapter\x00"+strings.ToLower(stem), "variant", stem, "gguf", "LoRA/adapter GGUF artifact", f)
+			case ggufV2DraftFile(f):
+				add("draft\x00"+strings.ToLower(stem), "variant", stem, "gguf", "Draft GGUF artifact", f)
+			}
 			continue
 		}
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(f.Name), "."))
-		if !ggufV2WeightExtension(ext) {
+		if !ggufV2WeightExtension(ext) || ggufV2AuxiliaryFile(f.Name) {
 			continue
 		}
 		stem := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
-		add("format\x00"+ext+"\x00"+strings.ToLower(stem), "format", stem, ext, f)
+		add("format\x00"+ext+"\x00"+strings.ToLower(stem), "format", stem, ext, "", f)
 	}
 
 	items := make([]SelectableItem, 0, len(order))
 	for _, key := range order {
 		g := groups[key]
-		_, totalSize := ggufV2DedupFiles(g.files)
-		label := g.label
-		description := "LoRA/adapter GGUF artifact"
-		id := "variant-" + strings.ToLower(label)
-		if g.category == "format" {
-			label = fmt.Sprintf("%s (%s)", g.label, g.format)
-			description = strings.ToUpper(g.format) + " weight file"
-			id = "format-" + g.format + "-" + strings.ToLower(g.label)
+		for _, files := range ggufV2MirrorPartitions(g.files) {
+			unique, totalSize := ggufV2DedupFiles(files)
+			label := g.label
+			description := g.description
+			id := "variant-" + strings.ToLower(label)
+			if g.category == "format" {
+				label = fmt.Sprintf("%s (%s)", g.label, g.format)
+				description = strings.ToUpper(g.format) + " weight file"
+				id = "format-" + g.format + "-" + strings.ToLower(g.label)
+			}
+			items = append(items, SelectableItem{
+				ID:          id,
+				Label:       label,
+				Description: description,
+				Size:        totalSize,
+				SizeHuman:   humanSize(totalSize),
+				Category:    g.category,
+				FilterValue: strings.ToLower(g.label),
+				Files:       ggufV2FilePaths(unique),
+			})
 		}
-		items = append(items, SelectableItem{
-			ID:          id,
-			Label:       label,
-			Description: description,
-			Size:        totalSize,
-			SizeHuman:   humanSize(totalSize),
-			Category:    g.category,
-			FilterValue: strings.ToLower(g.label),
-			Files:       ggufV2FilePaths(g.files),
-		})
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].Category != items[j].Category {

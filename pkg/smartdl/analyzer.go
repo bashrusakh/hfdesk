@@ -33,9 +33,9 @@ type AnalyzerOptions struct {
 	HTTPClient *http.Client
 
 	// AnalyzerVersion selects the analysis pipeline. 0 and 1 are the default
-	// Analyzer 1; 2 opts into the structural Analyzer 2 GGUF pipeline. It only
-	// changes GGUF model analysis; every other repository type keeps Analyzer
-	// 1's output.
+	// Analyzer 1; 2 opts into the structural Analyzer 2 GGUF pipeline (later
+	// values are reserved and behave like 2). It only changes GGUF model
+	// analysis; every other repository type keeps Analyzer 1's output.
 	AnalyzerVersion int
 }
 
