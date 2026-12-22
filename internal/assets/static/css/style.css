@@ -5934,6 +5934,55 @@ button.quant-dl-btn:hover {
   cursor: default;
 }
 
+.quant-dl-btn-update {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--color-warning);
+}
+
+button.quant-dl-btn-update:hover {
+  background: var(--color-warning);
+  color: #111;
+  border-color: var(--color-warning);
+}
+
+.quant-dl-btn-unverified {
+  background: rgba(160, 160, 176, 0.10);
+  border: 1px dashed rgba(160, 160, 176, 0.40);
+  color: var(--color-text-secondary);
+}
+
+button.quant-dl-btn-unverified:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-text);
+  border-color: var(--color-text-secondary);
+}
+
+/* File-tree chips are non-interactive spans; only the buttons are clickable. */
+span.quant-dl-btn-update,
+span.quant-dl-btn-unverified {
+  cursor: default;
+}
+
+.quant-dl-btn-labeled {
+  width: auto;
+  padding: 0 8px;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .quant-dl-btn-labeled {
+    width: 26px;
+    padding: 0;
+  }
+
+  .quant-dl-btn-labeled .btn-label {
+    display: none;
+  }
+}
+
 .quant-spinner {
   width: 12px;
   height: 12px;
