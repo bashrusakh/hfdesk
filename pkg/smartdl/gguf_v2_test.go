@@ -505,6 +505,62 @@ func TestGGUFV2AnchorlessFallbackNeedsDescriptorShape(t *testing.T) {
 	}
 }
 
+// TestGGUFV2AnchorlessNumericSuffixKeepsDescriptor pins the anchorless run
+// rule: a trailing number extends a descriptor run (ZZ9_0) instead of erasing
+// it, while a number-only tail (2024), a parameter count (8B) and a model
+// qualifier (Instruct) stay identity.
+func TestGGUFV2AnchorlessNumericSuffixKeepsDescriptor(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"model-ZZ9_0.gguf", "ZZ9_0"},
+		{"model-ZZ9_XL.gguf", "ZZ9_XL"},
+		{"model-ZZ9_0_4.gguf", "ZZ9_0_4"},
+		{"model-ZZ9-v0.gguf", "ZZ9_V0"},
+		{"model-2024.gguf", "Unknown"},
+		{"Llama-3.1-8B.gguf", "Unknown"},
+		{"Meta-Llama-3.1-8B-Instruct.gguf", "Unknown"},
+		{"Mixtral-8x7B-v0.1.gguf", "Unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := analyzeGGUFV2([]FileInfo{{Name: tc.name, Path: tc.name, Size: 1}})
+			if info == nil || len(info.Quantizations) != 1 {
+				t.Fatalf("analyzeGGUFV2(%q) = %+v, want one row", tc.name, info)
+			}
+			if got := info.Quantizations[0].Name; got != tc.want {
+				t.Fatalf("label = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGGUFV2PartSuffixKeepsDeclaredTotal pins that a "partN-of-M" suffix keeps
+// its declared total in the shard key: a two-shard set and a three-shard set
+// in one directory stay two rows instead of merging into one five-file row.
+func TestGGUFV2PartSuffixKeepsDeclaredTotal(t *testing.T) {
+	var files []FileInfo
+	for _, total := range []int{2, 3} {
+		for i := 1; i <= total; i++ {
+			name := fmt.Sprintf("model-Q4_K_M-part%d-of-%d.gguf", i, total)
+			files = append(files, FileInfo{Name: name, Path: name, Size: 100})
+		}
+	}
+	info := analyzeGGUFV2(files)
+	if info == nil || len(info.Quantizations) != 2 {
+		t.Fatalf("got %+v, want one row per declared total", info)
+	}
+	totals := map[int]bool{}
+	for _, q := range info.Quantizations {
+		totals[q.Parts] = true
+		for _, path := range q.Files {
+			if !strings.HasSuffix(path, fmt.Sprintf("-of-%d.gguf", q.Parts)) {
+				t.Errorf("row with %d parts holds shard %q", q.Parts, path)
+			}
+		}
+	}
+	if !totals[2] || !totals[3] {
+		t.Fatalf("rows = %+v, want separate 2-shard and 3-shard sets", info.Quantizations)
+	}
+}
+
 // TestGGUFV2ArtifactSignaturePartitions covers the full artifact-signature
 // partition: a single-file form and a split form of one quant stay separate,
 // SHA256 separates equal name+size files with different content, and equal

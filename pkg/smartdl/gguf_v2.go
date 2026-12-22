@@ -253,6 +253,14 @@ func ggufV2FallbackSegment(seg string) bool {
 	return s != ""
 }
 
+// ggufV2VersionSegment reports whether seg is a version marker: a "v" followed
+// only by digits (v0, V2). A version qualifies model identity, never a weight
+// encoding.
+func ggufV2VersionSegment(seg string) bool {
+	s := strings.ToUpper(seg)
+	return len(s) > 1 && s[0] == 'V' && allDigits([]byte(s[1:]))
+}
+
 // ggufV2QuantChain locates the quant-descriptor chain inside segs. It returns
 // the half-open segment range and whether a strong quant family anchored it.
 // Without an anchor it falls back to the trailing descriptor-shaped run so a
@@ -273,17 +281,17 @@ func ggufV2QuantChain(segs []string) (start, end int, strong bool) {
 		for end > 0 && ggufV2RoleSegment(segs[end-1]) {
 			end--
 		}
-		if end == 0 {
+		// A trailing number is a chain suffix, not a descriptor on its own: it
+		// extends the run only when a descriptor stands to its left (ZZ9_0),
+		// so a number-only tail (model-2024) stays identity.
+		head := end
+		for head > 0 && allDigits([]byte(segs[head-1])) {
+			head--
+		}
+		if head == 0 || !ggufV2FallbackSegment(segs[head-1]) {
 			return 0, 0, false
 		}
-		// The fallback tail must be descriptor-shaped: a parameter count, pure
-		// number, role word or model qualifier is identity, and an anchorless
-		// fallback has nothing to bound it from the left ("Llama-3.1-8B",
-		// "Mixtral-8x7B-v0.1", "model-2024" and "...-Instruct" stay Unknown).
-		if !ggufV2FallbackSegment(segs[end-1]) {
-			return 0, 0, false
-		}
-		start = end - 1
+		start = head - 1
 		for start > 0 {
 			prev := segs[start-1]
 			s := strings.ToUpper(prev)
@@ -296,7 +304,20 @@ func ggufV2QuantChain(segs []string) (start, end int, strong bool) {
 			}
 			break
 		}
-		return start, end, false
+		// The whole run must carry a distinguishing segment. A parameter
+		// count, model qualifier, version marker, generic stem or bare number
+		// is identity, so "Llama-3.1-8B", "Mixtral-8x7B-v0.1", "model-2024"
+		// and "...-Instruct" stay Unknown.
+		for _, seg := range segs[start:end] {
+			s := strings.ToUpper(seg)
+			if allDigits([]byte(s)) || ggufV2VersionSegment(s) || ggufV2GenericStem(s) {
+				continue
+			}
+			if ggufV2FallbackSegment(seg) {
+				return start, end, false
+			}
+		}
+		return 0, 0, false
 	}
 	start, end = anchor, anchor+1
 	for end < len(segs) && ggufV2RightChainSegment(segs[end]) {
@@ -470,11 +491,12 @@ func ggufV2FilePaths(files []FileInfo) []string {
 
 // ggufV2ShardKey describes how one file belongs to an artifact: the stem with
 // every recognized shard suffix removed, whether the file is a split shard, and
-// the shard total declared by an N-of-M suffix. The stem keeps the original
-// spelling (separators, case), so same-directory files that normalize to one
-// quant label but are different artifacts never share a candidate. The suffix
-// grammar is applied after removing the extension, so non-GGUF shards such as
-// model-00001-of-00002.safetensors group like GGUF ones.
+// the shard total declared by an N-of-M or partN-of-M suffix. The stem keeps
+// the original spelling (separators, case), so same-directory files that
+// normalize to one quant label but are different artifacts never share a
+// candidate. The suffix grammar is applied after removing the extension, so
+// non-GGUF shards such as model-00001-of-00002.safetensors group like GGUF
+// ones.
 func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 	base := filepath.Base(name)
 	stem = strings.TrimSuffix(base, filepath.Ext(base))
@@ -491,10 +513,22 @@ func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 			break
 		}
 	}
-	if shard, ok := ParseGGUFSplitShard(strings.TrimSuffix(base, filepath.Ext(base))); ok {
+	trimmed := strings.TrimSuffix(base, filepath.Ext(base))
+	if shard, ok := ParseGGUFSplitShard(trimmed); ok {
 		return stem, true, shard.Total
 	}
-	return stem, ggufV2PartSuffixPattern.MatchString(strings.TrimSuffix(base, filepath.Ext(base))), 0
+	if m := ggufV2PartSuffixPattern.FindStringSubmatch(trimmed); m != nil {
+		// The declared total of a "partN-of-M" suffix keeps distinct shard
+		// sets apart; a plain "partN" declares none and stays 0.
+		total := 0
+		if m[2] != "" {
+			if n, err := strconv.Atoi(m[2]); err == nil {
+				total = n
+			}
+		}
+		return stem, true, total
+	}
+	return stem, false, 0
 }
 
 // ggufV2MirrorPartitions splits one structural group into artifact rows. Files
