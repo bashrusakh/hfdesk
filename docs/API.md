@@ -576,10 +576,11 @@ legacy fallback. Files from different snapshots are not combined.
 
 HFDesk uses the installed blob identity or a recorded local LFS version.
 This identifies the downloaded version without reading the weights again.
-It does not verify local integrity. A missing digest leaves a same-size LFS
-file available for manual re-download. A changed digest or known size makes
-the complete artifact eligible for Update. A missing shard takes precedence
-and keeps Download available. Whole EXL variants compare branch commits.
+It does not verify local integrity. A changed digest or known size makes
+the complete artifact eligible for Update; when only the local digest is
+missing, a matching Hub size counts as current instead. A missing shard
+takes precedence and keeps Download available. Whole EXL variants compare
+branch commits.
 
 ### Cache staging
 

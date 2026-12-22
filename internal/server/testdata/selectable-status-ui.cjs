@@ -508,9 +508,29 @@ scenario('updates compare all shards and reuse the exact artifact request', asyn
   reset({ cacheFiles });
   assertDone((await reconcile([item], { files })).html, '', 'updated shard');
   delete cacheFiles[1].sha256;
-  match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy remains downloadable');
+  assertDone((await reconcile([item], { files })).html, '', 'legacy copy with equal size');
   files[1].size++;
   match((await reconcile([item], { files })).html, /Update this artifact/, 'size differs');
+});
+
+// #295: a legacy copy has no recorded digest, so the Hub size is the only
+// evidence left. Equal size stays current, a different size is an update and
+// an uncomparable size stays unknown.
+scenario('legacy copy without digest falls back to the Hub size', async () => {
+  const item = artifactItem(FILES);
+  const digest = 'a'.repeat(64);
+  const files = FILES.map(path => ({ path, size: 100, sha256: digest, is_lfs: true }));
+  const cacheFiles = FILES.map(name => ({ name, size: 100 }));
+  reset({ cacheFiles });
+  assertDone((await reconcile([item], { files })).html, '', 'legacy copy with equal size');
+  cacheFiles[1].size = 99;
+  match((await reconcile([item], { files })).html, /Update this artifact/, 'legacy copy with a different size');
+  cacheFiles[1].size = 100;
+  files[0].size = 0;
+  match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy without a Hub size');
+  files[0].size = 100;
+  cacheFiles[1].size = '100';
+  match((await reconcile([item], { files })).html, /version unknown/, 'legacy copy with a non-numeric size');
 });
 
 scenario('branch update compares the matching branch, not main or a same-named tag', async () => {
