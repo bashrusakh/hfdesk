@@ -11,6 +11,10 @@
 - [1.3.1](1.3.1.md)
 - [1.3.0](1.3.0.md)
 
+## 1.3.x pre-release history
+
+- [1.3.3-beta.3](1.3.3-beta.3.md)
+
 ## 1.3.0 pre-release history
 
 - [1.3.0-beta.10](1.3.0-beta.10.md)
