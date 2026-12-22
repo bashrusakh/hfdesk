@@ -14,7 +14,7 @@
 
   --color-text: #c8c8d0;
   --color-text-secondary: #a0a0b0;
-  --color-text-muted: #6a6a7a;
+  --color-text-muted: #9292a2;
   --color-text-like: #c9a0a0;
 
   --color-primary: #6366f1;
@@ -3193,6 +3193,13 @@ a {
   overflow: visible;
 }
 
+/* Keep the Settings page actions beside the title block at the start edge
+   instead of pushing them to the far end of the header. */
+#page-settings .page-header {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
 .settings-card .card-header {
   padding: 12px 16px;
 }
@@ -3274,6 +3281,27 @@ a {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
+}
+
+/* Inline label + field pair: keeps a setting readable on one line at the
+   normal row height instead of relying on placeholder-only labeling. */
+.inline-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inline-field > .inline-field-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.inline-field > input,
+.inline-field > .input-with-toggle {
+  flex: 1;
+  min-width: 0;
 }
 
 .settings-card input:not([type="checkbox"]),
@@ -3897,7 +3925,7 @@ a {
 
   #page-settings .page-actions {
     width: 100%;
-    justify-content: flex-end;
+    justify-content: flex-start;
   }
 
   .settings-row {
