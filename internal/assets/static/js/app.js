@@ -127,32 +127,28 @@
     return searchPipelineTags.get(analysis?.repo) || '';
   }
 
-  // routeKeyForAnalysis derives the internal route key from an existing
-  // /api/analyze result. Returns '' when no route applies; selectors can also
-  // resolve through a configured parent on the server. The Hub pipeline tag
-  // refines only the ambiguous mappings: it is consulted for `transformers`
-  // (before the task-based feature-extraction mapping) and for unmapped types,
-  // while gguf, diffusers, audio, gptq and awq keep their structural mapping.
+  // Audio and Diffusers identify a destination directly. For weight formats
+  // such as GGUF, prefer the Hub task before falling back to an LLM folder.
   function routeKeyForAnalysis(analysis) {
     if (!analysis || analysis.is_dataset) return '';
+    if (analysis.type === 'audio') return 'audio';
+    if (analysis.type === 'diffusers') return 'diffusion';
+
     const pipelineKey = pipelineRouteKey(searchPipelineTag(analysis));
+    if (pipelineKey) return pipelineKey;
+
     switch (analysis.type) {
       case 'gguf':
         return 'llm/gguf';
       case 'transformers':
-        if (pipelineKey) return pipelineKey;
         return analysis.transformers?.task === 'feature-extraction'
           ? 'embedding'
           : 'llm/safetensors';
       case 'gptq':
       case 'awq':
         return 'llm/safetensors';
-      case 'diffusers':
-        return 'diffusion';
-      case 'audio':
-        return 'audio';
       default:
-        return pipelineKey;
+        return '';
     }
   }
 
