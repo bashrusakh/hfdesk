@@ -63,6 +63,33 @@
   const $$ = (sel) => document.querySelectorAll(sel);
   const isFilePreview = () => window.location.protocol === 'file:';
 
+  // setToggleGroup keeps the visual and announced pressed state of one
+  // mutually exclusive toggle group identical.
+  function setToggleGroup(buttons, active) {
+    buttons.forEach(b => {
+      const on = b === active;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
+  // Clickable rows and cards stay in their layout containers (a card or a
+  // table row is not a native button), so they carry role="button" and need
+  // the button keyboard contract themselves: Enter and Space activate the
+  // focused row, and a key owned by a nested control or a modifier shortcut
+  // is left alone.
+  function bindRowActivation(container, selector) {
+    if (!container) return;
+    container.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
+      const row = event.target?.closest?.(selector);
+      if (!row || row !== event.target) return;
+      event.preventDefault();
+      row.click();
+    });
+  }
+
   // =========================================
   // Download route labels
   // =========================================
@@ -221,9 +248,17 @@
   }
 
   function navigateTo(page) {
-    // Update nav
-    $$('.nav-item').forEach(n => n.classList.remove('active'));
-    $(`.nav-item[data-page="${page}"]`)?.classList.add('active');
+    // Update nav. aria-current names the active destination for assistive
+    // technology; the class alone is visual.
+    $$('.nav-item').forEach(n => {
+      n.classList.remove('active');
+      n.removeAttribute('aria-current');
+    });
+    const currentNav = $(`.nav-item[data-page="${page}"]`);
+    if (currentNav) {
+      currentNav.classList.add('active');
+      currentNav.setAttribute('aria-current', 'page');
+    }
 
     // Update page
     $$('.page').forEach(p => p.classList.remove('active'));
@@ -1891,15 +1926,13 @@ async function loadRepositoryDetails(entry) {
 
   // A new navigation supersedes any picker from the previous one. Dismiss it
   // without invoking its cancel hook: the old pending stop must not be rendered
-  // or rolled back while the new transition is taking over.
+  // or rolled back while the new transition is taking over. The shared close
+  // owner still runs so focus returns from the dismissed dialog.
   function dismissRevisionPickerForNavigation() {
     if (revisionPickerRequestId === null) return;
-    revisionPickerRequestId = null;
-    revisionPickerRepo = null;
     revisionPickerNavigationMode = 'replace';
     revisionPickerCancelHandler = null;
-    const backdrop = $('#modalBackdrop');
-    if (backdrop?.classList.contains('active')) backdrop.classList.remove('active');
+    hideModal();
   }
 
   // Show revision picker when multiple refs exist. Initial navigation shows the
@@ -1965,7 +1998,7 @@ async function loadRepositoryDetails(entry) {
       </p>
       ${branchesHtml}
       ${tagsHtml}
-      <div class="form-actions" style="margin-top: 20px;">
+      <div class="form-actions">
         <button class="btn btn-ghost" ${revisionAttrs('main')} onclick="selectRevision(this.dataset.revision, this.dataset.dataset === 'true', this.dataset.repo)">Use default (main)</button>
       </div>
     `);
@@ -3606,7 +3639,7 @@ async function loadRepositoryDetails(entry) {
     const status = job.status || 'queued';
     if (status === 'running') {
       return `
-          <button class="btn btn-sm btn-warning" onclick="pauseJob('${id}')">Pause</button>
+          <button class="btn btn-sm btn-secondary" onclick="pauseJob('${id}')">Pause</button>
           <button class="btn btn-sm btn-danger" onclick="cancelJob('${id}')">Cancel</button>
       `;
     }
@@ -4292,7 +4325,7 @@ async function loadRepositoryDetails(entry) {
     const quantSubtitle = renderCacheQuantSubtitle(repo);
 
     return `
-      <div class="cache-card" onclick="showCacheDetails('${escapeHtml(repo.repo)}', '${escapeHtml(repo.type)}')">
+      <div class="cache-card" role="button" tabindex="0" aria-label="View details for ${escapeHtmlAttribute(repo.repo)}" onclick="showCacheDetails('${escapeHtml(repo.repo)}', '${escapeHtml(repo.type)}')">
         <div class="cache-card-header">
           <span class="cache-card-type cache-type-${repo.type}">
             ${typeIcon}
@@ -4366,7 +4399,7 @@ async function loadRepositoryDetails(entry) {
     const quantSubtitle = renderCacheQuantSubtitle(repo);
 
     return `
-      <div class="cache-table-row" onclick="showCacheDetails('${escapeHtml(repo.repo)}', '${escapeHtml(repo.type)}')">
+      <div class="cache-table-row" role="button" tabindex="0" aria-label="View details for ${escapeHtmlAttribute(repo.repo)}" onclick="showCacheDetails('${escapeHtml(repo.repo)}', '${escapeHtml(repo.type)}')">
         <div class="cache-col-type">
           <span class="cache-type-badge cache-type-${repo.type}">
             ${typeIcon}
@@ -4384,11 +4417,11 @@ async function loadRepositoryDetails(entry) {
         <div class="cache-col-files">${repo.fileCount}</div>
         <div class="cache-col-date">${escapeHtml(repo.downloaded || '-')}</div>
         <div class="cache-col-actions">
-          <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation(); showCacheDetails('${escapeHtml(repo.repo)}', '${escapeHtml(repo.type)}')" title="View details">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+          <span class="btn btn-ghost btn-sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true" focusable="false">
               <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
             </svg>
-          </button>
+          </span>
         </div>
       </div>
     `;
@@ -4748,42 +4781,15 @@ async function loadRepositoryDetails(entry) {
     $('#cacheContentsHeading')?.focus?.();
   }
 
-  function renderCacheSelection(selection, selectedLocationID, context, outcomeHTML = '', options = {}) {
+  // The rendered selection owns its listeners. Any flow that reinserts
+  // captured markup must rebind through this same owner, otherwise the
+  // restored location select and per-group Delete buttons are inert.
+  function bindCacheSelectionControls(section, context, selection, selectedLocationID, outcomeHTML) {
+    if (!section) return;
     const { repo } = context;
     const locations = selection.locations || [];
     const location = locations.find(item => item.id === selectedLocationID);
     const groups = location?.groups || [];
-    const hasGroups = Boolean(location && groups.length);
-    const removedLocation = options.deleteSucceeded && !location;
-    const groupRows = groups.length
-      ? groups.map((group, index) => cacheSelectionGroupRowHTML(group, index, repo, location)).join('')
-      : '';
-    const snapshotFiles = Array.isArray(context.snapshotFiles) ? context.snapshotFiles : [];
-    const otherFiles = snapshotFiles.filter(file => !/\.gguf$/i.test(file?.name || ''));
-    const otherFilesHtml = !hasGroups || !otherFiles.length ? '' : `<details class="cache-selection-other"><summary>Other files (${otherFiles.length})</summary><p class="cache-selection-readonly">Config, tokenizer, and other non-GGUF files from the opening snapshot.</p><ul>${otherFiles.map(file => `<li>${file.isLfs ? '<span class="lfs-badge">LFS</span> ' : ''}<code>${escapeHtml(file.name)}</code>${file.sizeHuman ? ` <span>${escapeHtml(file.sizeHuman)}</span>` : ''}</li>`).join('')}</ul></details>`;
-    const bodyHTML = `${outcomeHTML}
-      ${location?.warning ? `<p class="cache-selection-warning">${escapeHtml(location.warning)}</p>` : ''}
-      ${selectedLocationID && !location && !removedLocation ? '<p class="cache-selection-warning">The previously selected location is no longer available. Showing the copy this view was opened for; no other location was selected automatically.</p>' : ''}
-      ${!locations.length ? `<p class="cache-selection-readonly">${removedLocation ? 'No GGUF groups remain.' : 'No selectable model locations are available.'}</p>` : ''}
-      ${location ? `<div class="cache-selection-groups">${groupRows || '<p class="cache-selection-readonly">No GGUF groups were found in this location.</p>'}</div>` : ''}
-      ${hasGroups ? otherFilesHtml : ''}
-      ${location ? '' : `${cacheAllFilesHeadingHTML(context)}${context.filesHTML || ''}`}`;
-    const host = $('#modalBody');
-    if (!host || !cacheDetailsContextIsCurrent(context)) return;
-    let section = $('#cacheSelectionSection');
-    if (!section) {
-      const cacheDetailHost = host.querySelector('.cache-detail-modal') || host;
-      const cacheDetailAnchor = cacheDetailHost.querySelector?.('.cache-detail-header');
-      if (cacheDetailAnchor) cacheDetailAnchor.insertAdjacentHTML('afterend', '<section id="cacheSelectionSection" class="cache-detail-section" role="status" aria-live="polite" aria-busy="false"></section>');
-      else cacheDetailHost.insertAdjacentHTML('afterbegin', '<section id="cacheSelectionSection" class="cache-detail-section" role="status" aria-live="polite" aria-busy="false"></section>');
-      section = $('#cacheSelectionSection');
-      if (!section) return;
-    }
-    section.setAttribute('aria-busy', 'false');
-    section.innerHTML = cacheContentsSectionHTML(context, location, bodyHTML, false, { locations, selectedLocationID });
-    updateCacheDangerHost(context, location, removedLocation && locations.length > 0);
-    context.selection = selection;
-    context.selectedLocationID = selectedLocationID;
     section.querySelectorAll('.cache-selection-delete').forEach(button => button.addEventListener('click', () => {
       const group = groups[Number(button.dataset.deleteGroupIndex)];
       if (!group || !location || location.canDelete !== true || group.canDelete !== true || !cacheDetailsContextIsCurrent(context)) return;
@@ -4844,6 +4850,46 @@ async function loadRepositoryDetails(entry) {
         }
       }
     });
+  }
+
+  function renderCacheSelection(selection, selectedLocationID, context, outcomeHTML = '', options = {}) {
+    const { repo } = context;
+    const locations = selection.locations || [];
+    const location = locations.find(item => item.id === selectedLocationID);
+    const groups = location?.groups || [];
+    const hasGroups = Boolean(location && groups.length);
+    const removedLocation = options.deleteSucceeded && !location;
+    const groupRows = groups.length
+      ? groups.map((group, index) => cacheSelectionGroupRowHTML(group, index, repo, location)).join('')
+      : '';
+    const snapshotFiles = Array.isArray(context.snapshotFiles) ? context.snapshotFiles : [];
+    const otherFiles = snapshotFiles.filter(file => !/\.gguf$/i.test(file?.name || ''));
+    const otherFilesHtml = !hasGroups || !otherFiles.length ? '' : `<details class="cache-selection-other"><summary>Other files (${otherFiles.length})</summary><p class="cache-selection-readonly">Config, tokenizer, and other non-GGUF files from the opening snapshot.</p><ul>${otherFiles.map(file => `<li>${file.isLfs ? '<span class="lfs-badge">LFS</span> ' : ''}<code>${escapeHtml(file.name)}</code>${file.sizeHuman ? ` <span>${escapeHtml(file.sizeHuman)}</span>` : ''}</li>`).join('')}</ul></details>`;
+    const bodyHTML = `${outcomeHTML}
+      ${location?.warning ? `<p class="cache-selection-warning">${escapeHtml(location.warning)}</p>` : ''}
+      ${selectedLocationID && !location && !removedLocation ? '<p class="cache-selection-warning">The previously selected location is no longer available. Showing the copy this view was opened for; no other location was selected automatically.</p>' : ''}
+      ${!locations.length ? `<p class="cache-selection-readonly">${removedLocation ? 'No GGUF groups remain.' : 'No selectable model locations are available.'}</p>` : ''}
+      ${location ? `<div class="cache-selection-groups">${groupRows || '<p class="cache-selection-readonly">No GGUF groups were found in this location.</p>'}</div>` : ''}
+      ${hasGroups ? otherFilesHtml : ''}
+      ${location ? '' : `${cacheAllFilesHeadingHTML(context)}${context.filesHTML || ''}`}`;
+    const host = $('#modalBody');
+    if (!host || !cacheDetailsContextIsCurrent(context)) return;
+    let section = $('#cacheSelectionSection');
+    if (!section) {
+      const cacheDetailHost = host.querySelector('.cache-detail-modal') || host;
+      const cacheDetailAnchor = cacheDetailHost.querySelector?.('.cache-detail-header');
+      if (cacheDetailAnchor) cacheDetailAnchor.insertAdjacentHTML('afterend', '<section id="cacheSelectionSection" class="cache-detail-section" role="status" aria-live="polite" aria-busy="false"></section>');
+      else cacheDetailHost.insertAdjacentHTML('afterbegin', '<section id="cacheSelectionSection" class="cache-detail-section" role="status" aria-live="polite" aria-busy="false"></section>');
+      section = $('#cacheSelectionSection');
+      if (!section) return;
+    }
+    section.setAttribute('aria-busy', 'false');
+    section.innerHTML = cacheContentsSectionHTML(context, location, bodyHTML, false, { locations, selectedLocationID });
+    updateCacheDangerHost(context, location, removedLocation && locations.length > 0);
+    context.selection = selection;
+    context.selectedLocationID = selectedLocationID;
+    context.selectionOutcomeHTML = outcomeHTML;
+    bindCacheSelectionControls(section, context, selection, selectedLocationID, outcomeHTML);
     if (Number.isFinite(options.restoreScrollTop)) {
       const scroll = $('#cacheContentsScroll');
       if (scroll) scroll.scrollTop = options.restoreScrollTop;
@@ -5132,7 +5178,7 @@ async function loadRepositoryDetails(entry) {
               <ul>${result.errors.map(e => `<li>${escapeHtml(e)}</li>`).join('')}</ul>
             </div>
           ` : ''}
-          <div class="form-actions" style="margin-top: 20px;">
+          <div class="form-actions">
             <button class="btn btn-primary" onclick="hideModal()">Done</button>
           </div>
         </div>
@@ -5166,11 +5212,18 @@ async function loadRepositoryDetails(entry) {
       ? detailsBody.innerHTML
       : '';
     const restoreScrollTop = Number($('#cacheContentsScroll')?.scrollTop) || 0;
+    const detailsContext = activeCacheDetailsContext;
     cacheDeleteReturnToDetails = detailsHTML
       ? () => {
         showModal('Repository Details', detailsHTML);
         const scroll = $('#cacheContentsScroll');
         if (scroll) scroll.scrollTop = restoreScrollTop;
+        // Captured markup carries no listeners. Rebind through the owner the
+        // rendered selection uses, so the restored location select and
+        // per-group Delete buttons stay live.
+        if (detailsContext?.selection) {
+          bindCacheSelectionControls($('#cacheSelectionSection'), detailsContext, detailsContext.selection, detailsContext.selectedLocationID || '', detailsContext.selectionOutcomeHTML || '');
+        }
       }
       : null;
     const wholeFolder = source === 'Local' || source === 'Friendly view';
@@ -5195,7 +5248,7 @@ async function loadRepositoryDetails(entry) {
         </div>
         <p class="delete-message">${message}</p>
         <p class="delete-note">${note}</p>
-        <div class="form-actions" style="margin-top: 20px;">
+        <div class="form-actions">
           <button class="btn btn-ghost" onclick="cancelCacheDelete()">Cancel</button>
           <button class="btn btn-danger" onclick="${confirmTarget}">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
@@ -5266,8 +5319,7 @@ async function loadRepositoryDetails(entry) {
     // Filter buttons
     $$('.cache-filters .filter-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        $$('.cache-filters .filter-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        setToggleGroup($$('.cache-filters .filter-btn'), btn);
         cacheFilter = btn.dataset.filter;
         renderCacheList();
       });
@@ -5285,12 +5337,14 @@ async function loadRepositoryDetails(entry) {
     // View toggle
     $$('.cache-view-toggle .view-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        $$('.cache-view-toggle .view-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        setToggleGroup($$('.cache-view-toggle .view-btn'), btn);
         cacheView = btn.dataset.view;
         renderCacheList();
       });
     });
+
+    // Cards and table rows open details; keep them keyboard-operable.
+    bindRowActivation($('#cacheList'), '.cache-card, .cache-table-row');
   }
 
   // =========================================
@@ -5332,7 +5386,9 @@ async function loadRepositoryDetails(entry) {
     const v = raw === '' ? 0 : parseFloat(raw);
     $$(presetsSel + ' .speed-btn').forEach(b => {
       const pv = parseFloat(b.dataset.mbit);
-      b.classList.toggle('active', !isNaN(v) && pv === v);
+      const on = !isNaN(v) && pv === v;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   }
 
@@ -5472,6 +5528,10 @@ async function loadRepositoryDetails(entry) {
   let settingsProxyBaseline = { url: '', username: '', noProxy: '', noEnvProxy: false };
   let settingsProxyReset = false;
   let settingsProxyRevision = null;
+  // One settings POST at a time: the button is disabled while the request is
+  // pending and the handler refuses re-entry, so a double click cannot submit
+  // the same form twice.
+  let settingsSaveInFlight = false;
 
   function setSettingsTokenDisplay(value) {
     settingsTokenBaseline = value || '';
@@ -5788,6 +5848,7 @@ async function loadRepositoryDetails(entry) {
   }
 
   async function saveSettings() {
+    if (settingsSaveInFlight) return;
     // Never submit defaults from an uninitialized form, whether its first
     // request is still in flight or has failed.
     if (!state.settingsLoaded || state.settingsLoadFailed) {
@@ -5926,6 +5987,9 @@ async function loadRepositoryDetails(entry) {
       body.proxyRevision = settingsProxyRevision;
     }
 
+    const saveBtn = $('#saveSettingsBtn');
+    settingsSaveInFlight = true;
+    if (saveBtn) saveBtn.disabled = true;
     try {
       const result = await api('POST', '/settings', body);
       showToast(result.message || 'Settings saved', 'success');
@@ -5950,6 +6014,9 @@ async function loadRepositoryDetails(entry) {
       }
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'error');
+    } finally {
+      settingsSaveInFlight = false;
+      if (saveBtn) saveBtn.disabled = false;
     }
   }
 
@@ -6031,6 +6098,19 @@ async function loadRepositoryDetails(entry) {
   let mirrorData = { targets: [], localStats: null, diffResults: null };
   let diffFilter = 'all';
   let diffSearch = '';
+  // Push, Pull and Compare act on the same cache pair. The server serializes
+  // overlapping cache mutations, but Push reserves the target root and Pull the
+  // local root, and Compare is a read-only scan, so the client keeps the whole
+  // action group single-flight.
+  let mirrorActionBusy = false;
+
+  function setMirrorActionsBusy(busy) {
+    mirrorActionBusy = busy;
+    ['#mirrorPushBtn', '#mirrorPullBtn', '#mirrorDiffBtn'].forEach(selector => {
+      const btn = $(selector);
+      if (btn) btn.disabled = busy;
+    });
+  }
 
   function initMirrorPage() {
     $('#addTargetBtn')?.addEventListener('click', showAddTargetModal);
@@ -6042,8 +6122,7 @@ async function loadRepositoryDetails(entry) {
     // Diff filter buttons
     $$('[data-diff-filter]').forEach(btn => {
       btn.addEventListener('click', () => {
-        $$('[data-diff-filter]').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+        setToggleGroup($$('[data-diff-filter]'), btn);
         diffFilter = btn.dataset.diffFilter;
         renderDiffResults(mirrorData.diffResults);
       });
@@ -6054,6 +6133,9 @@ async function loadRepositoryDetails(entry) {
       diffSearch = e.target.value.toLowerCase();
       renderDiffResults(mirrorData.diffResults);
     });
+
+    // Add-target cards are clickable containers, not native buttons.
+    bindRowActivation($('#targetsList'), '.target-card-add');
   }
 
   async function loadMirrorTargets() {
@@ -6143,7 +6225,7 @@ async function loadRepositoryDetails(entry) {
     if (!targets || targets.length === 0) {
       // Empty state as a card
       html = `
-        <div class="target-card target-card-add" onclick="showAddTargetModal()">
+        <div class="target-card target-card-add" role="button" tabindex="0" onclick="showAddTargetModal()">
           <div class="target-card-add-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -6210,7 +6292,7 @@ async function loadRepositoryDetails(entry) {
 
       // Add the "Add Target" card at the end
       html += `
-        <div class="target-card target-card-add" onclick="showAddTargetModal()">
+        <div class="target-card target-card-add" role="button" tabindex="0" onclick="showAddTargetModal()">
           <div class="target-card-add-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -6329,6 +6411,7 @@ async function loadRepositoryDetails(entry) {
   };
 
   async function runMirrorDiff() {
+    if (mirrorActionBusy) return;
     const target = $('#syncTarget')?.value;
     if (!target) {
       showToast('Please select a target', 'error');
@@ -6338,8 +6421,8 @@ async function loadRepositoryDetails(entry) {
     const filter = $('#syncFilter')?.value?.trim() || '';
     const btn = $('#mirrorDiffBtn');
 
+    setMirrorActionsBusy(true);
     try {
-      btn.disabled = true;
       btn.innerHTML = '<span class="spinner-sm"></span> Comparing...';
 
       const result = await api('POST', '/mirror/diff', {
@@ -6350,8 +6433,7 @@ async function loadRepositoryDetails(entry) {
       // Reset filters before showing new results
       diffFilter = 'all';
       diffSearch = '';
-      $$('[data-diff-filter]').forEach(b => b.classList.remove('active'));
-      $('[data-diff-filter="all"]')?.classList.add('active');
+      setToggleGroup($$('[data-diff-filter]'), $('[data-diff-filter="all"]'));
       const searchInput = $('#diffSearch');
       if (searchInput) searchInput.value = '';
 
@@ -6362,7 +6444,6 @@ async function loadRepositoryDetails(entry) {
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'error');
     } finally {
-      btn.disabled = false;
       btn.innerHTML = `
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
           <circle cx="12" cy="12" r="10"/>
@@ -6371,6 +6452,7 @@ async function loadRepositoryDetails(entry) {
         </svg>
         Compare
       `;
+      setMirrorActionsBusy(false);
     }
   }
 
@@ -6487,11 +6569,11 @@ async function loadRepositoryDetails(entry) {
           <div class="diff-item-size">${d.sizeHuman || '-'}</div>
           <div class="diff-item-action">
             ${d.status === 'missing' ? `
-              <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();" title="Will be pushed">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
+              <span class="diff-item-push-status" role="img" aria-label="Will be pushed" title="Will be pushed">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true">
                   <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
                 </svg>
-              </button>
+              </span>
             ` : ''}
           </div>
         </div>
@@ -6500,6 +6582,7 @@ async function loadRepositoryDetails(entry) {
   }
 
   async function runMirrorSync(direction) {
+    if (mirrorActionBusy) return;
     const target = $('#syncTarget')?.value;
     if (!target) {
       showToast('Please select a target', 'error');
@@ -6518,9 +6601,10 @@ async function loadRepositoryDetails(entry) {
 
     const btn = direction === 'push' ? $('#mirrorPushBtn') : $('#mirrorPullBtn');
     const originalHtml = btn.innerHTML;
+    let refreshDiff = false;
 
+    setMirrorActionsBusy(true);
     try {
-      btn.disabled = true;
       btn.innerHTML = `<span class="spinner-sm"></span> ${direction === 'push' ? 'Pushing' : 'Pulling'}...`;
 
       const result = await api('POST', `/mirror/${direction}`, {
@@ -6531,20 +6615,21 @@ async function loadRepositoryDetails(entry) {
         deleteExtra,
         dryRun: false
       });
+      refreshDiff = true;
 
       if (result.success) {
         showToast(result.message, 'success');
       } else {
         showToast(result.message + (result.errors?.length ? ` (${result.errors.length} errors)` : ''), 'warning');
       }
-
-      // Refresh diff after sync
-      runMirrorDiff();
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'error');
     } finally {
-      btn.disabled = false;
       btn.innerHTML = originalHtml;
+      setMirrorActionsBusy(false);
+      // Refresh the comparison after a completed sync; the diff takes the
+      // action slot itself once this one has released it.
+      if (refreshDiff) runMirrorDiff();
     }
   }
 
@@ -6873,6 +6958,62 @@ async function loadRepositoryDetails(entry) {
     }
   }
 
+  // Dialog focus owner: opening records the control that had focus, moves
+  // focus inside, keeps Tab/Shift+Tab within the dialog, and closing returns
+  // focus to the opener (UIC-08, UI-14). Content updates never re-record it.
+  let modalOpener = null;
+
+  function modalFocusableElements() {
+    const modal = $('#modal');
+    if (!modal?.querySelectorAll) return [];
+    return Array.from(modal.querySelectorAll('a[href], button, input, select, textarea, summary, [tabindex]'))
+      .filter(el => !el.disabled
+        && el.tabIndex !== -1
+        && !el.hidden
+        && el.getAttribute?.('aria-hidden') !== 'true'
+        && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0));
+  }
+
+  function modalContains(element) {
+    const modal = $('#modal');
+    return Boolean(element && modal && typeof modal.contains === 'function' && modal.contains(element));
+  }
+
+  function focusModalDialog() {
+    if (modalContains(document.activeElement)) return;
+    const focusable = modalFocusableElements();
+    (focusable[0] || $('#modalClose') || $('#modal'))?.focus?.();
+  }
+
+  function restoreModalFocus() {
+    const opener = modalOpener;
+    modalOpener = null;
+    if (!opener) return;
+    const connected = typeof document.contains === 'function' ? document.contains(opener) : true;
+    if (connected) opener.focus?.();
+  }
+
+  // setModalBody owns dialog content and its action row: actions rendered in
+  // the body are relocated to the footer so they stay fixed while the body
+  // scrolls (UI-16). A submit button keeps its form association after the move.
+  function setModalBody(content) {
+    const body = $('#modalBody');
+    if (!body) return;
+    body.innerHTML = content;
+    const footer = $('#modalFooter');
+    if (!footer) return;
+    footer.innerHTML = '';
+    body.querySelectorAll('.form-actions').forEach(actions => {
+      const form = actions.closest('form');
+      if (form && form.id) {
+        actions.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(el => {
+          if (!el.hasAttribute('form')) el.setAttribute('form', form.id);
+        });
+      }
+      footer.appendChild(actions);
+    });
+  }
+
   function showModal(title, content) {
     // Opening any modal supersedes a revision picker. If an initial (pending)
     // picker is open, settle its pending navigation first with the same explicit
@@ -6886,14 +7027,22 @@ async function loadRepositoryDetails(entry) {
     revisionPickerCancelHandler = null;
     revisionPickerRequestId = null;
     revisionPickerRepo = null;
+    // Record the opener only on the closed-to-open transition: replacing the
+    // content of an open dialog must not overwrite the original owner.
+    const backdrop = $('#modalBackdrop');
+    if (backdrop && !backdrop.classList.contains?.('active')) {
+      const active = document.activeElement;
+      modalOpener = active && active !== document.body && typeof active.focus === 'function' ? active : null;
+    }
     $('#modalTitle').textContent = title;
-    $('#modalBody').innerHTML = content;
+    setModalBody(content);
     $('#modalBackdrop').classList.add('active');
     syncCacheDetailResize();
+    focusModalDialog();
   }
 
   function setModalContent(content) {
-    $('#modalBody').innerHTML = content;
+    setModalBody(content);
     syncCacheDetailResize();
   }
 
@@ -6904,8 +7053,11 @@ async function loadRepositoryDetails(entry) {
     revisionPickerRequestId = null;
     revisionPickerRepo = null;
     cacheDeleteReturnToDetails = null;
+    const backdrop = $('#modalBackdrop');
+    const wasOpen = backdrop?.classList.contains?.('active') === true;
     $('#modalBackdrop').classList.remove('active');
     resetCacheDetailModalSize();
+    if (wasOpen) restoreModalFocus();
     if (cancel) cancel();
   }
 
@@ -6935,13 +7087,32 @@ async function loadRepositoryDetails(entry) {
     });
     window.addEventListener?.('resize', handleCacheDetailViewportResize);
 
-    // ESC key to close modals
+    // Escape closes the dialog; Tab and Shift+Tab stay inside it (UI-14).
     document.addEventListener('keydown', (e) => {
+      const backdrop = $('#modalBackdrop');
+      if (!backdrop?.classList.contains?.('active')) return;
       if (e.key === 'Escape') {
-        const modal = $('#modalBackdrop');
-        if (modal?.classList.contains('active')) {
-          hideModal();
+        hideModal();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const focusable = modalFocusableElements();
+      if (!focusable.length) {
+        e.preventDefault();
+        ($('#modalClose') || $('#modal'))?.focus?.();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (!modalContains(active) || active === first) {
+          e.preventDefault();
+          last.focus?.();
         }
+      } else if (!modalContains(active) || active === last) {
+        e.preventDefault();
+        first.focus?.();
       }
     });
   }
@@ -6956,6 +7127,9 @@ async function loadRepositoryDetails(entry) {
 
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
+    // Outcomes are announced once, by the toast itself: errors assertively,
+    // information and success politely. The container stays a plain landmark.
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
     toast.innerHTML = `<span class="toast-message">${escapeHtml(message)}</span>`;
 
     container.appendChild(toast);
@@ -7615,6 +7789,9 @@ async function loadRepositoryDetails(entry) {
       if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
     });
     scroller?.addEventListener('scroll', updateScrollArrows);
+
+    // Model rows are clickable containers, not native buttons.
+    bindRowActivation($('#modelsResultList'), '.model-row');
   }
 
   async function loadModelsSearch() {
@@ -7715,7 +7892,7 @@ async function loadRepositoryDetails(entry) {
     const capabilityIcons = renderCapabilityIcons(caps.capabilities, caps.titles);
 
     return `
-      <div class="model-row" data-repo="${escapeHtmlAttribute(r.id)}" data-repo-type="${isDataset ? 'dataset' : 'model'}" onclick="modelsSelectRow(this, this.dataset.repo)">
+      <div class="model-row" role="button" tabindex="0" aria-label="Open ${escapeHtmlAttribute(r.id)}${isDataset ? ' dataset' : ''}" data-repo="${escapeHtmlAttribute(r.id)}" data-repo-type="${isDataset ? 'dataset' : 'model'}" onclick="modelsSelectRow(this, this.dataset.repo)">
         <div class="model-row-avatar">${escapeHtml((author || name).substring(0,2).toUpperCase())}</div>
         <div class="model-row-info">
           <div class="model-row-name">${escapeHtml(name)}</div>
@@ -7946,18 +8123,49 @@ async function loadRepositoryDetails(entry) {
   // =========================================
   // Sidebar resize
   // =========================================
+  const RESIZE_KEYBOARD_STEP = 16;
+  const RESIZE_KEYBOARD_STEP_LARGE = 64;
+
+  // A focusable separator exposes its current size as a value so the width is
+  // announced while arrow keys change it.
+  function syncResizeValue(handle, value) {
+    const rounded = Math.round(value);
+    handle.setAttribute('aria-valuenow', String(rounded));
+    handle.setAttribute('aria-valuetext', `${rounded} pixels`);
+  }
+
   function initSidebarResize() {
     const handle  = $('#sidebarResizeHandle');
     const sidebar = handle?.closest('aside');
     if (!handle || !sidebar) return;
 
+    const minWidth = 160;
+    const maxWidth = 600;
+    const clampWidth = (width) => Math.max(minWidth, Math.min(maxWidth, width));
+
     // Restore saved width
-    const saved = localStorage.getItem('sidebarWidth');
-    if (saved) sidebar.style.width = saved + 'px';
+    const saved = parseInt(localStorage.getItem('sidebarWidth') || '', 10);
+    if (Number.isFinite(saved) && saved > 0) sidebar.style.width = clampWidth(saved) + 'px';
+
+    handle.setAttribute('aria-valuemin', String(minWidth));
+    handle.setAttribute('aria-valuemax', String(maxWidth));
+    syncResizeValue(handle, sidebar.getBoundingClientRect().width);
+
+    const applyWidth = (width) => {
+      const clamped = clampWidth(width);
+      sidebar.style.width = clamped + 'px';
+      return clamped;
+    };
+    const persistWidth = () => {
+      const width = Math.round(sidebar.getBoundingClientRect().width);
+      localStorage.setItem('sidebarWidth', width);
+      syncResizeValue(handle, width);
+    };
 
     let startX, startW;
 
-    handle.addEventListener('mousedown', (e) => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       startX = e.clientX;
       startW = sidebar.getBoundingClientRect().width;
@@ -7966,20 +8174,30 @@ async function loadRepositoryDetails(entry) {
       document.body.style.userSelect = 'none';
     });
 
-    document.addEventListener('mousemove', (e) => {
+    document.addEventListener('pointermove', (e) => {
       if (!handle.classList.contains('dragging')) return;
-      const delta = e.clientX - startX;
-      const newW  = Math.max(160, Math.min(600, startW + delta));
-      sidebar.style.width = newW + 'px';
+      applyWidth(startW + (e.clientX - startX));
     });
 
-    document.addEventListener('mouseup', () => {
+    const endDrag = () => {
       if (!handle.classList.contains('dragging')) return;
       handle.classList.remove('dragging');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      const w = Math.round(sidebar.getBoundingClientRect().width);
-      localStorage.setItem('sidebarWidth', w);
+      persistWidth();
+    };
+    document.addEventListener('pointerup', endDrag);
+    document.addEventListener('pointercancel', endDrag);
+
+    handle.addEventListener('keydown', (event) => {
+      const step = event.shiftKey ? RESIZE_KEYBOARD_STEP_LARGE : RESIZE_KEYBOARD_STEP;
+      let delta = 0;
+      if (event.key === 'ArrowLeft') delta = -step;
+      else if (event.key === 'ArrowRight') delta = step;
+      else return;
+      event.preventDefault();
+      applyWidth(sidebar.getBoundingClientRect().width + delta);
+      persistWidth();
     });
   }
 
@@ -8002,7 +8220,19 @@ async function loadRepositoryDetails(entry) {
       return Math.max(minW, Math.min(maxW, width));
     };
     const applyWidth = (width) => {
-      split.style.setProperty('--models-list-width', clampWidth(width) + 'px');
+      const clamped = clampWidth(width);
+      split.style.setProperty('--models-list-width', clamped + 'px');
+      return clamped;
+    };
+    const syncHandle = () => {
+      handle.setAttribute('aria-valuemin', String(minW));
+      handle.setAttribute('aria-valuemax', String(clampWidth(Number.MAX_SAFE_INTEGER)));
+      syncResizeValue(handle, list.getBoundingClientRect().width);
+    };
+    const persistWidth = () => {
+      const width = Math.round(list.getBoundingClientRect().width);
+      localStorage.setItem('modelsListWidth', width);
+      syncHandle();
     };
 
     const saved = parseInt(localStorage.getItem('modelsListWidth') || '', 10);
@@ -8018,11 +8248,13 @@ async function loadRepositoryDetails(entry) {
       applyWidth(defaultW);
       localStorage.setItem('modelsListWidthV2', '1');
     }
+    syncHandle();
 
     let startX = 0;
     let startW = 0;
 
-    handle.addEventListener('mousedown', (e) => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       startX = e.clientX;
       startW = list.getBoundingClientRect().width;
@@ -8031,18 +8263,30 @@ async function loadRepositoryDetails(entry) {
       document.body.style.userSelect = 'none';
     });
 
-    document.addEventListener('mousemove', (e) => {
+    document.addEventListener('pointermove', (e) => {
       if (!handle.classList.contains('dragging')) return;
       applyWidth(startW + (e.clientX - startX));
     });
 
-    document.addEventListener('mouseup', () => {
+    const endDrag = () => {
       if (!handle.classList.contains('dragging')) return;
       handle.classList.remove('dragging');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      const width = Math.round(list.getBoundingClientRect().width);
-      localStorage.setItem('modelsListWidth', width);
+      persistWidth();
+    };
+    document.addEventListener('pointerup', endDrag);
+    document.addEventListener('pointercancel', endDrag);
+
+    handle.addEventListener('keydown', (event) => {
+      const step = event.shiftKey ? RESIZE_KEYBOARD_STEP_LARGE : RESIZE_KEYBOARD_STEP;
+      let delta = 0;
+      if (event.key === 'ArrowLeft') delta = -step;
+      else if (event.key === 'ArrowRight') delta = step;
+      else return;
+      event.preventDefault();
+      applyWidth(list.getBoundingClientRect().width + delta);
+      persistWidth();
     });
   }
 

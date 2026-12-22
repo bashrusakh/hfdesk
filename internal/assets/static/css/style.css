@@ -125,12 +125,18 @@ a {
   cursor: col-resize;
   z-index: 10;
   background: transparent;
+  touch-action: none;
   transition: background var(--transition-fast);
 }
 .sidebar-resize-handle:hover,
 .sidebar-resize-handle.dragging {
   background: var(--color-primary);
   opacity: 0.5;
+}
+.sidebar-resize-handle:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+  background: rgba(99, 102, 241, 0.12);
 }
 
 .sidebar-header {
@@ -2198,6 +2204,12 @@ a {
   background: var(--color-surface-hover);
 }
 
+.cache-card:focus-visible,
+.cache-table-row:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+
 .cache-type-badge {
   display: inline-flex;
   align-items: center;
@@ -3166,10 +3178,8 @@ a {
   font-size: 12px;
 }
 
-.cache-selection-confirmation .form-actions {
+.modal:has(.cache-selection-confirmation) .modal-footer .form-actions {
   flex-wrap: wrap;
-  margin-top: 18px;
-  padding-top: 14px;
 }
 
 @media (max-width: 480px) {
@@ -3613,6 +3623,13 @@ a {
   align-items: center;
 }
 
+.page-actions-divider {
+  width: 1px;
+  align-self: stretch;
+  min-height: 24px;
+  background: var(--color-border);
+}
+
 /* Delete Confirmation Modal */
 .delete-confirm {
   text-align: center;
@@ -3803,6 +3820,15 @@ a {
   gap: 12px;
   padding: 16px 24px;
   border-top: 1px solid var(--color-border);
+}
+
+/* Action rows rendered inside a dialog body are moved into the footer, so
+   the footer owns their alignment and separation from the scrolling body. */
+.modal-footer .form-actions {
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  justify-content: flex-end;
 }
 
 /* ============================================
@@ -4169,6 +4195,11 @@ a {
   background: rgba(99, 102, 241, 0.05);
 }
 
+.target-card-add:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+
 .target-card-add-icon {
   width: 48px;
   height: 48px;
@@ -4366,7 +4397,7 @@ a {
 .sync-actions-row {
   display: flex;
   gap: 12px;
-  justify-content: flex-end;
+  justify-content: flex-start;
   padding-top: 20px;
   border-top: 1px solid var(--color-border);
 }
@@ -4560,6 +4591,13 @@ a {
   text-align: right;
 }
 
+.diff-item-push-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted);
+}
+
 /* Badges */
 .badge {
   display: inline-flex;
@@ -4663,12 +4701,6 @@ a {
   display: flex;
   flex-direction: column;
   gap: 16px;
-}
-
-.modal-form .form-actions {
-  margin-top: 8px;
-  padding-top: 16px;
-  border-top: 1px solid var(--color-border);
 }
 
 /* Responsive */
@@ -5103,6 +5135,7 @@ a {
   flex: 0 0 7px;
   cursor: col-resize;
   background: transparent;
+  touch-action: none;
   position: relative;
   z-index: 3;
   transition: background var(--transition-fast);
@@ -5126,6 +5159,15 @@ a {
 
 .models-list-resize-handle:hover::before,
 .models-list-resize-handle.dragging::before {
+  background: var(--color-primary);
+}
+
+.models-list-resize-handle:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+  background: rgba(99, 102, 241, 0.08);
+}
+.models-list-resize-handle:focus-visible::before {
   background: var(--color-primary);
 }
 
@@ -5229,6 +5271,10 @@ a {
   min-width: 0;
 }
 .model-row:hover { background: var(--color-surface-hover); }
+.model-row:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
 .model-row-active {
   background: rgba(99, 102, 241, 0.12) !important;
   border-left: 2px solid var(--color-primary);

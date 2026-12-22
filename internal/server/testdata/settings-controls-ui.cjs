@@ -184,6 +184,10 @@ function activePresets() {
   return presetButtons.filter(btn => btn.classList.contains('active')).map(btn => btn.dataset.mbit);
 }
 
+function pressedPresets() {
+  return presetButtons.filter(btn => btn.getAttribute('aria-pressed') === 'true').map(btn => btn.dataset.mbit);
+}
+
 // Each case starts from an unhighlighted preset group so an assertion cannot
 // pass on state left behind by an earlier case.
 function clearPresetHighlight() {
@@ -250,11 +254,13 @@ function testBlurClampsAndSyncsPresets() {
   maxSpeed.value = '5';
   fire(maxSpeed, 'blur');
   assert.deepEqual(activePresets(), ['5'], 'the matching preset is highlighted after blur');
+  assert.deepEqual(pressedPresets(), ['5'], 'aria-pressed follows the highlighted preset');
 
   maxSpeed.value = '';
   fire(maxSpeed, 'blur');
   assert.equal(maxSpeed.value, '', 'data-allow-empty keeps an empty value on blur');
   assert.deepEqual(activePresets(), ['0'], 'empty reads as unlimited and highlights Unlim');
+  assert.deepEqual(pressedPresets(), ['0'], 'aria-pressed follows the unlimited preset');
 }
 
 function testIntegerSteppersUnchanged() {
