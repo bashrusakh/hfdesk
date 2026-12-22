@@ -1,0 +1,18 @@
+# repo: QuantFactory/Meta-Llama-3.1-8B-Instruct-GGUF
+# sha: b6d5cca03f341fd97b7657420bd60e070835b7e5
+# lastModified: 2024-07-26T04:03:38.000Z
+# source: https://huggingface.co/api/models/QuantFactory/Meta-Llama-3.1-8B-Instruct-GGUF?blobs=true
+.gitattributes|2405
+Meta-Llama-3.1-8B-Instruct.Q2_K.gguf|3179131424
+Meta-Llama-3.1-8B-Instruct.Q3_K_L.gguf|4321956384
+Meta-Llama-3.1-8B-Instruct.Q3_K_M.gguf|4018917920
+Meta-Llama-3.1-8B-Instruct.Q4_0.gguf|4661211680
+Meta-Llama-3.1-8B-Instruct.Q4_1.gguf|5130252832
+Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf|4920734240
+Meta-Llama-3.1-8B-Instruct.Q5_0.gguf|5599293984
+Meta-Llama-3.1-8B-Instruct.Q5_1.gguf|6068335136
+Meta-Llama-3.1-8B-Instruct.Q5_K_M.gguf|5732987424
+Meta-Llama-3.1-8B-Instruct.Q5_K_S.gguf|5599293984
+Meta-Llama-3.1-8B-Instruct.Q6_K.gguf|6596006432
+Meta-Llama-3.1-8B-Instruct.Q8_0.gguf|8540770848
+README.md|41806

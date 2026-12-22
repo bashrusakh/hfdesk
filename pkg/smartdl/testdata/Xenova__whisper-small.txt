@@ -1,0 +1,49 @@
+# repo: Xenova/whisper-small
+# sha: 2d67713f236afa48a18992566e7647f6ca848e13
+# lastModified: 2025-12-16T18:45:04.000Z
+# source: https://huggingface.co/api/models/Xenova/whisper-small?blobs=true
+.gitattributes|1477
+README.md|1163
+added_tokens.json|2082
+config.json|2232
+generation_config.json|3837
+merges.txt|493869
+normalizer.json|52666
+onnx/decoder_model.onnx|614895553
+onnx/decoder_model_bnb4.onnx|225577711
+onnx/decoder_model_fp16.onnx|307683476
+onnx/decoder_model_int8.onnx|315082910
+onnx/decoder_model_merged.onnx|615405212
+onnx/decoder_model_merged_bnb4.onnx|226154078
+onnx/decoder_model_merged_fp16.onnx|308615077
+onnx/decoder_model_merged_int8.onnx|156781344
+onnx/decoder_model_merged_q4.onnx|233230238
+onnx/decoder_model_merged_q4f16.onnx|145836023
+onnx/decoder_model_merged_quantized.onnx|156780950
+onnx/decoder_model_merged_uint8.onnx|156781405
+onnx/decoder_model_q4.onnx|232654735
+onnx/decoder_model_q4f16.onnx|144910022
+onnx/decoder_model_quantized.onnx|155991279
+onnx/decoder_model_uint8.onnx|315082971
+onnx/decoder_with_past_model.onnx|558165134
+onnx/decoder_with_past_model_bnb4.onnx|217591825
+onnx/decoder_with_past_model_fp16.onnx|279378750
+onnx/decoder_with_past_model_int8.onnx|300883937
+onnx/decoder_with_past_model_q4.onnx|223784281
+onnx/decoder_with_past_model_q4f16.onnx|136950624
+onnx/decoder_with_past_model_quantized.onnx|141679457
+onnx/decoder_with_past_model_uint8.onnx|300883985
+onnx/encoder_model.onnx|352839389
+onnx/encoder_model_bnb4.onnx|60826927
+onnx/encoder_model_fp16.onnx|176608338
+onnx/encoder_model_q4.onnx|66134815
+onnx/encoder_model_q4f16.onnx|54388383
+onnx/encoder_model_quantized.onnx|92324809
+onnx/encoder_model_uint8.onnx|92188755
+preprocessor_config.json|339
+quant_config.json|2840
+quantize_config.json|2840
+special_tokens_map.json|2194
+tokenizer.json|2480466
+tokenizer_config.json|282683
+vocab.json|1036584

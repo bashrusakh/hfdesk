@@ -1,0 +1,31 @@
+# repo: bartowski/Meta-Llama-3.1-8B-Instruct-GGUF
+# sha: bf5b95e96dac0462e2a09145ec66cae9a3f12067
+# lastModified: 2024-12-01T04:12:27.000Z
+# source: https://huggingface.co/api/models/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF?blobs=true
+.gitattributes|3459
+Meta-Llama-3.1-8B-Instruct-IQ2_M.gguf|2948285856
+Meta-Llama-3.1-8B-Instruct-IQ3_M.gguf|3784828320
+Meta-Llama-3.1-8B-Instruct-IQ3_XS.gguf|3518752160
+Meta-Llama-3.1-8B-Instruct-IQ4_NL.gguf|4677993888
+Meta-Llama-3.1-8B-Instruct-IQ4_XS.gguf|4447667616
+Meta-Llama-3.1-8B-Instruct-Q2_K.gguf|3179136416
+Meta-Llama-3.1-8B-Instruct-Q2_K_L.gguf|3692160416
+Meta-Llama-3.1-8B-Instruct-Q3_K_L.gguf|4321961376
+Meta-Llama-3.1-8B-Instruct-Q3_K_M.gguf|4018922912
+Meta-Llama-3.1-8B-Instruct-Q3_K_S.gguf|3664504224
+Meta-Llama-3.1-8B-Instruct-Q3_K_XL.gguf|4781630880
+Meta-Llama-3.1-8B-Instruct-Q4_0_4_4.gguf|4661216672
+Meta-Llama-3.1-8B-Instruct-Q4_0_4_8.gguf|4661216672
+Meta-Llama-3.1-8B-Instruct-Q4_0_8_8.gguf|4661216672
+Meta-Llama-3.1-8B-Instruct-Q4_K_L.gguf|5310637472
+Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf|4920739232
+Meta-Llama-3.1-8B-Instruct-Q4_K_S.gguf|4692673952
+Meta-Llama-3.1-8B-Instruct-Q5_K_L.gguf|6057223584
+Meta-Llama-3.1-8B-Instruct-Q5_K_M.gguf|5732992416
+Meta-Llama-3.1-8B-Instruct-Q5_K_S.gguf|5599298976
+Meta-Llama-3.1-8B-Instruct-Q6_K.gguf|6596011424
+Meta-Llama-3.1-8B-Instruct-Q6_K_L.gguf|6850471328
+Meta-Llama-3.1-8B-Instruct-Q8_0.gguf|8540775840
+Meta-Llama-3.1-8B-Instruct-f32.gguf|32128885888
+Meta-Llama-3.1-8B-Instruct.imatrix|4988170
+README.md|27669

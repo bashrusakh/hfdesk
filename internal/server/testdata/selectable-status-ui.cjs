@@ -37,6 +37,7 @@ const BRANCH_KEY = `branchVariant:${BRANCH_REVISION}`;
 
 let assertions = 0;
 function eq(actual, expected, message) { assertions++; assert.equal(actual, expected, message); }
+function deepEq(actual, expected, message) { assertions++; assert.deepEqual(actual, expected, message); }
 function match(value, re, message) { assertions++; assert.match(value, re, message); }
 function doesNotMatch(value, re, message) { assertions++; assert.doesNotMatch(value, re, message); }
 
@@ -342,6 +343,17 @@ function visionItem(files, label = 'MMProj', filterValue = 'mmproj') {
     label,
     files
   };
+}
+
+// A variant row is an exact-artifact category: with files it is keyed and
+// requested by those files; without files it keeps the filter-token path.
+const VARIANT_FILES = ['variant-Q4_0-00001-of-00002.gguf', 'variant-Q4_0-00002-of-00002.gguf'];
+const VARIANT_FILTER = 'variant-q4_0';
+const VARIANT_KEY = `artifact:${JSON.stringify(VARIANT_FILES)}`;
+function variantItem(files, label = 'Variant', filterValue = VARIANT_FILTER) {
+  const item = { category: 'variant', filter_value: filterValue, label };
+  if (files) item.files = files;
+  return item;
 }
 
 // An EXL branch variant is offered as one whole-revision item. It selects no
@@ -1201,6 +1213,57 @@ scenario('branch download control posts a whole-branch request', async () => {
   eq(ui.getDlStatus(REPO, false)[BRANCH_KEY], 'queued', 'the branch row is queued after the request');
   // The Go test feeds this body to the server's own branch-variant admission.
   console.log('BRANCH_DOWNLOAD_REQUEST ' + JSON.stringify(body));
+});
+
+// A variant row with files is an exact-artifact row: both its status key and
+// its download request are the files it shows, not its filter token.
+scenario('variant row with files is keyed and requested by its exact files', async () => {
+  const item = variantItem(VARIANT_FILES);
+  eq(ui.selectableStatusKey(item), VARIANT_KEY, 'a variant with files is keyed by its exact files');
+  reset({ items: [item] });
+  const row = rowFor(ui.renderSelectableItems([item], 'selectableItems'), 'Variant');
+  const payload = downloadPayload(row);
+  deepEq(payload.files, VARIANT_FILES, 'the download control carries the exact files');
+  await window.downloadQuantFromButton(downloadButton(payload));
+  eq(downloadRequests.length, 1, 'the variant control posts one download request');
+  const body = downloadRequests[0].body;
+  eq(body.exactMatch, true, 'the exact-file request asks for exact matching');
+  deepEq(body.filters, VARIANT_FILES.map(name => './' + name), 'the request selects the exact files');
+  eq(ui.getDlStatus(REPO, false)[VARIANT_KEY], 'queued', 'the exact-file row is queued after the request');
+});
+
+// A completed job keyed by the filter token is not presence evidence for the
+// exact-file variant row: only the cache check may establish done.
+scenario('completed filter-token job does not make the variant row done', async () => {
+  const item = variantItem(VARIANT_FILES);
+  reset({ jobs: [completedJob({ filters: [VARIANT_FILTER], files: [] })], cacheFiles: [] });
+  const { map, html } = await reconcile([item]);
+  eq(map[VARIANT_FILTER], 'done', 'the completed job marks its filter token');
+  eq(map[VARIANT_KEY], undefined, 'the completed token does not mark the exact-file row done');
+  assertIdle(html, 'Variant', 'variant row without its files');
+});
+
+// Done comes from every exact file being present, and only then.
+scenario('variant row is done only when all exact files are present', async () => {
+  const item = variantItem(VARIANT_FILES);
+  reset({ cacheFiles: [VARIANT_FILES[0]] });
+  let result = await reconcile([item]);
+  eq(result.map[VARIANT_KEY], undefined, 'one present file is not done');
+  assertIdle(result.html, 'Variant', 'partially present variant');
+  reset({ cacheFiles: VARIANT_FILES });
+  result = await reconcile([item]);
+  eq(result.map[VARIANT_KEY], 'done', 'all exact files present is done');
+  assertDone(result.html, 'Variant', 'fully present variant');
+});
+
+// Without files a variant row keeps the legacy filter-token status path.
+scenario('variant row without files keeps the filter-token status', async () => {
+  const item = variantItem();
+  eq(ui.selectableStatusKey(item), VARIANT_FILTER, 'a file-less variant is keyed by its filter token');
+  reset({ jobs: [completedJob({ filters: [VARIANT_FILTER], files: [] })], cacheFiles: [] });
+  const { map, html } = await reconcile([item]);
+  eq(map[VARIANT_FILTER], 'done', 'the completed filter-token job marks the file-less variant done');
+  assertDone(html, 'Variant', 'file-less variant');
 });
 
 (async () => {

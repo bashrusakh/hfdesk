@@ -1,0 +1,17 @@
+# repo: 0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF
+# sha: fd6b1029c9f1d49ffa9c830bfe806ebef840be0e
+# lastModified: 2026-12-22T01:30:15.000Z
+# source: https://huggingface.co/api/models/0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF?blobs=true
+.gitattributes|2177
+Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-IQ4_NL.gguf|18525105184
+Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-MXFP4.gguf|17118098464
+Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-Q5_0.gguf|21821603872
+Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-Q5_0_XL.gguf|24405868576
+README.md|2668
+SHA256SUMS.txt|462
+allocations/cascade3_alloc_IQ4_NL.json|6701
+allocations/cascade3_alloc_MXFP4.json|6837
+allocations/cascade3_alloc_Q5_0.json|6640
+allocations/cascade3_alloc_Q5_0_XL.json|6615
+assets/pareto_curve.png|152936
+kl_summary.json|3333

@@ -1,0 +1,31 @@
+# repo: Qwen/Qwen3-32B
+# sha: 9216db5781bf21249d130ec9da846c4624c16137
+# lastModified: 2025-07-26T03:45:22.000Z
+# source: https://huggingface.co/api/models/Qwen/Qwen3-32B?blobs=true
+.gitattributes|1570
+LICENSE|11343
+README.md|16636
+config.json|728
+generation_config.json|239
+merges.txt|1671853
+model-00001-of-00017.safetensors|3957109648
+model-00002-of-00017.safetensors|3900791760
+model-00003-of-00017.safetensors|3900791760
+model-00004-of-00017.safetensors|3900791800
+model-00005-of-00017.safetensors|3900791800
+model-00006-of-00017.safetensors|3900791800
+model-00007-of-00017.safetensors|3900791800
+model-00008-of-00017.safetensors|3900791800
+model-00009-of-00017.safetensors|3900791800
+model-00010-of-00017.safetensors|3900791800
+model-00011-of-00017.safetensors|3900791800
+model-00012-of-00017.safetensors|3900791800
+model-00013-of-00017.safetensors|3900791800
+model-00014-of-00017.safetensors|3900791800
+model-00015-of-00017.safetensors|3900791800
+model-00016-of-00017.safetensors|3900791800
+model-00017-of-00017.safetensors|3055341992
+model.safetensors.index.json|58330
+tokenizer.json|11422654
+tokenizer_config.json|9732
+vocab.json|2776833

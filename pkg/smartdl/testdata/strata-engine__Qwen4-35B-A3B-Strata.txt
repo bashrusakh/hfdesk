@@ -1,0 +1,30 @@
+# repo: strata-engine/Qwen4-35B-A3B-Strata
+# sha: 7075570aadec5c33168c9295521d032bc2b83c48
+# lastModified: 2026-12-10T09:05:17.000Z
+# source: https://huggingface.co/api/models/strata-engine/Qwen4-35B-A3B-Strata?blobs=true
+.gitattributes|2240
+Qwen4-35B-A3B-Balanced-v3.strata|24869666816
+Qwen4-35B-A3B-Balanced.strata|22636199936
+Qwen4-35B-A3B-Compact-v3.strata|15262613504
+Qwen4-35B-A3B-Compact.strata|11489329152
+Qwen4-35B-A3B-Loop.safetensors|147355424
+Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata|375226368
+Qwen4-35B-A3B-MTP.strata|375226368
+Qwen4-35B-A3B-PLE-Q4.gguf|11520226288
+Qwen4-35B-A3B-PLE-Q8_0.gguf|21760423792
+Qwen4-35B-A3B-Ultra.strata|28078309376
+Qwen4-35B-A3B-Vision.strata|893190144
+README.md|9897
+SHA256SUMS.txt|752
+assets/btn-coffee.svg|725
+assets/btn-sponsor.svg|874
+assets/masthead-dark.svg|2299
+assets/masthead-light.svg|2299
+assets/quality-dark.svg|2287
+assets/quality-light.svg|2287
+tokenizer/SHA256SUMS.txt|425
+tokenizer/chat_template.jinja|11897
+tokenizer/generation_config.json|201
+tokenizer/tiktoken.model|4827458
+tokenizer/tokenizer.json|13305274
+tokenizer/tokenizer_config.json|8645

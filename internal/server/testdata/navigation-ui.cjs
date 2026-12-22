@@ -73,6 +73,16 @@ function makeNode(extra = {}) {
   }, extra);
 }
 
+// The analyzer switch is a radio group reached through querySelectorAll, not
+// querySelector. The stub nodes have no real focus, so focus() records its
+// target for the keyboard assertions.
+let lastFocusedAnalyzer = null;
+const analyzerButtons = ['1', '2'].map(value => {
+  const node = makeNode({ dataset: { analyzer: value } });
+  node.focus = () => { lastFocusedAnalyzer = value; };
+  return node;
+});
+
 const nodes = new Map();
 for (const selector of [
   '#analyzeInput', '#analyzeBtn', '#analyzeResult', '#modelsOverviewPanel',
@@ -138,7 +148,10 @@ const document = {
   addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); },
   createElement() { return makeCreatedNode(); },
   querySelector(selector) { return nodes.get(selector) || null; },
-  querySelectorAll() { return []; },
+  querySelectorAll(selector) {
+    if (selector === '.models-analyzer-btn') return analyzerButtons;
+    return [];
+  },
   getElementById(id) { return nodes.get('#' + id) || null; }
 };
 
@@ -370,6 +383,29 @@ function click(selector) {
   const handlers = node?.handlers?.click || [];
   ok(handlers.length > 0, `${selector} must have a click handler`);
   return handlers.at(-1)();
+}
+
+function analyzerButton(value) {
+  return analyzerButtons.find(btn => btn.dataset.analyzer === value);
+}
+function clickAnalyzer(value) {
+  const handlers = analyzerButton(value)?.handlers?.click || [];
+  ok(handlers.length > 0, `Analyzer ${value} must have a click handler`);
+  return handlers.at(-1)();
+}
+function pressAnalyzerKey(value, key) {
+  const btn = analyzerButton(value);
+  const handlers = btn?.handlers?.keydown || [];
+  ok(handlers.length > 0, `Analyzer ${value} must have a keydown handler`);
+  handlers.forEach(handler => handler({ key, currentTarget: btn, preventDefault() {} }));
+}
+function assertAnalyzerSwitchState(checked, label) {
+  for (const value of ['1', '2']) {
+    const btn = analyzerButton(value);
+    eq(btn.getAttribute('aria-checked'), value === checked ? 'true' : 'false', `${label}: Analyzer ${value} aria-checked`);
+    eq(btn.classList.contains('is-active'), value === checked, `${label}: Analyzer ${value} active class`);
+    eq(btn.getAttribute('tabindex'), value === checked ? '0' : '-1', `${label}: Analyzer ${value} roving tabindex`);
+  }
 }
 
 function fakeAnchor(attrs) {
@@ -1645,7 +1681,74 @@ async function testNavigationPreservesCommunityPanel() {
   eq(shared.innerHTML, '', 'shared result container is not the render target');
 }
 
+async function testAnalyzerSwitch() {
+  // Runs before any other test, so this is the genuine load-time default:
+  // Analyzer 1 checked and owning the group's tab stop.
+  assertAnalyzerSwitchState('1', 'initial load');
+
+  resetTest();
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Analyzer 1 request carries no analyzer parameter');
+  ok(!/[?&]analyzer=/.test(lastAnalyzePath()), 'Analyzer 1 never sends an analyzer parameter');
+
+  // Selecting Analyzer 2 re-runs the same repo/revision with analyzer=2 and
+  // refines the current stop instead of adding a duplicate history entry.
+  calls = [];
+  clickAnalyzer('2');
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'Analyzer 2 re-runs the current analysis with analyzer=2');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'Analyzer 2 refines the current stop without duplicating history');
+  eq(ui.historyIndex(), 0, 'Analyzer 2 keeps the single stop current');
+  assertAnalyzerSwitchState('2', 'after selecting Analyzer 2');
+
+  // Re-selecting the active option must not launch another request.
+  calls = [];
+  clickAnalyzer('2');
+  await flush();
+  eq(analyzePaths().length, 0, 're-selecting the active Analyzer 2 issues no new request');
+
+  // Switching back to Analyzer 1 drops the parameter again.
+  calls = [];
+  clickAnalyzer('1');
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Analyzer 1 drops the analyzer parameter');
+  ok(!/[?&]analyzer=/.test(lastAnalyzePath()), 'switching back never sends an analyzer parameter');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'switching back keeps one history stop');
+
+  // Radio-group keyboard behavior: ArrowRight moves focus and selects.
+  lastFocusedAnalyzer = null;
+  calls = [];
+  pressAnalyzerKey('1', 'ArrowRight');
+  await flush();
+  eq(lastFocusedAnalyzer, '2', 'ArrowRight moves focus to Analyzer 2');
+  assertAnalyzerSwitchState('2', 'after ArrowRight');
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'ArrowRight selects Analyzer 2 and re-runs the analysis');
+
+  // Home and End reach the ends of the group.
+  lastFocusedAnalyzer = null;
+  calls = [];
+  pressAnalyzerKey('2', 'Home');
+  await flush();
+  eq(lastFocusedAnalyzer, '1', 'Home focuses the first option');
+  assertAnalyzerSwitchState('1', 'after Home');
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Home selects Analyzer 1 and drops the parameter');
+
+  lastFocusedAnalyzer = null;
+  calls = [];
+  pressAnalyzerKey('1', 'End');
+  await flush();
+  eq(lastFocusedAnalyzer, '2', 'End focuses the last option');
+  assertAnalyzerSwitchState('2', 'after End');
+
+  // Leave the shared switch at its default so later exact-URL assertions are
+  // unaffected.
+  clickAnalyzer('1');
+  await flush();
+  assertAnalyzerSwitchState('1', 'restored default');
+}
+
 (async () => {
+  await testAnalyzerSwitch();
   await testAnalyzeFieldAutoDetectAndRefresh();
   await testDatasetOnlyAutoDetect();
   await testReadmeServerLinks();

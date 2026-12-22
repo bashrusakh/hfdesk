@@ -196,13 +196,13 @@
     const rows = opts.map((o, i) =>
       `<option value="${i}"${i === selIdx ? ' selected' : ''}>${escapeHtml(o.label)}</option>`
     ).join('');
-    const cls = className ? ` class="${escapeHtml(className)}"` : '';
-    const styleAttr = style ? ` style="${escapeHtml(style)}"` : '';
-    const aria = ariaLabel ? ` aria-label="${escapeHtml(ariaLabel)}"` : '';
+    const cls = className ? ` class="${escapeHtmlAttribute(className)}"` : '';
+    const styleAttr = style ? ` style="${escapeHtmlAttribute(style)}"` : '';
+    const aria = ariaLabel ? ` aria-label="${escapeHtmlAttribute(ariaLabel)}"` : '';
     // data-option-count records how many configured routes this select was
     // built from. routeSelectValue refuses to interpret an index if the live
     // count drifted, so a changed route set can never map to the wrong key.
-    return `<select id="${escapeHtml(id)}"${cls}${styleAttr}${aria} data-option-count="${opts.length}">
+    return `<select id="${escapeHtmlAttribute(id)}"${cls}${styleAttr}${aria} data-option-count="${opts.length}">
       <option value="-1"${selIdx < 0 ? ' selected' : ''}>Default (server setting)</option>
       ${rows}
     </select>`;
@@ -581,9 +581,68 @@ let currentSelectedType = null;
 let currentSelectedIsDataset = false;
 let currentSelectedBranch = 'main';
 let analyzeRequestId = 0;
+// Analyzer selection for /api/analyze. '1' keeps today's request unchanged
+// (no analyzer query param); '2' adds analyzer=2. In-page state only: it
+// defaults to '1' on load and applies to every analysis launched afterwards.
+let currentAnalyzer = '1';
 // Set just before a gated-card Retry so the loading state and its eventual
 // result can receive focus without changing analyzeRepo's public signature.
 let retryFocusPending = false;
+
+function syncAnalyzerSwitch() {
+  $$('.models-analyzer-btn').forEach(btn => {
+    const selected = btn.dataset.analyzer === currentAnalyzer;
+    btn.classList.toggle('is-active', selected);
+    // Radio-group semantics: the checked option owns the group's tab stop,
+    // and arrow keys move the selection within the group.
+    btn.setAttribute('aria-checked', selected ? 'true' : 'false');
+    btn.setAttribute('tabindex', selected ? '0' : '-1');
+  });
+}
+
+function handleAnalyzerKeydown(event) {
+  const key = event.key;
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) return;
+  const radios = Array.from($$('.models-analyzer-btn'));
+  if (!radios.length) return;
+  event.preventDefault();
+  const current = radios.indexOf(event.currentTarget);
+  const last = radios.length - 1;
+  let next;
+  if (key === 'Home') next = 0;
+  else if (key === 'End') next = last;
+  else {
+    const step = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1;
+    next = current < 0 ? 0 : (current + step + radios.length) % radios.length;
+  }
+  const target = radios[next];
+  if (!target) return;
+  target.focus();
+  selectAnalyzer(target.dataset.analyzer);
+}
+
+function selectAnalyzer(value) {
+  const next = value === '2' ? '2' : '1';
+  if (next === currentAnalyzer) {
+    syncAnalyzerSwitch();
+    return;
+  }
+  currentAnalyzer = next;
+  syncAnalyzerSwitch();
+  // Re-run the current analysis with the new analyzer, refining the current
+  // history entry like a refresh instead of adding a duplicate stop. Without
+  // a current repository view the selection only applies to the next launch.
+  const entry = currentRepoHistoryEntry();
+  const repo = entry?.repo || currentSelectedRepo || currentAnalysis?.repo;
+  if (!repo) return;
+  const repoType = entry
+    ? entry.repoType
+    : (currentSelectedType || (currentSelectedIsDataset || currentAnalysis?.is_dataset ? 'dataset' : null));
+  const revision = entry
+    ? entry.revision
+    : currentSelectedBranch || currentAnalysis?.branch || 'main';
+  openRepositoryInDetails(repo, repoType, revision, 'replace');
+}
 
 // Detail tabs and Community are local UI state only. Do not mirror them into
 // the URL/history: a page refresh intentionally returns to the empty state.
@@ -1744,6 +1803,8 @@ async function loadRepositoryDetails(entry) {
     let queryParams = [];
     if (entry.repoType) queryParams.push(`type=${entry.repoType === 'dataset' ? 'dataset' : 'model'}`);
     if (revision) queryParams.push(`revision=${encodeURIComponent(revision)}`);
+    // Analyzer 1 sends no param, keeping the default request unchanged.
+    if (currentAnalyzer === '2') queryParams.push('analyzer=2');
     const queryString = queryParams.length > 0 ? `?${queryParams.join('&')}` : '';
 
     const data = await api('GET', `/analyze/${repo}${queryString}`);
@@ -2281,6 +2342,15 @@ async function loadRepositoryDetails(entry) {
     });
   }
 
+  // Categories whose row is not exactly selected by its filter token: the row
+  // carries the exact file set it displays, so both the request and the status
+  // key must use those files. Config rows keep their exact folder filter.
+  const EXACT_ARTIFACT_CATEGORIES = ['quantization', 'vision_encoder', 'format', 'component', 'variant'];
+  function exactArtifactFiles(item) {
+    const files = Array.isArray(item?.files) ? item.files : [];
+    return files.length && EXACT_ARTIFACT_CATEGORIES.includes(item.category) ? files : [];
+  }
+
   function selectableStatusKey(item) {
     if (item?.branch_variant === true && item?.revision) {
       // Branch status is per analyzed repository and revision. It deliberately
@@ -2289,8 +2359,8 @@ async function loadRepositoryDetails(entry) {
       // route select is rendered.
       return 'branchVariant:' + item.revision;
     }
-    const files = Array.isArray(item?.files) ? item.files : [];
-    if (files.length && ['quantization', 'vision_encoder', 'format', 'component'].includes(item.category)) {
+    const files = exactArtifactFiles(item);
+    if (files.length) {
       return `artifact:${JSON.stringify(files.map(normalizeRepoPath))}`;
     }
     return item?.filter_value || item?.id || '';
@@ -3282,17 +3352,17 @@ async function loadRepositoryDetails(entry) {
     showModal('Advanced Options', `
       <div class="form-group">
         <label for="advFilter">File Filter (comma-separated)</label>
-        <input type="text" id="advFilter" value="${escapeHtml(advancedOptions.filter)}" placeholder="e.g., q4_k_m,q5_k_m">
+        <input type="text" id="advFilter" value="${escapeHtmlAttribute(advancedOptions.filter)}" placeholder="e.g., q4_k_m,q5_k_m">
         <p class="form-hint">Only download files matching these patterns</p>
       </div>
       <div class="form-group">
         <label for="advExclude">Exclude Filter (comma-separated)</label>
-        <input type="text" id="advExclude" value="${escapeHtml(advancedOptions.exclude)}" placeholder="e.g., fp16,bf16">
+        <input type="text" id="advExclude" value="${escapeHtmlAttribute(advancedOptions.exclude)}" placeholder="e.g., fp16,bf16">
         <p class="form-hint">Skip files matching these patterns</p>
       </div>
       <div class="form-group">
         <label for="advShardRanges">Shard Ranges</label>
-        <input type="text" id="advShardRanges" value="${escapeHtml(advancedOptions.shardRanges)}" placeholder="e.g., 1-100,120-185">
+        <input type="text" id="advShardRanges" value="${escapeHtmlAttribute(advancedOptions.shardRanges)}" placeholder="e.g., 1-100,120-185">
         <p class="form-hint">Download only these shard indices of split files (e.g. *.safetensors shards); requires a File Filter</p>
       </div>
       <div class="form-actions">
@@ -4194,7 +4264,7 @@ async function loadRepositoryDetails(entry) {
       reasoning: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13"><path d="M12 3a5 5 0 0 0-5 5v1.5L5.5 11H7v3a3 3 0 0 0 3 3h1v3h5v-4.2A6 6 0 0 0 12 3z"/><path d="M10 8h.01M14 8h.01M11 12h3"/></svg>`
     };
     const labels = { vision: 'Vision', tools: 'Tools', reasoning: 'Reasoning' };
-    return `<span class="capability-icon capability-${kind}" title="${escapeHtml(title || labels[kind] || kind)}" aria-label="${escapeHtml(labels[kind] || kind)}">${icons[kind] || ''}</span>`;
+    return `<span class="capability-icon capability-${kind}" title="${escapeHtmlAttribute(title || labels[kind] || kind)}" aria-label="${escapeHtmlAttribute(labels[kind] || kind)}">${icons[kind] || ''}</span>`;
   }
 
   function renderCapabilityIcons(capabilities, titles = {}) {
@@ -7362,10 +7432,9 @@ async function loadRepositoryDetails(entry) {
   function selectableDownloadControl(item, status) {
     const repo = currentAnalysis?.repo || '';
     const fv = item.filter_value || item.id || '';
-    const files = Array.isArray(item.files) ? item.files : [];
+    const exactFiles = exactArtifactFiles(item);
     const isBranch = item?.branch_variant === true && !!item?.revision;
-    const exactArtifact = files.length > 0 && ['quantization', 'vision_encoder', 'format', 'component'].includes(item.category);
-    const statusKey = isBranch ? selectableStatusKey(item) : (exactArtifact ? selectableStatusKey(item) : fv);
+    const statusKey = isBranch || exactFiles.length ? selectableStatusKey(item) : fv;
     const dlRepo = item.upstream_repo || repo;
     const statusRepo = repo;
     const update = status === 'update';
@@ -7418,7 +7487,7 @@ async function loadRepositoryDetails(entry) {
     return {
       statusKey,
       html: `<button class="${controlClass}" title="${title}" aria-label="${escapeHtmlAttribute(controlName + ': ' + (item.label || fv))}" onclick="downloadQuantFromButton(this)"
-               data-download="${encodeURIComponent(JSON.stringify({repo: dlRepo, filterValue: fv, statusKey, isDataset: !!currentAnalysis?.is_dataset, label: item.label || '', localRepo: item.upstream_repo ? repo : '', statusRepo, files: exactArtifact ? files : null}))}">${controlIcon}${controlLabel}</button>`
+               data-download="${encodeURIComponent(JSON.stringify({repo: dlRepo, filterValue: fv, statusKey, isDataset: !!currentAnalysis?.is_dataset, label: item.label || '', localRepo: item.upstream_repo ? repo : '', statusRepo, files: exactFiles.length ? exactFiles : null}))}">${controlIcon}${controlLabel}</button>`
     };
   }
 
@@ -7518,7 +7587,7 @@ async function loadRepositoryDetails(entry) {
         const control = selectableDownloadControl(item, dlStatus);
 
         html += `
-          <div class="quant-row ${item.recommended ? 'quant-row-rec' : ''}" data-fv="${escapeHtml(fv)}"
+          <div class="quant-row ${item.recommended ? 'quant-row-rec' : ''}" data-fv="${escapeHtmlAttribute(fv)}"
                data-status-key="${escapeHtmlAttribute(encodeURIComponent(control.statusKey))}"
                data-dl-status="${escapeHtmlAttribute(dlStatus)}">
             ${control.html}
@@ -7766,6 +7835,15 @@ async function loadRepositoryDetails(entry) {
 
     $('#modelsDetailBack')?.addEventListener('click', () => traverseRepoHistory(-1));
     $('#modelsDetailForward')?.addEventListener('click', () => traverseRepoHistory(1));
+
+    // Analyzer switch: selecting an option re-runs the current analysis. It is
+    // a radio group, so arrow keys move the selection as well as the focus.
+    $$('.models-analyzer-btn').forEach(btn => {
+      btn.addEventListener('click', () => selectAnalyzer(btn.dataset.analyzer));
+      btn.addEventListener('keydown', handleAnalyzerKeydown);
+    });
+    syncAnalyzerSwitch();
+
     syncRepoHistoryButtons();
 
     // Filter controls trigger new search
@@ -7883,7 +7961,7 @@ async function loadRepositoryDetails(entry) {
       ? `<span class="model-row-badge model-row-badge-gguf">GGUF</span>`
       : '';
     const localBadge = r.cached
-      ? `<span class="model-row-badge model-row-badge-local" title="${escapeHtml(r.cacheSource || 'Local cache')}">local</span>`
+      ? `<span class="model-row-badge model-row-badge-local" title="${escapeHtmlAttribute(r.cacheSource || 'Local cache')}">local</span>`
       : '';
 
     const dl = r.downloads ? `<span class="model-row-stat">↓${formatNumber(r.downloads)}</span>` : '';

@@ -1054,6 +1054,23 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		revision = "main"
 	}
 
+	// analyzer selects the analysis pipeline for GGUF model analysis. Values
+	// are matched exactly like type: an unknown or repeated value is rejected
+	// instead of silently falling back to the default. It is accepted on
+	// dataset requests too (the UI switch stays visible there) but never
+	// changes dataset analysis.
+	analyzerVersion := 1
+	if analyzerValues, ok := query["analyzer"]; ok {
+		if len(analyzerValues) != 1 || (analyzerValues[0] != "1" && analyzerValues[0] != "2") {
+			writeError(w, http.StatusBadRequest, "Invalid analyzer",
+				"Expected analyzer=1 or analyzer=2; omit analyzer for the default analyzer")
+			return
+		}
+		if analyzerValues[0] == "2" {
+			analyzerVersion = 2
+		}
+	}
+
 	cfg := s.snapshotConfig()
 	client, err := hfdownloader.BuildHTTPClient(cfg.Proxy)
 	if err != nil {
@@ -1061,9 +1078,10 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opts := smartdl.AnalyzerOptions{
-		Token:      cfg.Token,
-		Endpoint:   cfg.Endpoint,
-		HTTPClient: client,
+		Token:           cfg.Token,
+		Endpoint:        cfg.Endpoint,
+		HTTPClient:      client,
+		AnalyzerVersion: analyzerVersion,
 	}
 	analyzer := smartdl.NewAnalyzer(opts)
 

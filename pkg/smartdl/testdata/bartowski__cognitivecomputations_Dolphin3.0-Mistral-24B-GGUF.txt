@@ -1,0 +1,35 @@
+# repo: bartowski/cognitivecomputations_Dolphin3.0-Mistral-24B-GGUF
+# sha: e06c915c2847a92c183407f4b5b9efb51af882a1
+# lastModified: 2025-02-07T03:09:54.000Z
+# source: https://huggingface.co/api/models/bartowski/cognitivecomputations_Dolphin3.0-Mistral-24B-GGUF?blobs=true
+.gitattributes|4384
+README.md|16142
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ2_M.gguf|8114065024
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ2_S.gguf|7478365824
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ2_XS.gguf|7207045728
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ2_XXS.gguf|6545132128
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ3_M.gguf|10650964960
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ3_XS.gguf|9907131360
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ4_NL.gguf|13468031264
+cognitivecomputations_Dolphin3.0-Mistral-24B-IQ4_XS.gguf|12758931424
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q2_K.gguf|8890339264
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q2_K_L.gguf|9545709248
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q3_K_L.gguf|12400776160
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q3_K_M.gguf|11474097120
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q3_K_S.gguf|10400289760
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q3_K_XL.gguf|12987987648
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q4_0.gguf|13494245664
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q4_1.gguf|14873123744
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q4_K_L.gguf|14832006848
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q4_K_M.gguf|14333925664
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q4_K_S.gguf|13549295904
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q5_K_L.gguf|17178195648
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q5_K_M.gguf|16764001824
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q5_K_S.gguf|16304430624
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q6_K.gguf|19345957760
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q6_K_L.gguf|19671021248
+cognitivecomputations_Dolphin3.0-Mistral-24B-Q8_0.gguf|25054803648
+cognitivecomputations_Dolphin3.0-Mistral-24B-f32/cognitivecomputations_Dolphin3.0-Mistral-24B-f32-00001-of-00003.gguf|39812534176
+cognitivecomputations_Dolphin3.0-Mistral-24B-f32/cognitivecomputations_Dolphin3.0-Mistral-24B-f32-00002-of-00003.gguf|39804691808
+cognitivecomputations_Dolphin3.0-Mistral-24B-f32/cognitivecomputations_Dolphin3.0-Mistral-24B-f32-00003-of-00003.gguf|14680353984
+cognitivecomputations_Dolphin3.0-Mistral-24B.imatrix|10003538

@@ -1,0 +1,16 @@
+# repo: Qwen/Qwen2.5-7B-Instruct-AWQ
+# sha: b25037543e9394b818fdfca67ab2a00ecc7dd641
+# lastModified: 2024-10-09T12:26:45.000Z
+# source: https://huggingface.co/api/models/Qwen/Qwen2.5-7B-Instruct-AWQ?blobs=true
+.gitattributes|1518
+LICENSE|11343
+README.md|6368
+config.json|841
+generation_config.json|243
+merges.txt|1671839
+model-00001-of-00002.safetensors|3996422976
+model-00002-of-00002.safetensors|1574406784
+model.safetensors.index.json|62662
+tokenizer.json|7031645
+tokenizer_config.json|7305
+vocab.json|2776833

@@ -123,6 +123,7 @@ GET /api/analyze/{owner}/{repo}?revision=main&type=model
 GET /api/analyze/{owner}/{repo}?revision=main&type=dataset
 GET /api/analyze/{owner}/{repo}?revision=main&dataset=true
 GET /api/analyze/{owner}/{repo}?revision=main&dataset=false
+GET /api/analyze/{owner}/{repo}?revision=main&analyzer=2
 ```
 
 Without `type` or `dataset`, analysis auto-detects the namespace (model first, then dataset). A name that exists as both returns HTTP 200 with a selection request:
@@ -132,6 +133,8 @@ Without `type` or `dataset`, analysis auto-detects the namespace (model first, t
 ```
 
 `type` is the explicit selector and takes precedence over the legacy `dataset` parameter. `model` probes only the model namespace; `dataset` probes only the dataset namespace. Values are exact; an unknown, repeated, or case-mismatched value returns `400 Invalid repository type`. `type=model&dataset=true` is contradictory and returns `400`; `type=dataset&dataset=true` is consistent. When `type` is present, `dataset=false` does not override it. Without `type`, `dataset=true` forces dataset analysis, while `dataset=false`, other present values, and empty values keep auto-detection.
+
+`analyzer` selects the GGUF analysis pipeline for model analysis: `1` (the default when the parameter is absent) keeps the existing analyzer, and `2` opts into the structural analyzer. Values are exact; an unknown, repeated, or case-mismatched value returns `400 Invalid analyzer`. It applies to GGUF model analysis only: dataset analysis ignores it and returns its usual result, and non-GGUF repositories return the same analysis for both values. With `analyzer=2`, an unrecognized quantization token keeps a structured label (for example `NVFP4` or `Q5_0_XL`) instead of an `Unknown` row, a quantization row's file list names one representative path per unique shard (interchangeable mirrored copies are not listed), copies whose SHA256 (or, without one, size) differs are separate rows, single-file and split forms of one quantization are separate rows, and weight-like non-GGUF files in a GGUF repository appear as non-quantization rows. Identical artifacts mirrored in several directories collapse into one row when their relative layout matches; copies whose directory layout differs can stay separate.
 
 | Response field | Meaning |
 |---|---|

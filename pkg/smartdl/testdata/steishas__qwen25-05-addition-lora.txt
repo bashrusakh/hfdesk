@@ -1,0 +1,8 @@
+# repo: steishas/qwen25-05-addition-lora
+# sha: 69ebb696bc6192aee9f4c1380a8316f422187645
+# lastModified: 2026-12-22T11:34:57.000Z
+# source: https://huggingface.co/api/models/steishas/qwen25-05-addition-lora?blobs=true
+.gitattributes|1519
+README.md|5206
+adapter_config.json|1157
+adapter_model.safetensors|34628576

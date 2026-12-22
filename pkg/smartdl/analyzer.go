@@ -31,13 +31,20 @@ type AnalyzerOptions struct {
 
 	// HTTPClient is an optional custom HTTP client.
 	HTTPClient *http.Client
+
+	// AnalyzerVersion selects the analysis pipeline. 0 and 1 are the default
+	// Analyzer 1; 2 opts into the structural Analyzer 2 GGUF pipeline (later
+	// values are reserved and behave like 2). It only changes GGUF model
+	// analysis; every other repository type keeps Analyzer 1's output.
+	AnalyzerVersion int
 }
 
 // Analyzer analyzes HuggingFace repositories to determine their type and structure.
 type Analyzer struct {
-	token    string
-	endpoint string
-	client   *http.Client
+	token           string
+	endpoint        string
+	client          *http.Client
+	analyzerVersion int
 }
 
 // NewAnalyzer creates a new Analyzer with the given options.
@@ -61,9 +68,10 @@ func NewAnalyzer(opts AnalyzerOptions) *Analyzer {
 	}
 
 	return &Analyzer{
-		token:    opts.Token,
-		endpoint: endpoint,
-		client:   client,
+		token:           opts.Token,
+		endpoint:        endpoint,
+		client:          client,
+		analyzerVersion: opts.AnalyzerVersion,
 	}
 }
 
@@ -182,7 +190,7 @@ func (a *Analyzer) analyzeWithRevision(ctx context.Context, repo string, isDatas
 		a.buildModelChain(ctx, info)
 	}
 
-	populateSelectableItems(info)
+	populateSelectableItemsForVersion(info, a.analyzerVersion)
 
 	// Repositories that keep EXL2/EXL3 bitrate variants on branches may have
 	// no model weights on main. Keep ordinary main-branch analysis unchanged;
@@ -1110,7 +1118,11 @@ func decodeQuantizationHead(content []byte) (map[string]interface{}, error) {
 func (a *Analyzer) analyzeTypeSpecific(info *RepoInfo) {
 	switch info.Type {
 	case TypeGGUF:
-		info.GGUF = analyzeGGUF(info.Files)
+		if a.analyzerVersion >= 2 {
+			info.GGUF = analyzeGGUFV2(info.Files)
+		} else {
+			info.GGUF = analyzeGGUF(info.Files)
+		}
 	case TypeDiffusers:
 		info.Diffusers = analyzeDiffusers(info.Files, info.Metadata)
 	case TypeLoRA:

@@ -1,0 +1,10 @@
+# repo: lmstudio-community/Qwen3-4B-GGUF
+# sha: aaffcf9c16d545f8a889846b98676ddf359aa9e9
+# lastModified: 2025-04-29T14:53:00.000Z
+# source: https://huggingface.co/api/models/lmstudio-community/Qwen3-4B-GGUF?blobs=true
+.gitattributes|1743
+Qwen3-4B-Q3_K_L.gguf|2239785664
+Qwen3-4B-Q4_K_M.gguf|2497280704
+Qwen3-4B-Q6_K.gguf|3306261184
+Qwen3-4B-Q8_0.gguf|4280405184
+README.md|2644
