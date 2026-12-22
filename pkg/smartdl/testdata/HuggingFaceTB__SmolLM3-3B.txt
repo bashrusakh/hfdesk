@@ -1,0 +1,16 @@
+# repo: HuggingFaceTB/SmolLM3-3B
+# sha: fcdab600285a1a9288ed2b08a38e2499bb9cca79
+# lastModified: 2026-12-15T07:46:50.000Z
+# source: https://huggingface.co/api/models/HuggingFaceTB/SmolLM3-3B?blobs=true
+.gitattributes|1570
+README.md|17452
+chat_template.jinja|5572
+config.json|1915
+generation_config.json|182
+model-00001-of-00002.safetensors|4966315264
+model-00002-of-00002.safetensors|1183919744
+model.safetensors.index.json|26899
+notebook.ipynb|317457
+special_tokens_map.json|289
+tokenizer.json|17208819
+tokenizer_config.json|50387

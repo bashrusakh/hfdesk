@@ -1,0 +1,15 @@
+# repo: microsoft/Phi-3-mini-4k-instruct-gguf
+# sha: a64113399c2f6b8ad3e11c394733a2ddadaa7f33
+# lastModified: 2025-12-10T20:22:37.000Z
+# source: https://huggingface.co/api/models/microsoft/Phi-3-mini-4k-instruct-gguf?blobs=true
+.gitattributes|1655
+CODE_OF_CONDUCT.md|444
+LICENSE|1084
+Modelfile_fp16|253
+Modelfile_q4|251
+NOTICE.md|1772
+Phi-3-mini-4k-instruct-fp16.gguf|7643295904
+Phi-3-mini-4k-instruct-q4.gguf|2393231072
+README.md|13629
+SECURITY.md|2656
+data_summary_card.md|4619

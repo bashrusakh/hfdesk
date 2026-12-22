@@ -1,0 +1,8 @@
+# repo: google/gemma-3-4b-it-qat-q4_0-gguf
+# sha: 15f73f5eee9c28f53afefef5723e29680c2fc78a
+# lastModified: 2025-04-11T00:58:36.000Z
+# source: https://huggingface.co/api/models/google/gemma-3-4b-it-qat-q4_0-gguf?blobs=true
+.gitattributes|3529
+README.md|23249
+gemma-3-4b-it-q4_0.gguf|3155051328
+mmproj-model-f16-4B.gguf|851251104

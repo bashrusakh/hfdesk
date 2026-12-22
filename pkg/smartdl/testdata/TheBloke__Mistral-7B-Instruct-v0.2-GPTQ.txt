@@ -1,0 +1,14 @@
+# repo: TheBloke/Mistral-7B-Instruct-v0.2-GPTQ
+# sha: 7532d6bc89ef9300fb39d2d94ed4414ec534b72a
+# lastModified: 2023-12-11T22:46:53.000Z
+# source: https://huggingface.co/api/models/TheBloke/Mistral-7B-Instruct-v0.2-GPTQ?blobs=true
+.gitattributes|1519
+README.md|23050
+config.json|1080
+generation_config.json|111
+model.safetensors|4158662280
+quantize_config.json|186
+special_tokens_map.json|72
+tokenizer.json|1795303
+tokenizer.model|493443
+tokenizer_config.json|1460

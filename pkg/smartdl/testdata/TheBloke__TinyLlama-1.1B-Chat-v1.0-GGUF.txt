@@ -1,0 +1,19 @@
+# repo: TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF
+# sha: 52e7645ba7c309695bec7ac98f4f005b139cf465
+# lastModified: 2023-12-31T21:29:33.000Z
+# source: https://huggingface.co/api/models/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF?blobs=true
+.gitattributes|2385
+README.md|21855
+config.json|33
+tinyllama-1.1b-chat-v1.0.Q2_K.gguf|483116416
+tinyllama-1.1b-chat-v1.0.Q3_K_L.gguf|592500096
+tinyllama-1.1b-chat-v1.0.Q3_K_M.gguf|550819200
+tinyllama-1.1b-chat-v1.0.Q3_K_S.gguf|500315520
+tinyllama-1.1b-chat-v1.0.Q4_0.gguf|637699456
+tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf|668788096
+tinyllama-1.1b-chat-v1.0.Q4_K_S.gguf|643728768
+tinyllama-1.1b-chat-v1.0.Q5_0.gguf|767001984
+tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf|783017344
+tinyllama-1.1b-chat-v1.0.Q5_K_S.gguf|767001984
+tinyllama-1.1b-chat-v1.0.Q6_K.gguf|904385920
+tinyllama-1.1b-chat-v1.0.Q8_0.gguf|1170781568

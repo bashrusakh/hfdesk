@@ -1,0 +1,30 @@
+# repo: unsloth/MiniMax-H3-GGUF
+# sha: babc040eff0084465460ead58fdb8ec44296f8dd
+# lastModified: 2026-10-16T12:52:16.000Z
+# source: https://huggingface.co/api/models/unsloth/MiniMax-H3-GGUF?blobs=true
+.gitattributes|2845
+LICENSE|17604
+NOTICE|1346
+README.md|5324
+assets/h3_gguf_ud_q2_k_xl.gif|2776459
+assets/h3_gguf_ud_q2_k_xl.mp4|3251084
+minimax_h3_fl2va_pruned-Q2_K.gguf|6724190304
+minimax_h3_fl2va_pruned-Q3_K.gguf|8759328864
+minimax_h3_fl2va_pruned-Q4_K.gguf|11420663904
+minimax_h3_fl2va_pruned-Q5_0.gguf|13923170400
+minimax_h3_fl2va_pruned-Q6_K.gguf|16586784864
+minimax_h3_fl2va_pruned-Q8_0.gguf|21437786208
+minimax_h3_fl2va_pruned-UD-Q2_K_XL.gguf|8063029344
+minimax_h3_fl2va_pruned-UD-Q3_K_XL.gguf|9558675552
+minimax_h3_ref2va_pruned-Q2_K.gguf|6678171744
+minimax_h3_ref2va_pruned-Q3_K.gguf|8716105824
+minimax_h3_ref2va_pruned-Q4_K.gguf|11381096544
+minimax_h3_ref2va_pruned-Q5_0.gguf|13889323104
+minimax_h3_ref2va_pruned-Q6_K.gguf|16554313824
+minimax_h3_ref2va_pruned-Q8_0.gguf|21414002784
+qwen3vl_32b_minimax_h3-Q2_K_M.gguf|13102161024
+qwen3vl_32b_minimax_h3-Q4_K_M.gguf|18218065024
+vae/minimax_h3_audio_vae_fp32.safetensors|605254808
+vae/minimax_h3_video_vae_fp16.safetensors|5207808496
+vae/official/minimax_h3_audio_vae_fp32.safetensors|605254808
+vae/official/minimax_h3_video_vae_fp16.safetensors|5207808496

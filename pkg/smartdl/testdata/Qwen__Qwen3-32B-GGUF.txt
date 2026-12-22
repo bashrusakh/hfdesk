@@ -1,0 +1,13 @@
+# repo: Qwen/Qwen3-32B-GGUF
+# sha: 938a7432affaec9157f883a87164e2646ae17555
+# lastModified: 2025-05-09T07:16:46.000Z
+# source: https://huggingface.co/api/models/Qwen/Qwen3-32B-GGUF?blobs=true
+.gitattributes|1803
+LICENSE|11544
+Qwen3-32B-Q4_K_M.gguf|19762149024
+Qwen3-32B-Q5_0.gguf|22635493024
+Qwen3-32B-Q5_K_M.gguf|23214831232
+Qwen3-32B-Q6_K.gguf|26883306112
+Qwen3-32B-Q8_0.gguf|34817718912
+README.md|7497
+params|270

@@ -1,0 +1,23 @@
+# repo: Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF
+# sha: aabba3b4719fd57174013a62edaf77c0accb6708
+# lastModified: 2026-12-20T14:57:18.000Z
+# source: https://huggingface.co/api/models/Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF?blobs=true
+.gitattributes|2950
+LICENSE|11544
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf|55725521120
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-NVFP4.gguf|16358746144
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-Q8_0.gguf|29612982336
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_M.gguf|12251578656
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XS.gguf|11508309792
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XXS.gguf|10740580128
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_M.gguf|13354025248
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_XXS.gguf|13124419872
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ4_XS.gguf|15678766368
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q2_K_XL.gguf|12439331104
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q3_K_XL.gguf|14115152160
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q4_K_XL.gguf|15686273120
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_L.gguf|19768552224
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_M.gguf|19194299168
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_XL.gguf|21777060128
+Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q6_K_XL.gguf|26245435936
+README.md|12186
