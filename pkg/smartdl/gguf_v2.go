@@ -80,10 +80,10 @@ func ggufV2Segments(name string) []string {
 // splitSuffixPattern.
 var ggufV2PartSuffixPattern = regexp.MustCompile(`(?i)[-_. ]part[-_]?(\d+)(?:[-_ ]of[-_ ](\d+))?$`)
 
-// ggufV2ParamCountPattern matches parameter-count segments (7B, 1.5B, A3B).
-// They bound the quant chain: a parameter count is model identity, never a
-// quantization descriptor.
-var ggufV2ParamCountPattern = regexp.MustCompile(`(?i)^A?\d+(?:\.\d+)?B$`)
+// ggufV2ParamCountPattern matches parameter-count segments (7B, 1.5B, A3B,
+// 8x7B). They bound the quant chain: a parameter count is model identity, never
+// a quantization descriptor.
+var ggufV2ParamCountPattern = regexp.MustCompile(`(?i)^(?:A?\d+(?:\.\d+)?|\d+x\d+)B$`)
 
 // ggufV2ArtifactStem removes the shard suffix (the shared "N-of-M" grammar,
 // the "partN" forms, and the legacy .gguf-split extension) and the GGUF
@@ -141,6 +141,21 @@ var ggufV2ChainModifiers = map[string]bool{
 	"BALANCED": true,
 	"COMPACT":  true,
 	"MINI":     true,
+}
+
+// ggufV2ModelQualifiers are natural-language words that qualify a model (its
+// tuning stage or conversational variant) rather than its weight encoding. The
+// anchorless fallback must never turn one of them into a quantization label.
+var ggufV2ModelQualifiers = map[string]bool{
+	"INSTRUCT":  true,
+	"CHAT":      true,
+	"BASE":      true,
+	"IT":        true,
+	"SFT":       true,
+	"DPO":       true,
+	"RLHF":      true,
+	"THINKING":  true,
+	"REASONING": true,
 }
 
 // ggufV2RoleSegment reports whether a segment is an artifact-role word that
@@ -217,6 +232,27 @@ func ggufV2LeftChainSegment(seg string) bool {
 	return ggufV2StrongQuant(seg) || ggufV2ChainModifiers[s] || ggufV2LeftAtom(seg)
 }
 
+// ggufV2FallbackSegment reports whether seg can start an anchorless chain. A
+// descriptor is letter+digit mixed (ZZ9), a known chain modifier (FAST), a
+// quant-family or suffix atom, or an alphabetic format word (DSpark). Pure
+// numbers (2024), parameter counts (8B, 8x7B), role words and model qualifiers
+// (INSTRUCT) are identity, never descriptors.
+func ggufV2FallbackSegment(seg string) bool {
+	s := strings.ToUpper(seg)
+	if allDigits([]byte(s)) || ggufV2ParamCountPattern.MatchString(s) || ggufV2RoleSegment(seg) || ggufV2ModelQualifiers[s] {
+		return false
+	}
+	if ggufV2HasLetterAndDigit(s) || ggufV2ChainModifiers[s] || ggufV2StrongQuant(seg) || ggufV2SuffixAtom(seg) {
+		return true
+	}
+	for _, r := range s {
+		if !unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return s != ""
+}
+
 // ggufV2QuantChain locates the quant-descriptor chain inside segs. It returns
 // the half-open segment range and whether a strong quant family anchored it.
 // Without an anchor it falls back to the trailing descriptor-shaped run so a
@@ -240,10 +276,11 @@ func ggufV2QuantChain(segs []string) (start, end int, strong bool) {
 		if end == 0 {
 			return 0, 0, false
 		}
-		// A parameter count is model identity, never a quant descriptor, and
-		// an anchorless fallback has nothing to bound it from the left:
-		// "Llama-3.1-8B" must stay Unknown instead of becoming an "8B" row.
-		if ggufV2ParamCountPattern.MatchString(strings.ToUpper(segs[end-1])) {
+		// The fallback tail must be descriptor-shaped: a parameter count, pure
+		// number, role word or model qualifier is identity, and an anchorless
+		// fallback has nothing to bound it from the left ("Llama-3.1-8B",
+		// "Mixtral-8x7B-v0.1", "model-2024" and "...-Instruct" stay Unknown).
+		if !ggufV2FallbackSegment(segs[end-1]) {
 			return 0, 0, false
 		}
 		start = end - 1
@@ -334,35 +371,49 @@ func parseGGUFV2Descriptor(f FileInfo) ggufV2Descriptor {
 	}
 }
 
+// ggufV2QualityAliases maps parsed descriptor spellings to the Analyzer 1 table
+// keys that carry their quality rating. Only enrichment is translated; display
+// labels stay exactly as parsed.
+var ggufV2QualityAliases = map[string]string{
+	"FP16":  "F16",
+	"FP32":  "F32",
+	"MXFP4": "MXFP4_MOE",
+}
+
+// ggufV2QualityFor looks one candidate key up in the Analyzer 1 quality tables,
+// following a spelling alias when the parsed form is not itself a key.
+func ggufV2QualityFor(key string) (int, string, bool) {
+	if alias, ok := ggufV2QualityAliases[key]; ok {
+		key = alias
+	}
+	quality, ok := quantQuality[key]
+	if !ok {
+		return 0, "", false
+	}
+	desc := quantDescriptions[key]
+	if desc == "" {
+		desc = "GGUF quantization"
+	}
+	return quality, desc, true
+}
+
 // ggufV2QualityAndDescription enriches a structured chain from the existing
 // Analyzer 1 maps when a known base is recognizable, and otherwise returns a
 // neutral rating and a generic description. It never returns the literal
 // "Unknown" description.
 func ggufV2QualityAndDescription(label string) (int, string) {
 	base := strings.TrimPrefix(label, "UD_")
-	if quality, ok := quantQuality[base]; ok {
-		desc := quantDescriptions[base]
-		if desc == "" {
-			desc = "GGUF quantization"
-		}
+	if quality, desc, ok := ggufV2QualityFor(base); ok {
 		return quality, desc
 	}
 	atoms := strings.Split(base, "_")
 	for i := len(atoms); i >= 1; i-- {
-		if quality, ok := quantQuality[strings.Join(atoms[:i], "_")]; ok {
-			desc := quantDescriptions[strings.Join(atoms[:i], "_")]
-			if desc == "" {
-				desc = "GGUF quantization"
-			}
+		if quality, desc, ok := ggufV2QualityFor(strings.Join(atoms[:i], "_")); ok {
 			return quality, desc
 		}
 	}
 	for i := 1; i < len(atoms); i++ {
-		if quality, ok := quantQuality[strings.Join(atoms[i:], "_")]; ok {
-			desc := quantDescriptions[strings.Join(atoms[i:], "_")]
-			if desc == "" {
-				desc = "GGUF quantization"
-			}
+		if quality, desc, ok := ggufV2QualityFor(strings.Join(atoms[i:], "_")); ok {
 			return quality, desc
 		}
 	}
@@ -417,20 +468,42 @@ func ggufV2FilePaths(files []FileInfo) []string {
 	return paths
 }
 
-// ggufV2Sharded reports whether name carries a recognized shard suffix, so the
-// single-file and split forms of one quantization are never one artifact.
-func ggufV2Sharded(name string) bool {
+// ggufV2ShardKey describes how one file belongs to an artifact: the stem with
+// every recognized shard suffix removed, whether the file is a split shard, and
+// the shard total declared by an N-of-M suffix. The stem keeps the original
+// spelling (separators, case), so same-directory files that normalize to one
+// quant label but are different artifacts never share a candidate. The suffix
+// grammar is applied after removing the extension, so non-GGUF shards such as
+// model-00001-of-00002.safetensors group like GGUF ones.
+func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 	base := filepath.Base(name)
-	if stripSplitSuffix(base) != base {
-		return true
+	stem = strings.TrimSuffix(base, filepath.Ext(base))
+	if isGGUFFileName(base) {
+		stem = ggufV2ArtifactStem(base)
 	}
-	return ggufV2PartSuffixPattern.MatchString(trimGGUFSuffix(base))
+	for {
+		previous := stem
+		stem = stripSplitSuffix(stem)
+		if loc := ggufV2PartSuffixPattern.FindStringIndex(stem); loc != nil {
+			stem = stem[:loc[0]]
+		}
+		if stem == previous {
+			break
+		}
+	}
+	if shard, ok := ParseGGUFSplitShard(strings.TrimSuffix(base, filepath.Ext(base))); ok {
+		return stem, true, shard.Total
+	}
+	return stem, ggufV2PartSuffixPattern.MatchString(strings.TrimSuffix(base, filepath.Ext(base))), 0
 }
 
 // ggufV2MirrorPartitions splits one structural group into artifact rows. Files
-// form a candidate artifact per directory and shard shape (a complete single
-// file is not the same artifact as a split form), and candidates merge only
-// when their sorted unique file identities agree. Exact mirrors therefore
+// form a candidate artifact per directory, raw artifact stem and shard shape (a
+// complete single file is not the same artifact as a split form, two split sets
+// with different shard totals are different artifacts, and same-directory
+// spellings such as model-Q4_K_M.gguf and model_Q4_K_M.gguf are different
+// artifacts even when they normalize to one descriptor), and candidates merge
+// only when their sorted unique file identities agree. Exact mirrors therefore
 // collapse into one row, while same-named copies with different content or
 // size stay separate rows.
 func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
@@ -445,11 +518,8 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 		if f.Path == "" {
 			dir = filepath.Dir(f.Name)
 		}
-		shard := "single"
-		if ggufV2Sharded(f.Name) {
-			shard = "split"
-		}
-		key := dir + "\x00" + shard
+		stem, split, total := ggufV2ShardKey(f.Name)
+		key := dir + "\x00" + strconv.FormatBool(split) + "\x00" + stem + "\x00" + strconv.Itoa(total)
 		if _, ok := sets[key]; !ok {
 			order = append(order, key)
 		}
@@ -584,6 +654,7 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 
 	var llmFiles []FileInfo
 	var adapterFiles []FileInfo
+	var draftFiles []FileInfo
 	for _, f := range files {
 		if !isGGUFFileName(f.Name) {
 			continue
@@ -603,15 +674,17 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 			continue
 		}
 		if ggufV2DraftFile(f) {
+			draftFiles = append(draftFiles, f)
 			continue
 		}
 		llmFiles = append(llmFiles, f)
 	}
 
-	// Adapter-only repositories still produce GGUF info: the model-provenance
-	// chain and upstream discovery are gated on it, and adapters never become
-	// quantization rows (they are extra variant items).
-	if len(llmFiles) == 0 && len(info.MMProjFiles) == 0 && len(adapterFiles) == 0 {
+	// Role-only repositories (adapter or draft GGUFs without ordinary weights)
+	// still produce GGUF info: the model-provenance chain and upstream
+	// discovery are gated on it, and those artifacts never become quantization
+	// rows (they are extra variant items).
+	if len(llmFiles) == 0 && len(info.MMProjFiles) == 0 && len(adapterFiles) == 0 && len(draftFiles) == 0 {
 		return nil
 	}
 
@@ -621,8 +694,10 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 		nameSource = llmFiles[0].Name
 	case len(info.MMProjFiles) > 0:
 		nameSource = info.MMProjFiles[0].Name
-	default:
+	case len(adapterFiles) > 0:
 		nameSource = adapterFiles[0].Name
+	default:
+		nameSource = draftFiles[0].Name
 	}
 	if matches := modelNamePattern.FindStringSubmatch(nameSource); len(matches) > 1 {
 		info.ModelName = strings.ReplaceAll(matches[1], "-", " ")
@@ -674,14 +749,17 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 }
 
 // ggufV2AuxiliaryFile reports whether a non-GGUF companion is auxiliary state
-// rather than model weights: tokenizer vocabularies, training arguments and
-// optimizer state share weight-like extensions (.bin/.pt) but are not
-// downloadable weight choices. Segments are delimiter-bounded, so a real weight
-// named model.bin or weights.pt stays listed.
+// rather than model weights: tokenizer vocabularies, training arguments,
+// optimizer state and the checkpoint bookkeeping files of a training run
+// (scheduler, scaler, RNG state, trainer state) share weight-like extensions
+// (.bin/.pt/.pth) but are not downloadable weight choices. Segments are
+// delimiter-bounded, so a real weight named model.bin or weights.pt stays
+// listed.
 func ggufV2AuxiliaryFile(name string) bool {
 	for _, seg := range ggufV2Segments(filepath.Base(name)) {
 		switch strings.ToLower(seg) {
-		case "tokenizer", "training", "optimizer", "args":
+		case "tokenizer", "training", "optimizer", "optim", "args",
+			"scheduler", "scaler", "rng", "trainer":
 			return true
 		}
 	}
@@ -729,7 +807,9 @@ func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 		if !ggufV2WeightExtension(ext) || ggufV2AuxiliaryFile(f.Name) {
 			continue
 		}
-		stem := strings.TrimSuffix(f.Name, filepath.Ext(f.Name))
+		// Group split shards by their shard-stable stem while each row keeps the
+		// exact repository paths of its files.
+		stem, _, _ := ggufV2ShardKey(f.Name)
 		add("format\x00"+ext+"\x00"+strings.ToLower(stem), "format", stem, ext, "", f)
 	}
 

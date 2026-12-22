@@ -201,6 +201,47 @@ func TestGGUFV2MirrorIdentityPartitionsArtifacts(t *testing.T) {
 	})
 }
 
+// TestGGUFV2SameDirectoryDistinctArtifactsStaySeparate pins the candidate-key
+// refinement: files in one directory form one candidate only when they belong
+// to the same artifact (same raw stem and, for split sets, same shard total).
+func TestGGUFV2SameDirectoryDistinctArtifactsStaySeparate(t *testing.T) {
+	t.Run("dash and underscore spellings", func(t *testing.T) {
+		info := analyzeGGUFV2([]FileInfo{
+			{Name: "model-Q4_K_M.gguf", Path: "model-Q4_K_M.gguf", Size: 100},
+			{Name: "model_Q4_K_M.gguf", Path: "model_Q4_K_M.gguf", Size: 100},
+		})
+		if info == nil || len(info.Quantizations) != 2 {
+			t.Fatalf("got %+v, want two rows: one normalized descriptor is not one artifact", info)
+		}
+		for _, q := range info.Quantizations {
+			if q.Parts != 1 || len(q.Files) != 1 || q.File.Size != 100 {
+				t.Fatalf("row %+v merged distinct same-directory artifacts", q)
+			}
+		}
+	})
+
+	t.Run("two split totals", func(t *testing.T) {
+		var files []FileInfo
+		for _, total := range []int{2, 3} {
+			for i := 1; i <= total; i++ {
+				name := fmt.Sprintf("model-Q4_K_M-%05d-of-%05d.gguf", i, total)
+				files = append(files, FileInfo{Name: name, Path: name, Size: 100})
+			}
+		}
+		info := analyzeGGUFV2(files)
+		if info == nil || len(info.Quantizations) != 2 {
+			t.Fatalf("got %+v, want one row per shard set", info)
+		}
+		// Largest first: the 3-shard set (300) precedes the 2-shard set (200).
+		if got := info.Quantizations[0]; got.Parts != 3 || got.File.Size != 300 {
+			t.Fatalf("first row = %+v, want the 3-shard set", got)
+		}
+		if got := info.Quantizations[1]; got.Parts != 2 || got.File.Size != 200 {
+			t.Fatalf("second row = %+v, want the 2-shard set", got)
+		}
+	})
+}
+
 // TestGGUFV2ExtraGroupsKeepMirrorIdentity covers the same partition rule for
 // the non-quantization (format/adapter) rows.
 func TestGGUFV2ExtraGroupsKeepMirrorIdentity(t *testing.T) {
@@ -335,6 +376,35 @@ func TestGGUFV2AuxiliaryFilesAreNotWeights(t *testing.T) {
 	}
 }
 
+// TestGGUFV2TrainingStateFilesAreNotWeights pins the checkpoint-bookkeeping
+// family: scheduler, scaler, RNG, optimizer and trainer state share weight-like
+// extensions but are never downloadable weight choices, while real weight names
+// stay listed.
+func TestGGUFV2TrainingStateFilesAreNotWeights(t *testing.T) {
+	for _, name := range []string{
+		"scheduler.pt", "scaler.pt", "rng_state.pth", "rng_state_0.pth",
+		"optim.pt", "trainer_state.bin",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !ggufV2AuxiliaryFile(name) {
+				t.Fatalf("ggufV2AuxiliaryFile(%q) = false, want training state excluded", name)
+			}
+			for _, item := range ggufV2ExtraItems([]FileInfo{{Name: name, Path: name, Size: 1}}) {
+				for _, path := range item.Files {
+					if path == name {
+						t.Fatalf("training-state file %q became a weight row %+v", name, item)
+					}
+				}
+			}
+		})
+	}
+	for _, name := range []string{"model.bin", "weights.pt", "weights.pth"} {
+		if ggufV2AuxiliaryFile(name) {
+			t.Fatalf("real weight %q was classified as auxiliary state", name)
+		}
+	}
+}
+
 // TestGGUFV2CustomRuntimeNeverAutoRecommended pins the runtime exclusion for a
 // structured label: a chain carrying a PTQ*/PQ* base keeps its full display
 // label but is never recommended, with or without a RAM budget. A standard
@@ -406,6 +476,35 @@ func TestGGUFV2ParameterCountNeverBecomesQuantLabel(t *testing.T) {
 	}
 }
 
+// TestGGUFV2AnchorlessFallbackNeedsDescriptorShape pins the fallback contract:
+// a trailing segment is a descriptor only when it is descriptor-shaped. Model
+// qualifiers, parameter counts (including the MoE 8x7B form) and pure numbers
+// stay Unknown, while invented format tokens keep a structured label.
+func TestGGUFV2AnchorlessFallbackNeedsDescriptorShape(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"Qwen3-30B-A3B-Instruct.gguf", "Unknown"},
+		{"Mixtral-8x7B-v0.1.gguf", "Unknown"},
+		{"Mixtral-8x7B.gguf", "Unknown"},
+		{"model-2024.gguf", "Unknown"},
+		{"model.gguf", "Unknown"},
+		{"model-ZZ9_XL.gguf", "ZZ9_XL"},
+		{"DeepSeek-V4.1-Flash-1214-DSpark.gguf", "DSPARK"},
+		{"model-NVFP4.gguf", "NVFP4"},
+		{"model-Q5_0_XL.gguf", "Q5_0_XL"},
+		{"model-FAST.gguf", "FAST"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := analyzeGGUFV2([]FileInfo{{Name: tc.name, Path: tc.name, Size: 1}})
+			if info == nil || len(info.Quantizations) != 1 {
+				t.Fatalf("analyzeGGUFV2(%q) = %+v, want one row", tc.name, info)
+			}
+			if got := info.Quantizations[0].Name; got != tc.want {
+				t.Fatalf("label = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestGGUFV2ArtifactSignaturePartitions covers the full artifact-signature
 // partition: a single-file form and a split form of one quant stay separate,
 // SHA256 separates equal name+size files with different content, and equal
@@ -463,6 +562,33 @@ func TestGGUFV2ArtifactSignaturePartitions(t *testing.T) {
 	})
 }
 
+// TestGGUFV2QualityAliases pins the enrichment-only alias map: a parsed
+// spelling borrows the quality of its canonical table key while the display
+// label stays exactly as parsed.
+func TestGGUFV2QualityAliases(t *testing.T) {
+	for _, tc := range []struct{ label, canonical string }{
+		{"FP16", "F16"},
+		{"FP32", "F32"},
+		{"MXFP4", "MXFP4_MOE"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			wantQuality, _ := ggufV2QualityAndDescription(tc.canonical)
+			gotQuality, _ := ggufV2QualityAndDescription(tc.label)
+			if gotQuality != wantQuality {
+				t.Fatalf("quality(%q) = %d, want %d from %q", tc.label, gotQuality, wantQuality, tc.canonical)
+			}
+			name := "model-" + tc.label + ".gguf"
+			info := analyzeGGUFV2([]FileInfo{{Name: name, Path: name, Size: 1}})
+			if info == nil || len(info.Quantizations) != 1 {
+				t.Fatalf("analyzeGGUFV2(%q) = %+v, want one row", name, info)
+			}
+			if got := info.Quantizations[0].Name; got != tc.label {
+				t.Fatalf("label = %q, want the parsed spelling %q", got, tc.label)
+			}
+		})
+	}
+}
+
 // TestGGUFV2ExtraGroupsUseArtifactSignature covers the same partition rule for
 // the non-quantization (format/adapter) rows.
 func TestGGUFV2ExtraGroupsUseArtifactSignature(t *testing.T) {
@@ -493,6 +619,35 @@ func TestGGUFV2ExtraGroupsUseArtifactSignature(t *testing.T) {
 			t.Fatalf("row = %+v, want one representative and no summed stale copies", items[0])
 		}
 	})
+}
+
+// TestGGUFV2FormatShardsGroupByArtifact pins that split non-GGUF weight shards
+// form one row per artifact (the shard suffix is stripped from the grouping
+// stem) while the row keeps every exact shard path.
+func TestGGUFV2FormatShardsGroupByArtifact(t *testing.T) {
+	for _, ext := range []string{"safetensors", "bin"} {
+		t.Run(ext, func(t *testing.T) {
+			first := fmt.Sprintf("model-00001-of-00002.%s", ext)
+			second := fmt.Sprintf("model-00002-of-00002.%s", ext)
+			items := ggufV2ExtraItems([]FileInfo{
+				{Name: first, Path: first, Size: 100},
+				{Name: second, Path: second, Size: 200},
+			})
+			if len(items) != 1 {
+				t.Fatalf("got %d format rows, want 1: %+v", len(items), items)
+			}
+			item := items[0]
+			if item.Category != "format" {
+				t.Fatalf("category = %q, want format", item.Category)
+			}
+			if item.Size != 300 {
+				t.Fatalf("size = %d, want both shards 300", item.Size)
+			}
+			if got, want := strings.Join(item.Files, ","), first+","+second; got != want {
+				t.Fatalf("Files = %v, want the exact shard paths %v", item.Files, want)
+			}
+		})
+	}
 }
 
 // TestGGUFV2AdapterOnlyRepoKeepsModelInfo pins that a repo holding only adapter
@@ -585,6 +740,99 @@ func TestGGUFV2AdapterOnlyRepoBuildsModelChain(t *testing.T) {
 	}
 	if chain[0].Repo != "owner/base" || chain[1].Repo != "owner/adapter" || !chain[1].IsCurrent || chain[1].Relation != "adapter" {
 		t.Fatalf("model chain = %+v, want owner/base then the current adapter repo", chain)
+	}
+}
+
+// TestGGUFV2DraftOnlyRepoKeepsModelInfo pins that a repo holding only draft
+// GGUFs still yields GGUF info with model name and parameter count derived
+// from the draft name, and keeps the draft as a variant row without
+// quantization membership.
+func TestGGUFV2DraftOnlyRepoKeepsModelInfo(t *testing.T) {
+	files := []FileInfo{
+		{Name: "MyModel-7B-Q4_K_M-draft.gguf", Path: "draft/MyModel-7B-Q4_K_M-draft.gguf", Size: 100},
+	}
+	info := analyzeGGUFV2(files)
+	if info == nil {
+		t.Fatal("analyzeGGUFV2 returned nil for a draft-only repository")
+	}
+	if got, want := info.ModelName, "MyModel 7B"; got != want {
+		t.Fatalf("ModelName = %q, want %q", got, want)
+	}
+	if got, want := info.ParameterCount, "7B"; got != want {
+		t.Fatalf("ParameterCount = %q, want %q", got, want)
+	}
+	for _, q := range info.Quantizations {
+		for _, path := range q.Files {
+			if path == files[0].Path {
+				t.Fatalf("draft %q became quantization %q", path, q.Name)
+			}
+		}
+	}
+	variantRows := 0
+	for _, item := range GGUFV2ToSelectableItems(info, files) {
+		for _, path := range item.Files {
+			if path != files[0].Path {
+				continue
+			}
+			variantRows++
+			if item.Category == "quantization" {
+				t.Fatalf("draft row category = %q, want a non-quantization category", item.Category)
+			}
+		}
+	}
+	if variantRows != 1 {
+		t.Fatalf("got %d selectable rows for the draft, want 1", variantRows)
+	}
+}
+
+// TestGGUFV2DraftOnlyRepoBuildsModelChain proves the draft-only info keeps the
+// lineage path alive: the chain is populated from card metadata exactly as it
+// would be for a repo with ordinary weights.
+func TestGGUFV2DraftOnlyRepoBuildsModelChain(t *testing.T) {
+	files := []FileInfo{
+		{Name: "MyModel-7B-Q4_K_M-draft.gguf", Path: "draft/MyModel-7B-Q4_K_M-draft.gguf", Size: 100},
+	}
+	tree := make([]map[string]any, 0, len(files))
+	for _, f := range files {
+		tree = append(tree, map[string]any{"type": "file", "path": f.Path, "size": f.Size})
+	}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/datasets/"):
+			http.NotFound(w, r)
+		case r.URL.Path == "/api/models/owner/draft":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       "owner/draft",
+				"tags":     []string{"base_model:finetune:owner/base"},
+				"cardData": map[string]any{"base_model": "owner/base"},
+			})
+		case r.URL.Path == "/api/models/owner/base":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "owner/base"})
+		case strings.Contains(r.URL.Path, "/tree/"):
+			_ = json.NewEncoder(w).Encode(tree)
+		case strings.HasSuffix(r.URL.Path, "/revision/main"):
+			_ = json.NewEncoder(w).Encode(map[string]string{"sha": strings.Repeat("a", 40)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hub.Close()
+
+	analyzer := NewAnalyzer(AnalyzerOptions{Endpoint: hub.URL, HTTPClient: hub.Client(), AnalyzerVersion: 2})
+	info, err := analyzer.AnalyzeWithRevision(context.Background(), "owner/draft", false, "main")
+	if err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+	if info.GGUF == nil {
+		t.Fatal("GGUF info is nil, so the model chain was never built")
+	}
+	chain := info.GGUF.ModelChain
+	if len(chain) != 2 {
+		t.Fatalf("model chain = %+v, want base and current", chain)
+	}
+	if chain[0].Repo != "owner/base" || chain[1].Repo != "owner/draft" || !chain[1].IsCurrent {
+		t.Fatalf("model chain = %+v, want owner/base then the current draft repo", chain)
 	}
 }
 
