@@ -1408,6 +1408,9 @@
 
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
+    // Outcomes are announced once, by the toast itself: errors assertively,
+    // information and success politely. The container stays a plain landmark.
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
 
     const text = document.createElement('span');
     text.className = 'toast-message';

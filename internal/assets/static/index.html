@@ -28,7 +28,7 @@
       </div>
 
       <nav class="nav">
-        <a href="#" class="nav-item active" data-page="models">
+        <a href="#" class="nav-item active" data-page="models" aria-current="page">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
           </svg>
@@ -76,7 +76,8 @@
         </div>
         <div class="version" id="appVersion"></div>
       </div>
-      <div class="sidebar-resize-handle" id="sidebarResizeHandle"></div>
+      <div class="sidebar-resize-handle" id="sidebarResizeHandle" role="separator" tabindex="0"
+           aria-orientation="vertical" aria-label="Resize sidebar"></div>
     </aside>
 
     <!-- Main Content -->
@@ -93,7 +94,7 @@
                   <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
                 </svg>
                 <input id="analyzeInput" class="models-search-input" type="text"
-                       placeholder="Search or paste repo ID…"
+                       placeholder="Search or paste repo ID…" aria-label="Search or paste repository ID"
                        autocomplete="off" spellcheck="false">
                 <span id="modelsSpinner" class="models-spinner" style="display:none">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" class="spin">
@@ -108,13 +109,13 @@
                 </button>
               </div>
               <div class="models-filter-row">
-                <select id="modelsSortSelect" class="models-select">
+                <select id="modelsSortSelect" class="models-select" aria-label="Sort models by">
                   <option value="downloads">↓ Downloads</option>
                   <option value="likes">♥ Likes</option>
                   <option value="trendingScore">🔥 Trending</option>
                   <option value="lastModified">🕐 Updated</option>
                 </select>
-                <select id="modelsTypeSelect" class="models-select">
+                <select id="modelsTypeSelect" class="models-select" aria-label="Filter models by type">
                   <option value="">All types</option>
                   <option value="text-generation">Text Generation</option>
                   <option value="text-to-image">Text to Image</option>
@@ -137,7 +138,8 @@
           </div>
 
           <!-- ── Right: detail / analyze panel ── -->
-          <div class="models-list-resize-handle" id="modelsListResizeHandle" aria-hidden="true"></div>
+          <div class="models-list-resize-handle" id="modelsListResizeHandle" role="separator" tabindex="0"
+               aria-orientation="vertical" aria-label="Resize model list"></div>
           <div class="models-detail-panel">
             <!-- Detail header (shown when model selected) -->
             <div id="modelsDetailHeader" class="models-detail-header" style="display:none">
@@ -253,18 +255,18 @@
         </header>
 
         <div class="speed-bar" id="speedBar" title="Total download speed cap across all jobs. Applies instantly.">
-          <span class="speed-label">Speed limit</span>
+          <label class="speed-label" for="maxSpeedJobs">Speed limit</label>
           <div class="speed-presets" id="speedPresetsJobs">
-            <button type="button" class="speed-btn" data-mbit="5">5</button>
-            <button type="button" class="speed-btn" data-mbit="15">15</button>
-            <button type="button" class="speed-btn" data-mbit="25">25</button>
-            <button type="button" class="speed-btn" data-mbit="50">50</button>
-            <button type="button" class="speed-btn" data-mbit="0">&infin;</button>
+            <button type="button" class="speed-btn" data-mbit="5" aria-pressed="false">5</button>
+            <button type="button" class="speed-btn" data-mbit="15" aria-pressed="false">15</button>
+            <button type="button" class="speed-btn" data-mbit="25" aria-pressed="false">25</button>
+            <button type="button" class="speed-btn" data-mbit="50" aria-pressed="false">50</button>
+            <button type="button" class="speed-btn" data-mbit="0" aria-pressed="false">&infin;</button>
           </div>
           <div class="speed-divider"></div>
           <div class="speed-input">
-            <input type="text" inputmode="decimal" id="maxSpeedJobs" placeholder="&infin;">
-            <span class="speed-unit">Mbit/s</span>
+            <input type="text" inputmode="decimal" id="maxSpeedJobs" placeholder="&infin;" aria-describedby="maxSpeedJobsUnit">
+            <span class="speed-unit" id="maxSpeedJobsUnit">Mbit/s</span>
           </div>
           <span class="speed-current">Current: <strong id="speedGaugeText">0.0 Mbit/s</strong></span>
         </div>
@@ -365,17 +367,17 @@
             <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
               <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
             </svg>
-            <input type="text" id="cacheSearch" placeholder="Search repositories..." autocomplete="off">
+            <input type="text" id="cacheSearch" placeholder="Search repositories..." aria-label="Search cached repositories" autocomplete="off">
           </div>
           <div class="cache-filters">
-            <button class="filter-btn active" data-filter="all">All</button>
-            <button class="filter-btn" data-filter="model">
+            <button class="filter-btn active" data-filter="all" aria-pressed="true">All</button>
+            <button class="filter-btn" data-filter="model" aria-pressed="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
                 <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
               </svg>
               Models
             </button>
-            <button class="filter-btn" data-filter="dataset">
+            <button class="filter-btn" data-filter="dataset" aria-pressed="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
                 <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
                 <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
@@ -392,13 +394,13 @@
             </select>
           </div>
           <div class="cache-view-toggle">
-            <button class="view-btn" data-view="grid" title="Grid view">
+            <button class="view-btn" data-view="grid" title="Grid view" aria-pressed="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
                 <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
               </svg>
             </button>
-            <button class="view-btn active" data-view="list" title="List view">
+            <button class="view-btn active" data-view="list" title="List view" aria-pressed="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/>
                 <line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/>
@@ -560,6 +562,12 @@
               </label>
             </div>
             <div class="sync-actions-row">
+              <button class="btn btn-primary btn-lg" id="mirrorPushBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
+                  <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
+                </svg>
+                Push to Target
+              </button>
               <button class="btn btn-outline btn-lg" id="mirrorDiffBtn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
                   <circle cx="12" cy="12" r="10"/>
@@ -567,12 +575,6 @@
                   <line x1="12" y1="16" x2="12.01" y2="16"/>
                 </svg>
                 Compare
-              </button>
-              <button class="btn btn-primary btn-lg" id="mirrorPushBtn">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-                  <line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>
-                </svg>
-                Push to Target
               </button>
               <button class="btn btn-secondary btn-lg" id="mirrorPullBtn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
@@ -598,19 +600,19 @@
               <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
                 <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
               </svg>
-              <input type="text" id="diffSearch" placeholder="Search repositories..." autocomplete="off">
+              <input type="text" id="diffSearch" placeholder="Search repositories..." aria-label="Search repositories in comparison" autocomplete="off">
             </div>
             <div class="diff-filters">
-              <button class="filter-btn active" data-diff-filter="all">All</button>
-              <button class="filter-btn" data-diff-filter="missing">
+              <button class="filter-btn active" data-diff-filter="all" aria-pressed="true">All</button>
+              <button class="filter-btn" data-diff-filter="missing" aria-pressed="false">
                 <span class="filter-dot filter-dot-warning"></span>
                 To Push
               </button>
-              <button class="filter-btn" data-diff-filter="extra">
+              <button class="filter-btn" data-diff-filter="extra" aria-pressed="false">
                 <span class="filter-dot filter-dot-info"></span>
                 Extra
               </button>
-              <button class="filter-btn" data-diff-filter="outdated">
+              <button class="filter-btn" data-diff-filter="outdated" aria-pressed="false">
                 <span class="filter-dot filter-dot-muted"></span>
                 Outdated
               </button>
@@ -717,7 +719,8 @@
           </div>
           <div class="page-actions">
             <button class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
-            <button class="btn btn-ghost btn-sm" id="resetSettingsBtn">Reset defaults</button>
+            <span class="page-actions-divider" aria-hidden="true"></span>
+            <button class="btn btn-ghost" id="resetSettingsBtn">Reset defaults</button>
           </div>
         </header>
 
@@ -845,11 +848,11 @@
                   <label for="maxSpeed" title="Total download speed cap across all files and connections. Pick a preset or type a value. Empty = unlimited.">Max speed</label>
                   <div class="settings-control speed-control">
                     <div class="speed-presets" id="speedPresets">
-                      <button type="button" class="speed-btn" data-mbit="5">5</button>
-                      <button type="button" class="speed-btn" data-mbit="15">15</button>
-                      <button type="button" class="speed-btn" data-mbit="25">25</button>
-                      <button type="button" class="speed-btn" data-mbit="50">50</button>
-                      <button type="button" class="speed-btn" data-mbit="0">Unlim</button>
+                      <button type="button" class="speed-btn" data-mbit="5" aria-pressed="false">5</button>
+                      <button type="button" class="speed-btn" data-mbit="15" aria-pressed="false">15</button>
+                      <button type="button" class="speed-btn" data-mbit="25" aria-pressed="false">25</button>
+                      <button type="button" class="speed-btn" data-mbit="50" aria-pressed="false">50</button>
+                      <button type="button" class="speed-btn" data-mbit="0" aria-pressed="false">Unlim</button>
                     </div>
                     <div class="speed-field">
                       <div class="stepper-control">
@@ -992,7 +995,7 @@
 
   <!-- Modal -->
   <div class="modal-backdrop" id="modalBackdrop">
-    <div class="modal" id="modal">
+    <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-header">
         <h3 id="modalTitle">Preview</h3>
         <button class="modal-close" id="modalClose" aria-label="Close dialog">&times;</button>
