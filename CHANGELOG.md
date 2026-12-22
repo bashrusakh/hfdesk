@@ -7,6 +7,7 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Changed
 
+- The web UI is more keyboard- and screen-reader-accessible: buttons follow their form type (dialog actions in the footer with the primary action first), dialogs contain and restore focus, navigation and toggle groups expose their state, clickable cache/model/target rows work with Enter and Space, form fields have programmatic names, the sidebar and model-list resize handles are keyboard separators, and Save and the mirror actions are single-flight (#304).
 - The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
 
 ### Fixed

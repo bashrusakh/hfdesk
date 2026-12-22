@@ -1926,15 +1926,13 @@ async function loadRepositoryDetails(entry) {
 
   // A new navigation supersedes any picker from the previous one. Dismiss it
   // without invoking its cancel hook: the old pending stop must not be rendered
-  // or rolled back while the new transition is taking over.
+  // or rolled back while the new transition is taking over. The shared close
+  // owner still runs so focus returns from the dismissed dialog.
   function dismissRevisionPickerForNavigation() {
     if (revisionPickerRequestId === null) return;
-    revisionPickerRequestId = null;
-    revisionPickerRepo = null;
     revisionPickerNavigationMode = 'replace';
     revisionPickerCancelHandler = null;
-    const backdrop = $('#modalBackdrop');
-    if (backdrop?.classList.contains('active')) backdrop.classList.remove('active');
+    hideModal();
   }
 
   // Show revision picker when multiple refs exist. Initial navigation shows the

@@ -538,8 +538,9 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   }
 
   // Whole-copy Cancel returns to the same Details dialog and scroll position,
-  // rather than closing the dialog.
-  await openWholeFolderDetails('Local', '/models-local/org/model', [{ name: 'weights.safetensors', sizeHuman: '4 GB' }]);
+  // rather than closing the dialog. The restored markup is a snapshot without
+  // listeners, so its location select and group Delete buttons must be rebound.
+  await openLocalDetails();
   nodes.get('#cacheContentsScroll').scrollTop = 240;
   window.confirmDeleteCache('org/model', 'model', 'Local', '/models-local/org/model');
   assert.equal(nodes.get('#modalTitle').textContent, 'Delete from Cache');
@@ -547,6 +548,13 @@ const selectionFixture = JSON.parse(JSON.stringify(currentSelection));
   assert.equal(nodes.get('#modalTitle').textContent, 'Repository Details', 'whole-copy cancel returns to Details');
   assert(modalHTML.includes('cache-detail-modal') && modalHTML.includes('Delete this copy'), 'whole-copy cancel restores the danger block');
   assert.equal(nodes.get('#cacheContentsScroll').scrollTop, 240, 'whole-copy cancel restores the contents scroll position');
+  const reboundLocation = nodes.get('#cacheSelectionLocation');
+  assert(reboundLocation, 'whole-copy cancel restores the location select');
+  assert.equal(typeof reboundLocation.listeners.change, 'function', 'the restored location select is rebound');
+  const beforeReboundCancel = deletedBodies.length;
+  const reboundSequence = await startGroupConfirmation(0);
+  await cancelButton(reboundSequence).click();
+  assert.equal(deletedBodies.length, beforeReboundCancel, 'the rebound group confirmation stays read-only when cancelled');
 
   // (a) HF cache: byte-identical button markup, unchanged confirmation copy,
   // unchanged request — query only, body stays null.
