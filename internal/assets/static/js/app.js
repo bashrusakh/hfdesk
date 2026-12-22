@@ -5347,7 +5347,11 @@ async function loadRepositoryDetails(entry) {
     presets.querySelectorAll('.speed-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const mbit = parseFloat(btn.dataset.mbit) || 0;
-        $('#maxSpeed').value = mbit > 0 ? String(mbit) : '';
+        const field = $('#maxSpeed');
+        if (field) {
+          field.value = mbit > 0 ? String(mbit) : '';
+          notifyInput(field);
+        }
         syncSpeedPresets();
       });
     });
@@ -5426,6 +5430,7 @@ async function loadRepositoryDetails(entry) {
         const data = await api('GET', '/settings');
         const mbit = maxSpeedToMbit(data.maxSpeed);
         if ($('#maxSpeed')) $('#maxSpeed').value = mbit;
+        notifyInput($('#maxSpeed'));
         if ($('#maxSpeedJobs')) $('#maxSpeedJobs').value = mbit;
         syncPresetGroup('#speedPresets', '#maxSpeed');
         syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
@@ -5441,6 +5446,7 @@ async function loadRepositoryDetails(entry) {
     }
     state.speedLimitLoaded = true;
     if ($('#maxSpeed')) $('#maxSpeed').value = mbitStr;
+    notifyInput($('#maxSpeed'));
     if ($('#maxSpeedJobs')) $('#maxSpeedJobs').value = mbitStr;
     syncPresetGroup('#speedPresets', '#maxSpeed');
     syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
@@ -5555,6 +5561,7 @@ async function loadRepositoryDetails(entry) {
       $('#maxActive').value = data.maxActive ?? 3;
       $('#maxSpeed').value = maxSpeedToMbit(data.maxSpeed);
       bindSpeedPresets();
+      notifyInput($('#maxSpeed'));
       syncSpeedPresets();
       if ($('#maxSpeedJobs')) $('#maxSpeedJobs').value = maxSpeedToMbit(data.maxSpeed);
       syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
@@ -5651,6 +5658,10 @@ async function loadRepositoryDetails(entry) {
           input.type = isPassword ? 'text' : 'password';
           btn.querySelector('.icon-show').style.display = isPassword ? 'none' : 'block';
           btn.querySelector('.icon-hide').style.display = isPassword ? 'block' : 'none';
+          // Keep a toggle button's pressed state equal to "value is visible".
+          if (btn.getAttribute('aria-pressed') !== null) {
+            btn.setAttribute('aria-pressed', isPassword ? 'true' : 'false');
+          }
         }
       });
     });
@@ -5659,6 +5670,19 @@ async function loadRepositoryDetails(entry) {
     initStepperControls();
   }
 
+  // Notify listeners after a programmatic value change so preset
+  // highlighting and other consumers stay in sync with the field. Nodes
+  // without event support (non-browser DOM shims) are left alone.
+  function notifyInput(input) {
+    if (!input || typeof input.dispatchEvent !== 'function') return;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  // Stepper controls adjust a number field by its own step. Integer
+  // steppers keep their whole-number behavior; a field with a fractional
+  // step (the speed cap) adjusts by that step. A field marked
+  // data-allow-empty="true" keeps an empty value, which its owner reads as
+  // "unset/unlimited", instead of being reset to a default on blur.
   function initStepperControls() {
     $$('.stepper-control').forEach(control => {
       const input = control.querySelector('input[type="number"]');
@@ -5668,12 +5692,31 @@ async function loadRepositoryDetails(entry) {
       if (!input || !decreaseBtn || !increaseBtn) return;
 
       const parseBound = (val, fallback) => {
-        const n = parseInt(val);
+        const n = parseFloat(val);
         return Number.isNaN(n) ? fallback : n;
       };
 
+      const stepValue = parseFloat(input.step);
+      const step = Number.isFinite(stepValue) && stepValue > 0 ? stepValue : 1;
+      const stepText = String(step);
+      const stepDecimals = stepText.includes('.')
+        ? Math.min(stepText.length - stepText.indexOf('.') - 1, 10)
+        : 0;
+      const allowEmpty = input.dataset.allowEmpty === 'true';
+
+      // Whole-number steps keep the original truncation; fractional steps
+      // round to their own precision so repeated 0.5 adjustments stay exact.
+      const normalize = value => stepDecimals > 0
+        ? parseFloat(value.toFixed(stepDecimals))
+        : Math.trunc(value);
+
+      const currentValue = () => {
+        const n = parseFloat(input.value);
+        return Number.isNaN(n) ? 0 : n;
+      };
+
       const updateButtons = () => {
-        const val = parseInt(input.value) || 0;
+        const val = currentValue();
         const min = parseBound(input.min, -Infinity);
         const max = parseBound(input.max, Infinity);
         decreaseBtn.disabled = val <= min;
@@ -5686,33 +5729,27 @@ async function loadRepositoryDetails(entry) {
         return Math.max(min, Math.min(max, value));
       };
 
-      decreaseBtn.addEventListener('click', () => {
-        const current = parseInt(input.value) || 0;
-        input.value = clampValue(current - 1);
+      const adjust = (delta) => {
+        input.value = String(normalize(clampValue(currentValue() + delta)));
         updateButtons();
-      });
+        notifyInput(input);
+      };
 
-      increaseBtn.addEventListener('click', () => {
-        const current = parseInt(input.value) || 0;
-        input.value = clampValue(current + 1);
-        updateButtons();
-      });
+      decreaseBtn.addEventListener('click', () => adjust(-step));
+      increaseBtn.addEventListener('click', () => adjust(step));
 
-      input.addEventListener('input', () => {
-        // Allow empty value during typing, clamp on blur
-        if (input.value === '') return;
-        updateButtons();
-      });
+      input.addEventListener('input', updateButtons);
 
       input.addEventListener('blur', () => {
-        if (input.value === '' || Number.isNaN(parseInt(input.value))) {
-          // Restore default if empty/invalid
-          const defaultVal = input.dataset.default || input.min || '0';
-          input.value = defaultVal;
+        if (input.value === '') {
+          if (!allowEmpty) {
+            input.value = input.dataset.default || input.min || '0';
+          }
         } else {
-          // Clamp to bounds on blur
-          const val = parseInt(input.value);
-          input.value = clampValue(val);
+          const val = parseFloat(input.value);
+          input.value = Number.isNaN(val)
+            ? (allowEmpty ? '' : (input.dataset.default || input.min || '0'))
+            : String(normalize(clampValue(val)));
         }
         updateButtons();
       });
@@ -5943,6 +5980,7 @@ async function loadRepositoryDetails(entry) {
     setVal('#connections', '8');
     setVal('#maxActive', '3');
     setVal('#maxSpeed', '');
+    notifyInput($('#maxSpeed'));
     syncSpeedPresets();
     setVal('#retries', '4');
     setVal('#verify', 'size');
