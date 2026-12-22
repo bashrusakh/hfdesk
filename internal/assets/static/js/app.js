@@ -2106,7 +2106,11 @@ async function loadRepositoryDetails(entry) {
     if (!remote) return 'done';
     if (remote.size > 0 && Number.isSafeInteger(local.size) && local.size !== remote.size) return 'update';
     if (!/^[a-f0-9]{64}$/i.test(remote.sha256 || '')) return remote.is_lfs ? 'unknown' : 'done';
-    if (!/^[a-f0-9]{64}$/i.test(local.sha256 || '')) return 'unknown';
+    if (!/^[a-f0-9]{64}$/i.test(local.sha256 || '')) {
+      // Legacy copies predate digest tracking; an equal Hub size keeps them current.
+      const sized = remote.size > 0 && Number.isSafeInteger(local.size);
+      return sized && local.size === remote.size ? 'done' : 'unknown';
+    }
     return local.sha256.toLowerCase() === remote.sha256.toLowerCase() ? 'done' : 'update';
   }
 
