@@ -1,6 +1,6 @@
 // Run through TestFileTreeUI: real app.js Files-tab file tree.
 //
-// The harness loads the shipped app.js inside Node's VM with DOM, localStorage
+// The harness loads the shipped app.js inside Bun's VM with DOM, localStorage
 // and fetch stubs. It drives the production file-tree owner: build/reset from
 // the analysis payload's flat file list, directory tri-state selection, the
 // strict "Download selected" request body, existing-job message handling,

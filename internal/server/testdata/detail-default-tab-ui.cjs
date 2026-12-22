@@ -1,7 +1,7 @@
 // Run through TestDetailDefaultTabUI: real app.js analysis rendering decides
 // the default Model Details tab.
 //
-// The harness loads the shipped app.js inside Node's VM with DOM stubs. It
+// The harness loads the shipped app.js inside Bun's VM with DOM stubs. It
 // calls the production renderAnalysisResult, so the assertion covers the tab
 // state and panel visibility a user actually gets. The regression: a recognized
 // repository that produces no selectable items used to open on Files, while the

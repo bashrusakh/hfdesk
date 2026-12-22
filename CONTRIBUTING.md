@@ -40,6 +40,8 @@ Run the full test suite before opening a pull request. The race run is especiall
 | Repository analysis | `go test ./pkg/smartdl` |
 | Service lifecycle | `go test ./internal/service` |
 
+Server UI regression harnesses in `internal/server/testdata` run with `bun` and are skipped when `bun` is unavailable.
+
 For UI changes, run HFDesk and exercise the affected flow in a browser. For downloads, test a representative repository and verify the resulting files and cache paths, not only the API response.
 
 ## CI and container builds

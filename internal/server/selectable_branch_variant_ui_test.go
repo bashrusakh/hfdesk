@@ -15,12 +15,12 @@ import (
 // reports the captured request and the server's real rule decides. A restated
 // copy of the rule in the harness would only prove the restatement.
 func TestSelectableBranchVariantDownloadAdmission(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/selectable-status-ui.cjs with Node to verify the branch-variant download request")
+		t.Skip("bun unavailable: run testdata/selectable-status-ui.cjs with Bun to verify the branch-variant download request")
 	}
 
-	cmd := exec.Command(node, "testdata/selectable-status-ui.cjs")
+	cmd := exec.Command(bun, "testdata/selectable-status-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("selectable branch variant regression: %v\n%s", err, out)

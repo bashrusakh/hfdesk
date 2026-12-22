@@ -9,16 +9,16 @@ import (
 )
 
 // TestCacheDetailResizeUI drives the shipped app.js Repository Details
-// renderer inside Node's VM. It covers the resize grip availability, stored
+// renderer inside Bun's VM. It covers the resize grip availability, stored
 // size restore/ignore, double-click reset, clamp bounds, keyboard steps, and
 // pointer capture cleanup.
 func TestCacheDetailResizeUI(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/cache-detail-resize-ui.cjs with Node to verify dialog resizing")
+		t.Skip("bun unavailable: run testdata/cache-detail-resize-ui.cjs with Bun to verify dialog resizing")
 	}
 
-	cmd := exec.Command(node, "testdata/cache-detail-resize-ui.cjs")
+	cmd := exec.Command(bun, "testdata/cache-detail-resize-ui.cjs")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("cache detail resize regression: %v\n%s", err, out)

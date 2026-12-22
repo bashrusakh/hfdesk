@@ -1,7 +1,7 @@
 // Run through TestDownloadPhaseUI: real app.js job-card phase rendering.
 //
-// The harness loads the shipped app.js in Node's VM and drives createJobCard /
-// updateJobCard for the local phases the downloader reports. Node has no
+// The harness loads the shipped app.js in Bun's VM and drives createJobCard /
+// updateJobCard for the local phases the downloader reports. Bun has no
 // layout, so the assertions pin the rendered structure instead: the phase hint
 // occupies the existing single-line stats row, replaces the speed/ETA pills,
 // and never adds a visible pill that a transferring row does not already use.

@@ -25,13 +25,13 @@ import (
 	"github.com/bashrusakh/hfdesk/pkg/hfdownloader"
 )
 
-// Node's built-in VM runs the shipped UI against the real HTTP handlers and
+// Bun's built-in VM runs the shipped UI against the real HTTP handlers and
 // CreateJob. Only DOM plumbing and disk capacity (for threshold cases) are
 // simulated; selector mapping and destination resolution are production code.
 func TestDownloadUIDestination(t *testing.T) {
-	node, err := exec.LookPath("node")
+	bun, err := exec.LookPath("bun")
 	if err != nil {
-		t.Skip("node unavailable: run testdata/download-ui.cjs with Node to verify the UI")
+		t.Skip("bun unavailable: run testdata/download-ui.cjs with Bun to verify the UI")
 	}
 	for _, mode := range []string{"parent", "fine", "local", "cache"} {
 		t.Run(mode, func(t *testing.T) {
@@ -63,7 +63,7 @@ func TestDownloadUIDestination(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(node, "testdata/download-ui.cjs")
+			cmd := exec.Command(bun, "testdata/download-ui.cjs")
 			cmd.Env = append(os.Environ(), "HFDESK_UI_FIXTURE="+string(fixture))
 			out, err := cmd.CombinedOutput()
 			if err != nil {

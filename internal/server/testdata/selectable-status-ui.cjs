@@ -1,6 +1,6 @@
 // Run through TestSelectableArtifactStatusUI: real app.js status reconciliation.
 //
-// The harness loads the shipped app.js inside Node's VM with DOM, localStorage
+// The harness loads the shipped app.js inside Bun's VM with DOM, localStorage
 // and cache-fetch stubs. It drives the production sequence in
 // loadRepositoryDetails/renderAnalysisResult: refreshDlStatusFromJobs runs
 // before syncLocalAnalysisStatus, then renderSelectableItems reads the result.
