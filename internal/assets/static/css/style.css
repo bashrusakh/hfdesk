@@ -5426,6 +5426,28 @@ a {
   flex-shrink: 0;
 }
 
+.models-analyzer-switch {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.models-analyzer-btn {
+  min-height: 24px;
+}
+
+.models-analyzer-btn.is-active,
+.models-analyzer-btn[aria-pressed="true"] {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: white;
+}
+
+.models-analyzer-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
 .models-detail-header-right {
   display: flex;
   align-items: center;

@@ -581,9 +581,44 @@ let currentSelectedType = null;
 let currentSelectedIsDataset = false;
 let currentSelectedBranch = 'main';
 let analyzeRequestId = 0;
+// Analyzer selection for /api/analyze. '1' keeps today's request unchanged
+// (no analyzer query param); '2' adds analyzer=2. In-page state only: it
+// defaults to '1' on load and applies to every analysis launched afterwards.
+let currentAnalyzer = '1';
 // Set just before a gated-card Retry so the loading state and its eventual
 // result can receive focus without changing analyzeRepo's public signature.
 let retryFocusPending = false;
+
+function syncAnalyzerSwitch() {
+  $$('.models-analyzer-btn').forEach(btn => {
+    const selected = btn.dataset.analyzer === currentAnalyzer;
+    btn.classList.toggle('is-active', selected);
+    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+  });
+}
+
+function selectAnalyzer(value) {
+  const next = value === '2' ? '2' : '1';
+  if (next === currentAnalyzer) {
+    syncAnalyzerSwitch();
+    return;
+  }
+  currentAnalyzer = next;
+  syncAnalyzerSwitch();
+  // Re-run the current analysis with the new analyzer, refining the current
+  // history entry like a refresh instead of adding a duplicate stop. Without
+  // a current repository view the selection only applies to the next launch.
+  const entry = currentRepoHistoryEntry();
+  const repo = entry?.repo || currentSelectedRepo || currentAnalysis?.repo;
+  if (!repo) return;
+  const repoType = entry
+    ? entry.repoType
+    : (currentSelectedType || (currentSelectedIsDataset || currentAnalysis?.is_dataset ? 'dataset' : null));
+  const revision = entry
+    ? entry.revision
+    : currentSelectedBranch || currentAnalysis?.branch || 'main';
+  openRepositoryInDetails(repo, repoType, revision, 'replace');
+}
 
 // Detail tabs and Community are local UI state only. Do not mirror them into
 // the URL/history: a page refresh intentionally returns to the empty state.
@@ -1744,6 +1779,8 @@ async function loadRepositoryDetails(entry) {
     let queryParams = [];
     if (entry.repoType) queryParams.push(`type=${entry.repoType === 'dataset' ? 'dataset' : 'model'}`);
     if (revision) queryParams.push(`revision=${encodeURIComponent(revision)}`);
+    // Analyzer 1 sends no param, keeping the default request unchanged.
+    if (currentAnalyzer === '2') queryParams.push('analyzer=2');
     const queryString = queryParams.length > 0 ? `?${queryParams.join('&')}` : '';
 
     const data = await api('GET', `/analyze/${repo}${queryString}`);
@@ -7766,6 +7803,13 @@ async function loadRepositoryDetails(entry) {
 
     $('#modelsDetailBack')?.addEventListener('click', () => traverseRepoHistory(-1));
     $('#modelsDetailForward')?.addEventListener('click', () => traverseRepoHistory(1));
+
+    // Analyzer switch: selecting an option re-runs the current analysis.
+    $$('.models-analyzer-btn').forEach(btn => {
+      btn.addEventListener('click', () => selectAnalyzer(btn.dataset.analyzer));
+    });
+    syncAnalyzerSwitch();
+
     syncRepoHistoryButtons();
 
     // Filter controls trigger new search
