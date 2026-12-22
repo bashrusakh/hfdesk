@@ -5392,6 +5392,7 @@ a {
   flex-shrink: 0;
   gap: 12px;
   min-height: 46px;
+  flex-wrap: wrap;
 }
 
 .models-detail-title-wrap {
@@ -5430,6 +5431,13 @@ a {
   display: flex;
   gap: 4px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  /* The active option needs >= 4.5:1 for its 12px white label; the shared
+     --color-primary (#6366f1) is only 4.47:1. Darken locally instead of
+     changing the token used by unrelated controls. */
+  --models-analyzer-active-bg: #4f46e5;
 }
 
 .models-analyzer-btn {
@@ -5437,9 +5445,11 @@ a {
 }
 
 .models-analyzer-btn.is-active,
-.models-analyzer-btn[aria-pressed="true"] {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
+.models-analyzer-btn.is-active:hover,
+.models-analyzer-btn[aria-checked="true"],
+.models-analyzer-btn[aria-checked="true"]:hover {
+  background: var(--models-analyzer-active-bg);
+  border-color: var(--models-analyzer-active-bg);
   color: white;
 }
 
@@ -5453,6 +5463,11 @@ a {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
 }
 
 .models-detail-header-right .btn {
