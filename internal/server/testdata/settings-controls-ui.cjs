@@ -111,11 +111,14 @@ const presetButtons = [5, 15, 25, 50, 0].map(mbit => {
 const presets = nodeFor('#speedPresets');
 presets.listMap.set('.preset-btn', presetButtons);
 
-// RAM budget: the field keeps its own whole-GiB step; the stepper moves 16.
+// RAM budget: a continuous GiB value derived from a byte count, so it keeps
+// its fractions on blur and while stepping. The field still declares its own
+// whole-GiB step and the stepper moves 16.
 const ramInput = nodeFor('#availableRamGb');
 ramInput.min = '0';
 ramInput.step = '1';
 ramInput.dataset.allowEmpty = 'true';
+ramInput.dataset.preservePrecision = 'true';
 const ramStepper = makeStepper(ramInput, 16);
 const ramButtons = [32, 64, 128, 256].map(gb => {
   const btn = makeNode();
@@ -176,6 +179,11 @@ const context = {
   }
 };
 
+// Settings payload returned by the stubbed /api/settings GET. Each load case
+// replaces it before calling loadSettings.
+let settingsResponse = {};
+context.fetch = async () => ({ ok: true, json: async () => settingsResponse });
+
 let source = fs.readFileSync(path.join(__dirname, '..', '..', 'assets', 'static', 'js', 'app.js'), 'utf8');
 const marker = '  // Start\n';
 if (!source.includes(marker)) {
@@ -183,7 +191,7 @@ if (!source.includes(marker)) {
   process.exit(1);
 }
 source = source.replace(marker, `
-  window.test = { initSettingsPage, bindSpeedPresets };
+  window.test = { initSettingsPage, bindSpeedPresets, loadSettings, resetSettings };
   // Start\n`);
 vm.runInNewContext(source, context);
 const ui = window.test;
@@ -333,8 +341,15 @@ function testRamBudgetStepper() {
 
   ramInput.value = '50.5';
   fire(ramInput, 'blur');
-  assert.equal(ramInput.value, '50',
-    'the RAM field keeps its own integer precision semantics on blur');
+  assert.equal(ramInput.value, '50.5',
+    'the RAM field preserves a fractional budget on blur');
+
+  fire(increase, 'click');
+  assert.equal(ramInput.value, '66.5',
+    'the RAM stepper keeps the fraction when adding its 16 GiB button step');
+  fire(decrease, 'click');
+  assert.equal(ramInput.value, '50.5',
+    'the RAM stepper keeps the fraction when stepping back');
 }
 
 function testRamBudgetPresets() {
@@ -360,6 +375,72 @@ function testRamBudgetPresets() {
   assert.deepEqual(pressedRamPresets(), ['32'], 'blur re-syncs the matching preset');
 }
 
+// A simulated settings load writes field values programmatically; stepper
+// button bounds and preset highlights must follow without a user input event.
+async function testStepperStateAfterLoad() {
+  // Start from states opposite to the loaded values so a missing refresh
+  // cannot pass by accident.
+  connections.value = '32';
+  fire(connections, 'blur');
+  assert.equal(stepperButton(connectionStepper, 'increase').disabled, true);
+  ramInput.value = '0';
+  fire(ramInput, 'blur');
+  assert.equal(stepperButton(ramStepper, 'decrease').disabled, true);
+
+  settingsResponse = {
+    connections: 6,
+    maxActive: 4,
+    maxSpeed: '25MB',
+    retries: 7,
+    availableRamBytes: 1610612736, // 1.5 GiB: a valid fractional budget
+    proxy: null,
+    proxyRevision: null
+  };
+  await ui.loadSettings();
+
+  assert.equal(String(connections.value), '6');
+  assert.equal(stepperButton(connectionStepper, 'decrease').disabled, false,
+    'a loaded value re-enables the decrease button');
+  assert.equal(stepperButton(connectionStepper, 'increase').disabled, false,
+    'a loaded value re-enables the increase button');
+  assert.equal(ramInput.value, '1.5',
+    'a fractional RAM budget loaded from the server is shown without rounding');
+  assert.equal(stepperButton(ramStepper, 'decrease').disabled, false,
+    'the RAM buttons follow the loaded budget');
+
+  fire(ramInput, 'blur');
+  assert.equal(ramInput.value, '1.5',
+    'blurring a loaded fractional RAM budget preserves it');
+}
+
+function testStepperStateAfterReset() {
+  // Move the steppers away from their defaults first.
+  connections.value = '32';
+  fire(connections, 'blur');
+  assert.equal(stepperButton(connectionStepper, 'increase').disabled, true);
+  ramInput.value = '64';
+  fire(ramInput, 'blur');
+  assert.equal(stepperButton(ramStepper, 'decrease').disabled, false);
+
+  // resetSettings confirms and toasts; drop the toast container so the
+  // harness does not wait on its dismissal timers.
+  const toastContainer = nodes.get('#toastContainer');
+  nodes.set('#toastContainer', null);
+  try {
+    ui.resetSettings();
+  } finally {
+    if (toastContainer === undefined) nodes.delete('#toastContainer');
+    else nodes.set('#toastContainer', toastContainer);
+  }
+
+  assert.equal(connections.value, '8');
+  assert.equal(stepperButton(connectionStepper, 'increase').disabled, false,
+    'reset re-enables the increase button for the default value');
+  assert.equal(ramInput.value, '');
+  assert.equal(stepperButton(ramStepper, 'decrease').disabled, true,
+    'reset disables the RAM decrease button at the empty minimum');
+}
+
 function testPasswordRevealPressedState() {
   assert.equal(revealToggle.getAttribute('aria-pressed'), 'false');
   fire(revealToggle, 'click');
@@ -372,21 +453,25 @@ function testPasswordRevealPressedState() {
     'the pressed state returns to unpressed');
 }
 
-for (const test of [
-  testSpeedStepperButtonStep,
-  testStepperPreservesPrecision,
-  testBlurPreservesPrecision,
-  testBlurClampsAndSyncsPresets,
-  testIntegerSteppersUnchanged,
-  testRamBudgetStepper,
-  testRamBudgetPresets,
-  testPasswordRevealPressedState
-]) {
-  try {
-    test();
-    console.log('PASS:', test.name);
-  } catch (error) {
-    console.error('FAIL:', test.name, error);
-    process.exitCode = 1;
+(async () => {
+  for (const test of [
+    testSpeedStepperButtonStep,
+    testStepperPreservesPrecision,
+    testBlurPreservesPrecision,
+    testBlurClampsAndSyncsPresets,
+    testIntegerSteppersUnchanged,
+    testRamBudgetStepper,
+    testRamBudgetPresets,
+    testStepperStateAfterLoad,
+    testStepperStateAfterReset,
+    testPasswordRevealPressedState
+  ]) {
+    try {
+      await test();
+      console.log('PASS:', test.name);
+    } catch (error) {
+      console.error('FAIL:', test.name, error);
+      process.exitCode = 1;
+    }
   }
-}
+})();

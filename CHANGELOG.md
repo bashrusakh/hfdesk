@@ -11,11 +11,15 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Changed
 
+- Action groups in the web UI stay beside their content on wide screens: the models detail header, community filter, files footer, job card actions and the cache, mirror and history page headers are start-aligned instead of pushed to the far edge.
+- Settings: the recommended quant RAM budget offers 32/64/128/256 GiB presets with a 16 GiB stepper and a GiB unit; an empty value still means no budget.
+- Settings: the max speed stepper buttons adjust by 20 Mbit/s, while typed precision is unchanged.
 - The web UI is more keyboard- and screen-reader-accessible: buttons follow their form type (dialog actions in the footer with the primary action first), dialogs contain and restore focus, navigation and toggle groups expose their state, clickable cache/model/target rows work with Enter and Space, form fields have programmatic names, the sidebar and model-list resize handles are keyboard separators, and Save and the mirror actions are single-flight (#304).
 - The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
 
 ### Fixed
 
+- The History Refresh button now works: it was bound to a dead inline handler.
 - For GGUF, GPTQ and AWQ models opened from search, Save to now prefers the configured Audio, Embedding or Diffusion folder when the Hub task identifies one (#275).
 - Repository Details refreshes the file list after deleting a GGUF group and closes when the model is gone. Other copies remain available for explicit selection (#274).
 - The Repository Details notice after deleting a GGUF group is a compact summary: a heading naming the artifact and outcome, one line of honest entry counts with the location source or the exception that matters, and all reference detail (repository, location, group, removed and remaining paths, errors, link and shared-payload notes) in a closed native disclosure. The notice is cleared when the user switches locations, so it never describes a deletion above another location's groups (#281).

@@ -5720,7 +5720,6 @@ async function loadRepositoryDetails(entry) {
       $('#maxActive').value = data.maxActive ?? 3;
       $('#maxSpeed').value = maxSpeedToMbit(data.maxSpeed);
       bindSpeedPresets();
-      notifyInput($('#maxSpeed'));
       syncSpeedPresets();
       if ($('#maxSpeedJobs')) $('#maxSpeedJobs').value = maxSpeedToMbit(data.maxSpeed);
       syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
@@ -5732,6 +5731,9 @@ async function loadRepositoryDetails(entry) {
         const ramBytes = Number(data.availableRamBytes) || 0;
         ramGbInput.value = ramBytes > 0 ? String(ramBytes / (1024 * 1024 * 1024)) : '';
       }
+      // Programmatic writes bypass input events; refresh every stepper's
+      // button bounds (and preset highlight) from the loaded values.
+      notifyStepperFields();
       syncRamPresets();
 
       // Load proxy settings
@@ -5839,6 +5841,15 @@ async function loadRepositoryDetails(entry) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
+  // Programmatic value writes do not fire input events, so stepper button
+  // bounds and preset highlights stay stale unless refreshed explicitly.
+  function notifyStepperFields() {
+    $$('.stepper-control').forEach(control => {
+      const input = control.querySelector('input[type="number"]');
+      if (input) notifyInput(input);
+    });
+  }
+
   // Stepper controls adjust a number field by the control's button step
   // (data-step), or by the field's own step when none is declared. The
   // field's step still owns typed-value precision and blur normalization:
@@ -5872,6 +5883,10 @@ async function loadRepositoryDetails(entry) {
         ? Math.min(stepText.length - stepText.indexOf('.') - 1, 10)
         : 0;
       const allowEmpty = input.dataset.allowEmpty === 'true';
+      // A continuous domain (for example a GiB budget derived from a byte
+      // count) opts out of whole-number truncation: blur and the stepper keep
+      // the value's own decimals instead of the field step's.
+      const keepPrecision = stepDecimals > 0 || input.dataset.preservePrecision === 'true';
 
       // Whole-number steps keep the original truncation; fractional steps
       // round to their own precision so repeated 0.5 adjustments stay exact.
@@ -5909,11 +5924,11 @@ async function loadRepositoryDetails(entry) {
 
       const adjust = (delta) => {
         const next = currentValue() + delta;
-        if (stepDecimals > 0) {
+        if (keepPrecision) {
           // Keep the precision the operands carry instead of the step's
           // alone: 12.34 + 0.5 is 12.84, not 12.8. toFixed also removes
           // binary floating-point noise (2.675 + 0.5).
-          const decimals = Math.max(stepDecimals, valueDecimals(input.value));
+          const decimals = Math.max(stepDecimals, valueDecimals(input.value), valueDecimals(String(delta)));
           input.value = String(clampValue(parseFloat(next.toFixed(decimals))));
         } else {
           input.value = String(normalize(clampValue(next)));
@@ -5940,9 +5955,10 @@ async function loadRepositoryDetails(entry) {
             const clamped = clampValue(val);
             // Blur only clamps. Rounding to the step here would discard
             // legitimate precision: the speed cap carries two decimals from
-            // the server while its step is only 0.5. Integer fields keep
-            // their whole-number normalization.
-            input.value = String(stepDecimals > 0 ? clamped : normalize(clamped));
+            // the server while its step is only 0.5, and the RAM budget is a
+            // continuous GiB value. Whole-number fields keep their
+            // normalization.
+            input.value = String(keepPrecision ? clamped : normalize(clamped));
           }
         }
         updateButtons();
@@ -6184,12 +6200,14 @@ async function loadRepositoryDetails(entry) {
     setVal('#connections', '8');
     setVal('#maxActive', '3');
     setVal('#maxSpeed', '');
-    notifyInput($('#maxSpeed'));
     syncSpeedPresets();
     setVal('#retries', '4');
     setVal('#verify', 'size');
     setVal('#endpoint', '');
     setVal('#availableRamGb', '');
+    // Defaults are written programmatically, so refresh the stepper button
+    // bounds (and preset highlight) explicitly.
+    notifyStepperFields();
     syncRamPresets();
     setVal('#proxyUrl', '');
     setVal('#proxyUsername', '');
