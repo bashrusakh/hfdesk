@@ -727,7 +727,12 @@ function syncModelsDetailHeader(repoId, isDataset = false, branch = 'main', type
   const hfLink = $('#modelsDetailHFLink');
 
   if (header) header.style.display = '';
-  if (repoLabel && repoId) repoLabel.textContent = repoId;
+  if (repoLabel && repoId) {
+    repoLabel.textContent = repoId;
+    // The header bounds and ellipsizes long ids, so keep the full value
+    // available on hover.
+    repoLabel.title = repoId;
+  }
   if (!hfLink || !repoId) return;
   if (!typeKnown) {
     // An auto-detect transition knows the repository but not yet whether it is
@@ -3121,8 +3126,8 @@ async function loadRepositoryDetails(entry) {
             <div class="file-tree-guarantee">Only checked files — nothing else is added</div>
           </div>
           <div class="file-tree-actions">
-            <button type="button" class="btn btn-ghost" id="fileTreeClear">Clear</button>
             <button type="button" class="btn btn-primary" id="fileTreeDownload">Download selected</button>
+            <button type="button" class="btn btn-ghost" id="fileTreeClear">Clear</button>
           </div>
         </div>
       </div>`;
@@ -5451,13 +5456,12 @@ async function loadRepositoryDetails(entry) {
     return Math.max(1, Math.round(v * 125)) + 'KB';
   }
 
-  function syncPresetGroup(presetsSel, fieldSel) {
+  function syncPresetGroup(presetsSel, fieldSel, valueAttr = 'mbit') {
     const raw = ($(fieldSel)?.value ?? '').toString().trim();
     const v = raw === '' ? 0 : parseFloat(raw);
-    $$(presetsSel + ' .speed-btn').forEach(b => {
-      const pv = parseFloat(b.dataset.mbit);
+    $$(presetsSel + ' .preset-btn').forEach(b => {
+      const pv = parseFloat(b.dataset[valueAttr]);
       const on = !isNaN(v) && pv === v;
-      b.classList.toggle('active', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   }
@@ -5466,11 +5470,15 @@ async function loadRepositoryDetails(entry) {
     syncPresetGroup('#speedPresets', '#maxSpeed');
   }
 
+  function syncRamPresets() {
+    syncPresetGroup('#ramPresets', '#availableRamGb', 'gb');
+  }
+
   function bindSpeedPresets() {
     const presets = document.getElementById('speedPresets');
     if (!presets || presets.dataset.bound) return;
     presets.dataset.bound = '1';
-    presets.querySelectorAll('.speed-btn').forEach(btn => {
+    presets.querySelectorAll('.preset-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const mbit = parseFloat(btn.dataset.mbit) || 0;
         const field = $('#maxSpeed');
@@ -5483,6 +5491,27 @@ async function loadRepositoryDetails(entry) {
     });
     const field = $('#maxSpeed');
     if (field) field.addEventListener('input', syncSpeedPresets);
+  }
+
+  // RAM budget presets for the recommended GGUF quantization. The field
+  // stays a free number (GiB) so a typed budget is never coerced to a preset.
+  function bindRamPresets() {
+    const presets = document.getElementById('ramPresets');
+    if (!presets || presets.dataset.bound) return;
+    presets.dataset.bound = '1';
+    presets.querySelectorAll('.preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const gb = parseFloat(btn.dataset.gb) || 0;
+        const field = $('#availableRamGb');
+        if (field) {
+          field.value = gb > 0 ? String(gb) : '';
+          notifyInput(field);
+        }
+        syncRamPresets();
+      });
+    });
+    const field = $('#availableRamGb');
+    if (field) field.addEventListener('input', syncRamPresets);
   }
 
   // updateSpeedGauge aggregates the speed of all running jobs and renders
@@ -5526,7 +5555,7 @@ async function loadRepositoryDetails(entry) {
       syncPresetGroup('#speedPresetsJobs', '#maxSpeedJobs');
       applySpeedLimitLive($('#maxSpeedJobs')?.value);
     };
-    presets.querySelectorAll('.speed-btn').forEach(btn => {
+    presets.querySelectorAll('.preset-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const mbit = parseFloat(btn.dataset.mbit) || 0;
         $('#maxSpeedJobs').value = mbit > 0 ? String(mbit) : '';
@@ -5703,6 +5732,7 @@ async function loadRepositoryDetails(entry) {
         const ramBytes = Number(data.availableRamBytes) || 0;
         ramGbInput.value = ramBytes > 0 ? String(ramBytes / (1024 * 1024 * 1024)) : '';
       }
+      syncRamPresets();
 
       // Load proxy settings
       if (data.proxy) {
@@ -5796,8 +5826,9 @@ async function loadRepositoryDetails(entry) {
       });
     });
 
-    // Initialize stepper controls
+    // Initialize stepper controls and preset groups
     initStepperControls();
+    bindRamPresets();
   }
 
   // Notify listeners after a programmatic value change so preset
@@ -5808,11 +5839,15 @@ async function loadRepositoryDetails(entry) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  // Stepper controls adjust a number field by its own step. Integer
-  // steppers keep their whole-number behavior; a field with a fractional
-  // step (the speed cap) adjusts by that step. A field marked
-  // data-allow-empty="true" keeps an empty value, which its owner reads as
-  // "unset/unlimited", instead of being reset to a default on blur.
+  // Stepper controls adjust a number field by the control's button step
+  // (data-step), or by the field's own step when none is declared. The
+  // field's step still owns typed-value precision and blur normalization:
+  // the speed cap steps by 20 Mbit/s from its buttons while keeping its
+  // 0.5 precision for typed values. Integer steppers keep their whole-number
+  // behavior; a field with a fractional step adjusts at that precision. A
+  // field marked data-allow-empty="true" keeps an empty value, which its
+  // owner reads as "unset/unlimited", instead of being reset to a default on
+  // blur.
   function initStepperControls() {
     $$('.stepper-control').forEach(control => {
       const input = control.querySelector('input[type="number"]');
@@ -5828,6 +5863,10 @@ async function loadRepositoryDetails(entry) {
 
       const stepValue = parseFloat(input.step);
       const step = Number.isFinite(stepValue) && stepValue > 0 ? stepValue : 1;
+      const buttonStepValue = parseFloat(control.dataset.step);
+      const buttonStep = Number.isFinite(buttonStepValue) && buttonStepValue > 0
+        ? buttonStepValue
+        : step;
       const stepText = String(step);
       const stepDecimals = stepText.includes('.')
         ? Math.min(stepText.length - stepText.indexOf('.') - 1, 10)
@@ -5883,8 +5922,8 @@ async function loadRepositoryDetails(entry) {
         notifyInput(input);
       };
 
-      decreaseBtn.addEventListener('click', () => adjust(-step));
-      increaseBtn.addEventListener('click', () => adjust(step));
+      decreaseBtn.addEventListener('click', () => adjust(-buttonStep));
+      increaseBtn.addEventListener('click', () => adjust(buttonStep));
 
       input.addEventListener('input', updateButtons);
 
@@ -6151,6 +6190,7 @@ async function loadRepositoryDetails(entry) {
     setVal('#verify', 'size');
     setVal('#endpoint', '');
     setVal('#availableRamGb', '');
+    syncRamPresets();
     setVal('#proxyUrl', '');
     setVal('#proxyUsername', '');
     setVal('#proxyPassword', '');
@@ -8069,6 +8109,10 @@ async function loadRepositoryDetails(entry) {
   // History Page
   // =========================================
 
+  function initHistoryPage() {
+    $('#historyRefreshBtn')?.addEventListener('click', loadHistory);
+  }
+
   async function loadHistory() {
     const container = $('#historyList');
     if (!container) return;
@@ -8413,6 +8457,7 @@ async function loadRepositoryDetails(entry) {
     initSettingsPage();
     bindJobsSpeed();
     initMirrorPage();
+    initHistoryPage();
     initModal();
     loadAppVersion();
 

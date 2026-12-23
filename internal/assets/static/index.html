@@ -260,17 +260,17 @@
 
         <div class="speed-bar" id="speedBar" title="Total download speed cap across all jobs. Applies instantly.">
           <label class="speed-label" for="maxSpeedJobs">Speed limit</label>
-          <div class="speed-presets" id="speedPresetsJobs">
-            <button type="button" class="speed-btn" data-mbit="5" aria-pressed="false">5</button>
-            <button type="button" class="speed-btn" data-mbit="15" aria-pressed="false">15</button>
-            <button type="button" class="speed-btn" data-mbit="25" aria-pressed="false">25</button>
-            <button type="button" class="speed-btn" data-mbit="50" aria-pressed="false">50</button>
-            <button type="button" class="speed-btn" data-mbit="0" aria-pressed="false">&infin;</button>
+          <div class="preset-group" id="speedPresetsJobs" role="group" aria-label="Speed presets in Mbit/s">
+            <button type="button" class="preset-btn" data-mbit="5" aria-pressed="false">5</button>
+            <button type="button" class="preset-btn" data-mbit="15" aria-pressed="false">15</button>
+            <button type="button" class="preset-btn" data-mbit="25" aria-pressed="false">25</button>
+            <button type="button" class="preset-btn" data-mbit="50" aria-pressed="false">50</button>
+            <button type="button" class="preset-btn" data-mbit="0" aria-pressed="false">&infin;</button>
           </div>
           <div class="speed-divider"></div>
           <div class="speed-input">
             <input type="text" inputmode="decimal" id="maxSpeedJobs" placeholder="&infin;" aria-describedby="maxSpeedJobsUnit">
-            <span class="speed-unit" id="maxSpeedJobsUnit">Mbit/s</span>
+            <span class="preset-unit" id="maxSpeedJobsUnit">Mbit/s</span>
           </div>
           <span class="speed-current">Current: <strong id="speedGaugeText">0.0 Mbit/s</strong></span>
         </div>
@@ -290,7 +290,7 @@
 
       <!-- Cache Page -->
       <section class="page" id="page-cache">
-        <header class="page-header">
+        <header class="page-header page-header-start">
           <div>
             <h1>Local Cache</h1>
             <p class="page-subtitle">Browse models and datasets stored locally</p>
@@ -425,7 +425,7 @@
 
       <!-- Mirror Page -->
       <section class="page" id="page-mirror">
-        <header class="page-header">
+        <header class="page-header page-header-start">
           <div>
             <h1>Mirror</h1>
             <p class="page-subtitle">Sync your HuggingFace cache between locations</p>
@@ -686,13 +686,13 @@
 
       <!-- History Page -->
       <section class="page" id="page-history">
-        <header class="page-header">
+        <header class="page-header page-header-start">
           <div>
             <h1>Download History</h1>
             <p class="page-subtitle">Previously completed and failed downloads</p>
           </div>
           <div class="page-actions">
-            <button class="btn btn-secondary btn-sm" onclick="loadHistory()">
+            <button class="btn btn-secondary btn-sm" id="historyRefreshBtn">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14">
                 <polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-4.87"/>
               </svg>
@@ -715,7 +715,7 @@
 
       <!-- Settings Page -->
       <section class="page" id="page-settings">
-        <header class="page-header">
+        <header class="page-header page-header-start">
           <div>
             <h1 id="settingsPageTitle" tabindex="-1">Settings</h1>
             <p class="page-subtitle">Configure your download preferences</p>
@@ -850,21 +850,21 @@
                 </div>
                 <div class="settings-row">
                   <label for="maxSpeed" title="Total download speed cap across all files and connections. Pick a preset or type a value. Empty = unlimited.">Max speed</label>
-                  <div class="settings-control speed-control">
-                    <div class="speed-presets" id="speedPresets">
-                      <button type="button" class="speed-btn" data-mbit="5" aria-pressed="false">5</button>
-                      <button type="button" class="speed-btn" data-mbit="15" aria-pressed="false">15</button>
-                      <button type="button" class="speed-btn" data-mbit="25" aria-pressed="false">25</button>
-                      <button type="button" class="speed-btn" data-mbit="50" aria-pressed="false">50</button>
-                      <button type="button" class="speed-btn" data-mbit="0" aria-pressed="false">Unlim</button>
+                  <div class="settings-control preset-control">
+                    <div class="preset-group" id="speedPresets" role="group" aria-label="Speed presets in Mbit/s">
+                      <button type="button" class="preset-btn" data-mbit="5" aria-pressed="false">5</button>
+                      <button type="button" class="preset-btn" data-mbit="15" aria-pressed="false">15</button>
+                      <button type="button" class="preset-btn" data-mbit="25" aria-pressed="false">25</button>
+                      <button type="button" class="preset-btn" data-mbit="50" aria-pressed="false">50</button>
+                      <button type="button" class="preset-btn" data-mbit="0" aria-pressed="false">Unlim</button>
                     </div>
-                    <div class="speed-field">
-                      <div class="stepper-control">
+                    <div class="preset-field">
+                      <div class="stepper-control" data-step="20">
                         <button class="stepper-btn" data-action="decrease" aria-label="Decrease max speed" aria-controls="maxSpeed">−</button>
                         <input type="number" id="maxSpeed" min="0" step="0.5" placeholder="∞" data-allow-empty="true">
                         <button class="stepper-btn" data-action="increase" aria-label="Increase max speed" aria-controls="maxSpeed">+</button>
                       </div>
-                      <span class="speed-unit">Mbit/s</span>
+                      <span class="preset-unit">Mbit/s</span>
                     </div>
                   </div>
                 </div>
@@ -890,8 +890,21 @@
                 </div>
                 <div class="settings-row">
                   <label for="availableRamGb" title="Restrict the recommended GGUF quantization to ones whose estimated RAM fits this budget. Leave empty for no budget: the recommendation then works exactly as before. When nothing fits, the smallest-RAM quant is recommended.">Recommended quant RAM budget</label>
-                  <div class="settings-control">
-                    <input type="number" id="availableRamGb" min="0" step="1" placeholder="unset" aria-describedby="availableRamGbHelp">
+                  <div class="settings-control preset-control">
+                    <div class="preset-group" id="ramPresets" role="group" aria-label="RAM budget presets in GiB">
+                      <button type="button" class="preset-btn" data-gb="32" aria-pressed="false">32</button>
+                      <button type="button" class="preset-btn" data-gb="64" aria-pressed="false">64</button>
+                      <button type="button" class="preset-btn" data-gb="128" aria-pressed="false">128</button>
+                      <button type="button" class="preset-btn" data-gb="256" aria-pressed="false">256</button>
+                    </div>
+                    <div class="preset-field">
+                      <div class="stepper-control" data-step="16">
+                        <button class="stepper-btn" data-action="decrease" aria-label="Decrease recommended quant RAM budget" aria-controls="availableRamGb">−</button>
+                        <input type="number" id="availableRamGb" min="0" step="1" placeholder="unset" data-allow-empty="true" aria-describedby="availableRamGbHelp">
+                        <button class="stepper-btn" data-action="increase" aria-label="Increase recommended quant RAM budget" aria-controls="availableRamGb">+</button>
+                      </div>
+                      <span class="preset-unit">GiB</span>
+                    </div>
                     <div class="form-hint" id="availableRamGbHelp">In GiB. Empty = no budget; applies to new analyses.</div>
                   </div>
                 </div>

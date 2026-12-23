@@ -86,16 +86,18 @@ retries.min = '0';
 retries.max = '20';
 retries.dataset.default = '4';
 
-function makeStepper(input) {
+function makeStepper(input, buttonStep) {
   const control = makeNode();
   const decrease = makeNode();
   const increase = makeNode();
+  if (buttonStep !== undefined) control.dataset.step = String(buttonStep);
   control.queryMap.set('input[type="number"]', input);
   control.queryMap.set('[data-action="decrease"]', decrease);
   control.queryMap.set('[data-action="increase"]', increase);
   return control;
 }
-const speedStepper = makeStepper(maxSpeed);
+// The speed cap's buttons move 20 Mbit/s while the field keeps its 0.5 step.
+const speedStepper = makeStepper(maxSpeed, 20);
 const connectionStepper = makeStepper(connections);
 const retryStepper = makeStepper(retries);
 
@@ -107,7 +109,22 @@ const presetButtons = [5, 15, 25, 50, 0].map(mbit => {
   return btn;
 });
 const presets = nodeFor('#speedPresets');
-presets.listMap.set('.speed-btn', presetButtons);
+presets.listMap.set('.preset-btn', presetButtons);
+
+// RAM budget: the field keeps its own whole-GiB step; the stepper moves 16.
+const ramInput = nodeFor('#availableRamGb');
+ramInput.min = '0';
+ramInput.step = '1';
+ramInput.dataset.allowEmpty = 'true';
+const ramStepper = makeStepper(ramInput, 16);
+const ramButtons = [32, 64, 128, 256].map(gb => {
+  const btn = makeNode();
+  btn.dataset.gb = String(gb);
+  btn.textContent = String(gb);
+  return btn;
+});
+const ramPresets = nodeFor('#ramPresets');
+ramPresets.listMap.set('.preset-btn', ramButtons);
 
 // Password reveal toggle with an explicit pressed state.
 const passwordField = nodeFor('#proxyPassword');
@@ -119,8 +136,9 @@ revealToggle.queryMap.set('.icon-show', makeNode());
 revealToggle.queryMap.set('.icon-hide', makeNode());
 
 const selectorLists = new Map([
-  ['.stepper-control', [speedStepper, connectionStepper, retryStepper]],
-  ['#speedPresets .speed-btn', presetButtons],
+  ['.stepper-control', [speedStepper, connectionStepper, retryStepper, ramStepper]],
+  ['#speedPresets .preset-btn', presetButtons],
+  ['#ramPresets .preset-btn', ramButtons],
   ['.toggle-visibility', [revealToggle]]
 ]);
 
@@ -180,48 +198,55 @@ function stepperButton(control, action) {
   return control.queryMap.get(`[data-action="${action}"]`);
 }
 
-function activePresets() {
-  return presetButtons.filter(btn => btn.classList.contains('active')).map(btn => btn.dataset.mbit);
+function pressedValues(buttons) {
+  return buttons
+    .filter(btn => btn.getAttribute('aria-pressed') === 'true')
+    .map(btn => btn.dataset.mbit !== undefined ? btn.dataset.mbit : btn.dataset.gb);
 }
 
 function pressedPresets() {
-  return presetButtons.filter(btn => btn.getAttribute('aria-pressed') === 'true').map(btn => btn.dataset.mbit);
+  return pressedValues(presetButtons);
+}
+
+function pressedRamPresets() {
+  return pressedValues(ramButtons);
 }
 
 // Each case starts from an unhighlighted preset group so an assertion cannot
 // pass on state left behind by an earlier case.
 function clearPresetHighlight() {
-  presetButtons.forEach(btn => btn.classList.remove('active'));
+  presetButtons.forEach(btn => btn.setAttribute('aria-pressed', 'false'));
 }
 
-function testFractionalStepper() {
+function testSpeedStepperButtonStep() {
   maxSpeed.value = '10';
   const decrease = stepperButton(speedStepper, 'decrease');
   const increase = stepperButton(speedStepper, 'increase');
   fire(increase, 'click');
-  assert.equal(maxSpeed.value, '10.5', 'the fractional stepper must add its 0.5 step');
+  assert.equal(maxSpeed.value, '30', 'the speed stepper adds its 20 Mbit/s button step');
   fire(increase, 'click');
-  assert.equal(maxSpeed.value, '11', 'repeated fractional steps stay exact');
+  assert.equal(maxSpeed.value, '50', 'repeated button steps stay exact');
   fire(decrease, 'click');
-  assert.equal(maxSpeed.value, '10.5');
+  assert.equal(maxSpeed.value, '30');
   maxSpeed.value = '0';
   fire(decrease, 'click');
   assert.equal(maxSpeed.value, '0', 'the stepper must not go below the field minimum');
   assert.equal(decrease.disabled, true, 'the decrease button is disabled at the minimum');
   assert.equal(increase.disabled, false, 'the increase button stays enabled without a maximum');
+  assert.equal(maxSpeed.step, '0.5', 'the button step does not rewrite the field step');
 }
 
 function testStepperPreservesPrecision() {
   maxSpeed.value = '12.34';
   fire(stepperButton(speedStepper, 'increase'), 'click');
-  assert.equal(maxSpeed.value, '12.84',
-    'a step click keeps the value precision instead of rounding to the step');
+  assert.equal(maxSpeed.value, '32.34',
+    'a step click keeps the value precision instead of rounding to the button step');
   fire(stepperButton(speedStepper, 'decrease'), 'click');
   assert.equal(maxSpeed.value, '12.34');
 
   maxSpeed.value = '2.675';
   fire(stepperButton(speedStepper, 'increase'), 'click');
-  assert.equal(maxSpeed.value, '3.175',
+  assert.equal(maxSpeed.value, '22.675',
     'binary floating-point noise is removed from the stepped value');
 
   maxSpeed.value = '0';
@@ -239,7 +264,7 @@ function testBlurPreservesPrecision() {
   fire(maxSpeed, 'blur');
   assert.equal(maxSpeed.value, '4.96',
     'blur must preserve a non-step value instead of coercing it to 5');
-  assert.deepEqual(activePresets(), [], 'no preset is highlighted for a value no preset equals');
+  assert.deepEqual(pressedPresets(), [], 'no preset is highlighted for a value no preset equals');
 }
 
 function testBlurClampsAndSyncsPresets() {
@@ -247,20 +272,18 @@ function testBlurClampsAndSyncsPresets() {
   maxSpeed.value = '-5';
   fire(maxSpeed, 'blur');
   assert.equal(maxSpeed.value, '0', 'a negative speed clamps to the minimum');
-  assert.deepEqual(activePresets(), ['0'], 'Unlim is highlighted because 0 means unlimited');
+  assert.deepEqual(pressedPresets(), ['0'], 'Unlim is highlighted because 0 means unlimited');
   assert.equal(stepperButton(speedStepper, 'decrease').disabled, true,
     'the decrease button follows the clamped value');
 
   maxSpeed.value = '5';
   fire(maxSpeed, 'blur');
-  assert.deepEqual(activePresets(), ['5'], 'the matching preset is highlighted after blur');
-  assert.deepEqual(pressedPresets(), ['5'], 'aria-pressed follows the highlighted preset');
+  assert.deepEqual(pressedPresets(), ['5'], 'the matching preset is highlighted after blur');
 
   maxSpeed.value = '';
   fire(maxSpeed, 'blur');
   assert.equal(maxSpeed.value, '', 'data-allow-empty keeps an empty value on blur');
-  assert.deepEqual(activePresets(), ['0'], 'empty reads as unlimited and highlights Unlim');
-  assert.deepEqual(pressedPresets(), ['0'], 'aria-pressed follows the unlimited preset');
+  assert.deepEqual(pressedPresets(), ['0'], 'empty reads as unlimited and highlights Unlim');
 }
 
 function testIntegerSteppersUnchanged() {
@@ -292,6 +315,51 @@ function testIntegerSteppersUnchanged() {
   assert.equal(connections.value, '32', 'an integer stepper stays at its maximum');
 }
 
+function testRamBudgetStepper() {
+  ramInput.value = '32';
+  const decrease = stepperButton(ramStepper, 'decrease');
+  const increase = stepperButton(ramStepper, 'increase');
+  fire(increase, 'click');
+  assert.equal(ramInput.value, '48', 'the RAM stepper moves in 16 GiB button steps');
+  fire(increase, 'click');
+  assert.equal(ramInput.value, '64');
+  fire(decrease, 'click');
+  assert.equal(ramInput.value, '48');
+  ramInput.value = '0';
+  fire(decrease, 'click');
+  assert.equal(ramInput.value, '0', 'the RAM stepper clamps at its minimum');
+  assert.equal(decrease.disabled, true, 'the decrease button is disabled at zero');
+  assert.equal(ramInput.step, '1', 'the button step does not rewrite the field step');
+
+  ramInput.value = '50.5';
+  fire(ramInput, 'blur');
+  assert.equal(ramInput.value, '50',
+    'the RAM field keeps its own integer precision semantics on blur');
+}
+
+function testRamBudgetPresets() {
+  fire(ramButtons[1], 'click');
+  assert.equal(ramInput.value, '64', 'a RAM preset fills the field');
+  assert.deepEqual(pressedRamPresets(), ['64'], 'the selected RAM preset is pressed');
+
+  ramInput.value = '100';
+  fire(ramInput, 'input');
+  assert.deepEqual(pressedRamPresets(), [], 'manual input clears the RAM preset highlight');
+
+  fire(ramButtons[3], 'click');
+  assert.equal(ramInput.value, '256');
+  assert.deepEqual(pressedRamPresets(), ['256'], 'selecting another preset replaces the highlight');
+
+  ramInput.value = '';
+  fire(ramInput, 'blur');
+  assert.equal(ramInput.value, '', 'the RAM field keeps an empty value on blur');
+  assert.deepEqual(pressedRamPresets(), [], 'an empty budget highlights no preset');
+
+  ramInput.value = '32';
+  fire(ramInput, 'blur');
+  assert.deepEqual(pressedRamPresets(), ['32'], 'blur re-syncs the matching preset');
+}
+
 function testPasswordRevealPressedState() {
   assert.equal(revealToggle.getAttribute('aria-pressed'), 'false');
   fire(revealToggle, 'click');
@@ -305,11 +373,13 @@ function testPasswordRevealPressedState() {
 }
 
 for (const test of [
-  testFractionalStepper,
+  testSpeedStepperButtonStep,
   testStepperPreservesPrecision,
   testBlurPreservesPrecision,
   testBlurClampsAndSyncsPresets,
   testIntegerSteppersUnchanged,
+  testRamBudgetStepper,
+  testRamBudgetPresets,
   testPasswordRevealPressedState
 ]) {
   try {
