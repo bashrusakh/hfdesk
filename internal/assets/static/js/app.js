@@ -73,6 +73,43 @@
     });
   }
 
+  // Busy controls keep their label, bounds, and alignment (UIC-06): the
+  // leading icon is replaced in place by the shared spinner at the same box
+  // size, so the button cannot reflow its row while an operation is in flight.
+  // The resting markup is restored when the operation settles.
+  function setButtonBusy(btn, busy) {
+    if (!btn) return;
+    if (busy) {
+      if (btn.dataset.busyHtml !== undefined) return;
+      const icon = btn.querySelector('svg');
+      if (!icon) return;
+      const box = Math.max(Math.round(icon.getBoundingClientRect().width), 16);
+      btn.dataset.busyHtml = btn.innerHTML;
+      icon.outerHTML = `<span class="spinner-sm" aria-hidden="true" style="width:${box}px;height:${box}px"></span>`;
+      btn.setAttribute('aria-busy', 'true');
+      return;
+    }
+    if (btn.dataset.busyHtml === undefined) return;
+    btn.innerHTML = btn.dataset.busyHtml;
+    delete btn.dataset.busyHtml;
+    btn.removeAttribute('aria-busy');
+  }
+
+  // Lists keep their already rendered content mounted while a refresh is in
+  // flight: swapping a populated list for a short loading block collapses its
+  // height and shifts everything below it (UI-12/UIC-06). The initial loading
+  // placeholder is part of the page markup, so only an empty container needs
+  // one written here.
+  function showListLoading(container, text) {
+    if (!container || container.innerHTML.trim()) return;
+    container.innerHTML = `
+      <div class="loading-state">
+        <div class="spinner"></div>
+        <p>${escapeHtml(text)}</p>
+      </div>
+    `;
+  }
+
   // Clickable rows and cards stay in their layout containers (a card or a
   // table row is not a native button), so they carry role="button" and need
   // the button keyboard contract themselves: Enter and Space activate the
@@ -4240,12 +4277,7 @@ async function loadRepositoryDetails(entry) {
       return;
     }
 
-    container.innerHTML = `
-      <div class="loading-state">
-        <div class="spinner"></div>
-        <p>Loading cache...</p>
-      </div>
-    `;
+    showListLoading(container, 'Loading cache...');
 
     try {
       cacheData = await api('GET', '/cache');
@@ -5215,13 +5247,8 @@ async function loadRepositoryDetails(entry) {
   // Rebuild cache (regenerate friendly view symlinks)
   async function rebuildCache() {
     const btn = $('#rebuildCacheBtn');
-    if (btn) {
-      btn.disabled = true;
-      btn.innerHTML = `
-        <div class="spinner" style="width: 18px; height: 18px;"></div>
-        Rebuilding...
-      `;
-    }
+    if (btn) btn.disabled = true;
+    setButtonBusy(btn, true);
 
     try {
       const result = await api('POST', '/cache/rebuild', { clean: true });
@@ -5271,16 +5298,8 @@ async function loadRepositoryDetails(entry) {
     } catch (e) {
       showToast(`Rebuild failed: ${e.message}`, 'error');
     } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.innerHTML = `
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
-            <path d="M19.73 14.87A8 8 0 1 1 12 4"/>
-            <path d="M12 4V1l4 4-4 4V4"/>
-          </svg>
-          Rebuild
-        `;
-      }
+      if (btn) btn.disabled = false;
+      setButtonBusy(btn, false);
     }
   }
 
@@ -6284,12 +6303,7 @@ async function loadRepositoryDetails(entry) {
     }
 
     if (container) {
-      container.innerHTML = `
-        <div class="loading-state">
-          <div class="spinner"></div>
-          <p>Loading targets...</p>
-        </div>
-      `;
+      showListLoading(container, 'Loading targets...');
     }
 
     try {
@@ -6557,9 +6571,8 @@ async function loadRepositoryDetails(entry) {
     const btn = $('#mirrorDiffBtn');
 
     setMirrorActionsBusy(true);
+    setButtonBusy(btn, true);
     try {
-      btn.innerHTML = '<span class="spinner-sm"></span> Comparing...';
-
       const result = await api('POST', '/mirror/diff', {
         target,
         repoFilter: filter
@@ -6579,14 +6592,7 @@ async function loadRepositoryDetails(entry) {
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'error');
     } finally {
-      btn.innerHTML = `
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="20" height="20">
-          <circle cx="12" cy="12" r="10"/>
-          <line x1="12" y1="8" x2="12" y2="12"/>
-          <line x1="12" y1="16" x2="12.01" y2="16"/>
-        </svg>
-        Compare
-      `;
+      setButtonBusy(btn, false);
       setMirrorActionsBusy(false);
     }
   }
@@ -6735,13 +6741,11 @@ async function loadRepositoryDetails(entry) {
     }
 
     const btn = direction === 'push' ? $('#mirrorPushBtn') : $('#mirrorPullBtn');
-    const originalHtml = btn.innerHTML;
     let refreshDiff = false;
 
     setMirrorActionsBusy(true);
+    setButtonBusy(btn, true);
     try {
-      btn.innerHTML = `<span class="spinner-sm"></span> ${direction === 'push' ? 'Pushing' : 'Pulling'}...`;
-
       const result = await api('POST', `/mirror/${direction}`, {
         target,
         repoFilter: filter,
@@ -6760,7 +6764,7 @@ async function loadRepositoryDetails(entry) {
     } catch (e) {
       showToast(`Failed: ${e.message}`, 'error');
     } finally {
-      btn.innerHTML = originalHtml;
+      setButtonBusy(btn, false);
       setMirrorActionsBusy(false);
       // Refresh the comparison after a completed sync; the diff takes the
       // action slot itself once this one has released it.
