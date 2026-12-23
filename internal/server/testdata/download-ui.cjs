@@ -593,6 +593,20 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
   assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/stale', type: 'transformers'}), 'llm/safetensors',
     'a dropped hint must fall back to the structural route');
   assert(ui.searchPipelineTags.has('fixture/asr'), 'a repository absent from the later list keeps its hint');
+  // The analyzed Hub task is authoritative for routing: it wins over the
+  // remembered search hint and over the weight-format default, while
+  // pipelineRouteKey remains the single tag-to-route mapping owner.
+  ui.renderModelsResultList([{id: 'fixture/gguf-hint', pipelineTag: 'text-to-image'}], '', false);
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-hint', type: 'gguf', gguf: {hub_task: 'feature-extraction'}}), 'embedding',
+    'the analyzed Hub task must win over the search hint');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-hint', type: 'gguf'}), 'diffusion',
+    'without an analyzed Hub task the search hint remains the secondary source');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'Qwen/Qwen3-Embedding-4B-GGUF', type: 'gguf', gguf: {hub_task: 'feature-extraction'}}), 'embedding',
+    'a GGUF embedding repo with no pipeline_tag must route to embedding');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-plain', type: 'gguf', gguf: {}}), 'llm/gguf',
+    'the weight-format default still applies without a Hub task');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-audio', type: 'gguf', gguf: {hub_task: 'text-to-speech'}}), 'audio',
+    'the analyzed Hub task still maps through pipelineRouteKey');
   for (const type of ['gguf', 'gptq', 'awq']) {
     for (const [repo, want] of [
       ['fixture/asr', 'audio'], ['fixture/tts', 'audio'],

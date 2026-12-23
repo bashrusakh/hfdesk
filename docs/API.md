@@ -145,6 +145,7 @@ Without `type` or `dataset`, analysis auto-detects the namespace (model first, t
 | `recommended_download` | Ready-to-send `POST /api/download` body. |
 | `analysis_warnings` | Optional bounded non-fatal diagnostics. |
 | `quantized` | Optional quantization projection. |
+| `gguf.hub_task` | Optional Hub task resolved for download routing: the repository's `pipeline_tag`, or a recognized task tag (for example `feature-extraction`) when that is empty. Omitted when no task is known. |
 | `diffusers.components` | Diffusers component rows and their chosen weight files. |
 
 `recommended_download` is a ready-to-send `POST /api/download` body. GGUF recommendations use exact `selectable_items[].files` paths with `exactMatch: true` (root-level paths prefixed `./`, nested paths unchanged). Dataset recommendations use the group's `filter_value` with `exactMatch: true`. Diffusers component rows with a chosen weight set use exact files; weightless components keep their folder filter. Other model recommendations keep their existing filter values and leave `exactMatch` unset.
