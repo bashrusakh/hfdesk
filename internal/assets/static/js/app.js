@@ -2057,6 +2057,11 @@ async function loadRepositoryDetails(entry) {
       `;
     }
 
+    // A main branch is already listed (and badged) in the branch group, so a
+    // separate default action would duplicate it. Only branch refs count: a
+    // tag named "main" is not the default branch.
+    const hasMainBranch = branches.some(b => b.name === 'main');
+
     showModal('Select Revision', `
       ${renderAnalysisWarnings(data, { showRetry: false })}
       <p style="margin-bottom: 16px; color: var(--color-text-secondary);">
@@ -2064,9 +2069,11 @@ async function loadRepositoryDetails(entry) {
       </p>
       ${branchesHtml}
       ${tagsHtml}
+      ${hasMainBranch ? '' : `
       <div class="form-actions">
         <button class="btn btn-ghost" ${revisionAttrs('main')} onclick="selectRevision(this.dataset.revision, this.dataset.dataset === 'true', this.dataset.repo)">Use default (main)</button>
       </div>
+      `}
     `);
     // showModal clears picker identity; bind this picker to the navigation
     // request that opened it so a stale button cannot act after a new one.
@@ -6402,13 +6409,13 @@ async function loadRepositoryDetails(entry) {
               ` : ''}
             </div>
             <div class="target-card-actions">
-              <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation(); selectTarget('${escapeHtml(t.name)}')" title="Select for sync">
+              <button class="btn btn-ghost btn-sm" aria-label="Select ${escapeHtmlAttribute(t.name)} for sync" onclick="event.stopPropagation(); selectTarget('${escapeHtml(t.name)}')" title="Select for sync">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                   <polyline points="9 11 12 14 22 4"/>
                   <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
                 </svg>
               </button>
-              <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation(); removeTarget('${escapeHtml(t.name)}')" title="Remove target">
+              <button class="btn btn-ghost btn-sm" aria-label="Remove ${escapeHtmlAttribute(t.name)}" onclick="event.stopPropagation(); removeTarget('${escapeHtml(t.name)}')" title="Remove target">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
                   <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
                 </svg>

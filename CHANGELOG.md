@@ -11,6 +11,7 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Changed
 
+- Page-header action groups in the web UI now share one order and size: the committing action comes first, Refresh comes last, and a group uses one button size. Header actions wrap instead of clipping at narrow widths, the Preview dialog no longer leaves an empty action band, the revision picker no longer repeats its default action, and icon-only mirror target actions have accessible names.
 - Action groups in the web UI stay beside their content on wide screens: the models detail header, community filter, files footer, job card actions and the cache, mirror and history page headers are start-aligned instead of pushed to the far edge.
 - Settings: the recommended quant RAM budget offers 32/64/128/256 GiB presets with a 16 GiB stepper and a GiB unit; an empty value still means no budget.
 - Settings: the max speed stepper buttons adjust by 20 Mbit/s, while typed precision is unchanged.

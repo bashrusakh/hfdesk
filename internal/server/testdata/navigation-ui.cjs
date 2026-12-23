@@ -977,6 +977,35 @@ async function testRefreshPendingRevisionPicker() {
   eq(ui.historyIndex(), 1, 'refresh keeps the pending entry current');
 }
 
+async function testRevisionPickerDefaultAction() {
+  // A listed main branch is already the picker's default (badged) revision,
+  // so the separate default action must be omitted and leave no empty row.
+  resetTest();
+  analyzeImpl = (rawPath) => {
+    const data = defaultAnalyze(rawPath);
+    data.refs = [{ name: 'main', type: 'branch' }, { name: 'dev', type: 'branch' }];
+    return data;
+  };
+  await ui.openRepositoryInDetails('owner/with-main', 'model', null, 'push');
+  eq(ui.getModal().active, true, 'multiple refs open the revision picker');
+  ok(!/Use default \(main\)/.test(ui.getModal().body), 'a listed main branch suppresses the default action');
+  ok(!/form-actions/.test(ui.getModal().body), 'the suppressed default action leaves no empty action row');
+  match(ui.getModal().body, /ref-badge">default</, 'the listed main branch carries the default badge instead');
+
+  // Only branch refs count as the default branch: a tag named main does not
+  // suppress the fallback action.
+  resetTest();
+  analyzeImpl = (rawPath) => {
+    const data = defaultAnalyze(rawPath);
+    data.refs = [{ name: 'dev', type: 'branch' }, { name: 'main', type: 'tag' }];
+    return data;
+  };
+  await ui.openRepositoryInDetails('owner/tag-only-main', 'model', null, 'push');
+  eq(ui.getModal().active, true, 'multiple refs open the revision picker');
+  match(ui.getModal().body, /form-actions[\s\S]*Use default \(main\)/, 'a tag named main keeps the default action');
+  ok(!/ref-badge">default</.test(ui.getModal().body), 'a tag named main is not badged as the default branch');
+}
+
 async function testCancelInitialRevisionPickerWithCloseButton() {
   resetTest();
   analyzeImpl = (rawPath) => {
@@ -1761,6 +1790,7 @@ async function testAnalyzerSwitch() {
   await testSameRepoRootKeepsRevisionStop();
   await testSameRepoRootLinkKeepsResolvedRevision();
   await testRefreshPendingRevisionPicker();
+  await testRevisionPickerDefaultAction();
   await testCancelInitialRevisionPickerWithCloseButton();
   await testCancelInitialRevisionPickerWithEscape();
   await testCancelAnalysisRevisionPickerKeepsRenderedView();
