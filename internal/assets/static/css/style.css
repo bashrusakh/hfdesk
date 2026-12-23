@@ -1403,7 +1403,8 @@ a {
 .job-header {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
+  justify-content: flex-start;
+  gap: 12px;
   margin-bottom: 10px;
 }
 
@@ -1786,7 +1787,6 @@ a {
 .cache-view-toggle {
   display: flex;
   gap: 4px;
-  margin-left: auto;
 }
 
 .view-btn {
@@ -1809,20 +1809,20 @@ a {
   color: white;
 }
 
-/* Download speed cap: megabit presets + value field */
-.speed-control {
+/* Download speed cap and RAM budget: value presets + stepper field */
+.preset-control {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.speed-presets {
+.preset-group {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
 }
 
-.speed-btn {
+.preset-btn {
   padding: 5px 10px;
   background: var(--color-bg-tertiary);
   border: 1px solid var(--color-border);
@@ -1835,25 +1835,25 @@ a {
   transition: all var(--transition-fast);
 }
 
-.speed-btn:hover {
+.preset-btn:hover {
   color: var(--color-text);
 }
 
-.speed-btn.active {
+.preset-btn[aria-pressed="true"] {
   background: var(--color-primary);
   border-color: var(--color-primary);
   color: white;
 }
 
-.speed-field {
+.preset-field {
   display: flex;
   align-items: center;
   gap: 8px;
   max-width: 180px;
 }
 
-.speed-unit {
-  font-size: 12px;
+.preset-unit {
+  font-size: 11px;
   color: var(--color-text-muted);
   white-space: nowrap;
 }
@@ -1908,12 +1908,6 @@ a {
 .speed-input input:focus {
   outline: none;
   border-color: var(--color-primary);
-}
-
-.speed-unit {
-  font-size: 11px;
-  color: var(--color-text-muted);
-  white-space: nowrap;
 }
 
 .speed-current {
@@ -3203,9 +3197,9 @@ a {
   overflow: visible;
 }
 
-/* Keep the Settings page actions beside the title block at the start edge
-   instead of pushing them to the far end of the header. */
-#page-settings .page-header {
+/* Keep page actions beside the title block at the start edge instead of
+   pushing them to the far end of the header. */
+.page-header-start {
   justify-content: flex-start;
   flex-wrap: wrap;
 }
@@ -3934,10 +3928,6 @@ a {
     flex-wrap: wrap;
   }
 
-  .cache-view-toggle {
-    margin-left: 0;
-  }
-
   .cache-grid-view {
     grid-template-columns: 1fr;
   }
@@ -3945,10 +3935,6 @@ a {
 }
 
 @media (max-width: 600px) {
-  #page-settings .page-header {
-    flex-wrap: wrap;
-  }
-
   #page-settings .page-actions {
     width: 100%;
     justify-content: flex-start;
@@ -5385,7 +5371,7 @@ a {
 .models-detail-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   padding: 10px 20px;
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg-secondary);
@@ -5420,6 +5406,10 @@ a {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* Bounded so a long repository id truncates instead of pushing the
+     analyzer switch and header actions away from it. */
+  min-width: 0;
+  max-width: 48ch;
 }
 
 .models-reanalyze-btn {
@@ -5464,10 +5454,9 @@ a {
   gap: 6px;
   flex-shrink: 0;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   min-width: 0;
   max-width: 100%;
-  margin-left: auto;
 }
 
 .models-detail-header-right .btn {
@@ -5580,7 +5569,6 @@ a {
 .community-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 16px;
   min-width: 0;
@@ -6304,7 +6292,6 @@ span.quant-dl-btn-unverified {
 }
 
 .file-tree-actions {
-  margin-left: auto;
   display: flex;
   gap: 8px;
 }
