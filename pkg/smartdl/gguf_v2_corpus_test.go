@@ -189,12 +189,12 @@ func TestGGUFV2CorpusSpotExpectations(t *testing.T) {
 	}
 }
 
-// TestGGUFV2CorpusMirroredShardsCollapse is corpus assertion (b) for
-// directory-agnostic grouping: the root and Q2_K-Fast/ copies of the same
-// shards form one row whose size and part count are not double-counted, and the
-// row publishes exactly one representative path per unique shard (mirrors are
-// deduplicated, not listed).
-func TestGGUFV2CorpusMirroredShardsCollapse(t *testing.T) {
+// TestGGUFV2CorpusMirroredShardsStaySeparateWithoutDigest is corpus assertion
+// (b) for directory-agnostic grouping: the root and Q2_K-Fast/ copies of the
+// same shards stay two rows because the recorded listing carries no SHA256.
+// Each row counts its own shards once and publishes exactly one path per shard;
+// equal digests collapse such copies (covered by unit tests).
+func TestGGUFV2CorpusMirroredShardsStaySeparateWithoutDigest(t *testing.T) {
 	corpus := loadGGUFV2Corpus(t)
 	repo := corpusRepo(t, corpus, "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
 	info := analyzeGGUFV2(repo.Files)
@@ -207,41 +207,33 @@ func TestGGUFV2CorpusMirroredShardsCollapse(t *testing.T) {
 			fast = append(fast, q)
 		}
 	}
-	if len(fast) != 1 {
-		t.Fatalf("got %d Q2_K_FAST rows, want exactly 1: %+v", len(fast), quantLabels(info))
+	if len(fast) != 2 {
+		t.Fatalf("got %d Q2_K_FAST rows, want 2 without digests: %+v", len(fast), quantLabels(info))
 	}
-	row := fast[0]
-	if row.Parts != 7 {
-		t.Fatalf("Parts = %d, want 7 (mirrors not double-counted)", row.Parts)
-	}
-	if len(row.Files) != 7 {
-		t.Fatalf("Files = %v, want 7 representative shard paths, not the mirrored copies", row.Files)
-	}
-	known := make(map[string]bool, len(repo.Files))
+	sizes := make(map[string]int64, len(repo.Files))
 	for _, f := range repo.Files {
-		known[f.Path] = true
+		sizes[f.Path] = f.Size
 	}
-	shards := make(map[string]bool, len(row.Files))
-	for _, path := range row.Files {
-		if !known[path] {
-			t.Fatalf("representative path %q is not a repository file", path)
+	dirs := map[string]bool{}
+	for _, row := range fast {
+		if row.Parts != 7 || len(row.Files) != 7 {
+			t.Fatalf("row %+v, want 7 shards", row)
 		}
-		base := filepath.Base(path)
-		if shards[base] {
-			t.Fatalf("duplicate mirror shard %q in %v", base, row.Files)
+		dir := filepath.Dir(row.Files[0])
+		if dirs[dir] {
+			t.Fatalf("duplicate row for directory %q", dir)
 		}
-		shards[base] = true
-	}
-	var wantSize int64
-	seen := make(map[string]bool)
-	for _, f := range repo.Files {
-		if strings.HasSuffix(f.Name, ".gguf") && strings.Contains(f.Name, "Q2_K-Fast") && !seen[f.Name] {
-			seen[f.Name] = true
-			wantSize += f.Size
+		dirs[dir] = true
+		var wantSize int64
+		for _, path := range row.Files {
+			if filepath.Dir(path) != dir {
+				t.Fatalf("row %q mixes directories: %v", dir, row.Files)
+			}
+			wantSize += sizes[path]
 		}
-	}
-	if row.File.Size != wantSize {
-		t.Fatalf("Size = %d, want one copy of the shard set %d", row.File.Size, wantSize)
+		if row.File.Size != wantSize {
+			t.Fatalf("row size = %d, want its own shard sum %d", row.File.Size, wantSize)
+		}
 	}
 }
 
@@ -297,28 +289,36 @@ func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 		}
 	})
 
-	t.Run("mirrored safetensors", func(t *testing.T) {
+	t.Run("mirrored safetensors stay separate without digests", func(t *testing.T) {
 		repo := corpusRepo(t, corpus, "unsloth/MiniMax-H3-GGUF")
 		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files)
-		var audioRow *SelectableItem
+		var audioRows []*SelectableItem
 		for i := range items {
 			for _, file := range items[i].Files {
-				if file == "vae/minimax_h3_audio_vae_fp32.safetensors" {
-					audioRow = &items[i]
+				if strings.HasSuffix(file, "minimax_h3_audio_vae_fp32.safetensors") {
+					audioRows = append(audioRows, &items[i])
 				}
 			}
 		}
-		if audioRow == nil {
-			t.Fatalf("vae safetensors not visible: %+v", items)
+		if len(audioRows) != 2 {
+			t.Fatalf("got %d VAE safetensors rows, want 2 (one per directory without digests): %+v", len(audioRows), items)
 		}
-		if audioRow.Category == "quantization" {
-			t.Fatalf("VAE weights row category = %q", audioRow.Category)
-		}
-		if len(audioRow.Files) != 1 {
-			t.Fatalf("mirror row files = %v, want one representative path", audioRow.Files)
-		}
-		if audioRow.Size != 605254808 {
-			t.Fatalf("mirror row size = %d, want one copy 605254808", audioRow.Size)
+		dirs := map[string]bool{}
+		for _, row := range audioRows {
+			if row.Category == "quantization" {
+				t.Fatalf("VAE weights row category = %q", row.Category)
+			}
+			if len(row.Files) != 1 {
+				t.Fatalf("row files = %v, want one path per copy", row.Files)
+			}
+			dir := filepath.Dir(row.Files[0])
+			if dirs[dir] {
+				t.Fatalf("duplicate row for directory %q", dir)
+			}
+			dirs[dir] = true
+			if row.Size != 605254808 {
+				t.Fatalf("row size = %d, want one copy 605254808", row.Size)
+			}
 		}
 	})
 

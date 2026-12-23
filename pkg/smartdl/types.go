@@ -308,6 +308,11 @@ type GGUFQuantization struct {
 	// qualifiers (PTQ1_0_FAST) that the exact-name check cannot recognize.
 	// Analyzer 1 leaves it false, so its output is unchanged.
 	CustomRuntime bool `json:"custom_runtime,omitempty"`
+
+	// evidenceFree marks a label parsed without a strong quantization-family
+	// anchor. Such a row keeps its display label but is never auto-recommended.
+	// Analyzer 1 leaves it false, so its recommendation behavior is unchanged.
+	evidenceFree bool
 }
 
 // DiffusersInfo contains Diffusers-specific analysis results.

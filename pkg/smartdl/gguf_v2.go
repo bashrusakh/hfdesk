@@ -42,6 +42,12 @@ type ggufV2Descriptor struct {
 	// MTP marks a Multi-Token Prediction variant, matching Analyzer 1's
 	// GGUFQuantization.IsMTP distinction.
 	MTP bool
+	// strong reports whether a quantization-family anchor justified Chain;
+	// an unanchored chain is display-only and never auto-recommended.
+	strong bool
+	// customRuntime reports whether the artifact stem names a custom-runtime
+	// packing family, whether or not Chain kept the marker.
+	customRuntime bool
 }
 
 // Label returns the display label of the descriptor: the full normalized
@@ -210,10 +216,15 @@ func ggufV2HasLetterAndDigit(seg string) bool {
 }
 
 // ggufV2RightChainSegment reports whether seg extends a chain to the right of
-// an anchor.
+// an anchor. Version markers (v2, V0) and digit-leading non-numeric tokens
+// (8k, 4bit) describe the model, not its weights, so they stay identity. Bare
+// numbers remain chain atoms: they are the numeric profile of Q4_0_4_4.
 func ggufV2RightChainSegment(seg string) bool {
 	s := strings.ToUpper(seg)
-	if ggufV2RoleSegment(seg) || ggufV2ParamCountPattern.MatchString(s) {
+	if ggufV2RoleSegment(seg) || ggufV2ParamCountPattern.MatchString(s) || ggufV2VersionSegment(seg) {
+		return false
+	}
+	if s != "" && s[0] >= '0' && s[0] <= '9' && !allDigits([]byte(s)) {
 		return false
 	}
 	if ggufV2SuffixAtom(seg) || ggufV2ChainModifiers[s] || ggufV2StrongQuant(seg) {
@@ -347,6 +358,7 @@ func ggufV2ChainFromDirectory(f FileInfo, segs []string, start, end int) (ggufV2
 		Identity: ggufV2Identity(identitySegs),
 		Chain:    ggufV2NormalizeChain(dirSegs[dirStart:dirEnd]),
 		MTP:      hasMTPMarker(f.Name),
+		strong:   true,
 	}, true
 }
 
@@ -377,68 +389,62 @@ func ggufV2NormalizeChain(segs []string) []string {
 // marker to its right).
 func parseGGUFV2Descriptor(f FileInfo) ggufV2Descriptor {
 	segs := ggufV2Segments(ggufV2ArtifactStem(f.Name))
+	customRuntime := ggufV2CustomRuntime(segs)
 	start, end, strong := ggufV2QuantChain(segs)
 	if !strong {
 		if desc, ok := ggufV2ChainFromDirectory(f, segs, start, end); ok {
+			desc.customRuntime = customRuntime
 			return desc
 		}
 	}
 	identitySegs := append([]string{}, segs[:start]...)
 	identitySegs = append(identitySegs, segs[end:]...)
 	return ggufV2Descriptor{
-		Identity: ggufV2Identity(identitySegs),
-		Chain:    ggufV2NormalizeChain(segs[start:end]),
-		MTP:      hasMTPMarker(f.Name),
+		Identity:      ggufV2Identity(identitySegs),
+		Chain:         ggufV2NormalizeChain(segs[start:end]),
+		MTP:           hasMTPMarker(f.Name),
+		strong:        strong,
+		customRuntime: customRuntime,
 	}
 }
 
-// ggufV2QualityAliases maps parsed descriptor spellings to the Analyzer 1 table
-// keys that carry their quality rating. Only enrichment is translated; display
-// labels stay exactly as parsed.
-var ggufV2QualityAliases = map[string]string{
-	"FP16":  "F16",
-	"FP32":  "F32",
-	"MXFP4": "MXFP4_MOE",
-}
-
-// ggufV2QualityFor looks one candidate key up in the Analyzer 1 quality tables,
-// following a spelling alias when the parsed form is not itself a key.
-func ggufV2QualityFor(key string) (int, string, bool) {
-	if alias, ok := ggufV2QualityAliases[key]; ok {
-		key = alias
+// ggufV2StrongFamilyCount counts the chain segments that anchor a
+// quantization family. A chain mixing families (IQ2_XS_ENGRAM_Q2_K) has no
+// single quality to inherit, so enrichment only applies when the count is 1.
+func ggufV2StrongFamilyCount(chain []string) int {
+	count := 0
+	for _, seg := range chain {
+		if ggufV2StrongQuant(seg) {
+			count++
+		}
 	}
-	quality, ok := quantQuality[key]
-	if !ok {
-		return 0, "", false
-	}
-	desc := quantDescriptions[key]
-	if desc == "" {
-		desc = "GGUF quantization"
-	}
-	return quality, desc, true
+	return count
 }
 
 // ggufV2QualityAndDescription enriches a structured chain from the existing
-// Analyzer 1 maps when a known base is recognizable, and otherwise returns a
-// neutral rating and a generic description. It never returns the literal
-// "Unknown" description.
-func ggufV2QualityAndDescription(label string) (int, string) {
-	base := strings.TrimPrefix(label, "UD_")
-	if quality, desc, ok := ggufV2QualityFor(base); ok {
+// Analyzer 1 maps. Only the longest known prefix of a single-family chain can
+// lend a rating: a suffix or qualifier never does. Unknown chains get a neutral
+// rating and a generic description, never the literal "Unknown" one.
+func ggufV2QualityAndDescription(chain []string) (int, string) {
+	const neutralQuality = 3
+	const genericDescription = "GGUF quantization"
+	if ggufV2StrongFamilyCount(chain) != 1 {
+		return neutralQuality, genericDescription
+	}
+	atoms := strings.Split(strings.TrimPrefix(strings.Join(chain, "_"), "UD_"), "_")
+	for i := len(atoms); i >= 1; i-- {
+		key := strings.Join(atoms[:i], "_")
+		quality, ok := quantQuality[key]
+		if !ok {
+			continue
+		}
+		desc := quantDescriptions[key]
+		if desc == "" {
+			desc = genericDescription
+		}
 		return quality, desc
 	}
-	atoms := strings.Split(base, "_")
-	for i := len(atoms); i >= 1; i-- {
-		if quality, desc, ok := ggufV2QualityFor(strings.Join(atoms[:i], "_")); ok {
-			return quality, desc
-		}
-	}
-	for i := 1; i < len(atoms); i++ {
-		if quality, desc, ok := ggufV2QualityFor(strings.Join(atoms[i:], "_")); ok {
-			return quality, desc
-		}
-	}
-	return 3, "GGUF quantization"
+	return neutralQuality, genericDescription
 }
 
 // ggufV2FileIdentity is the content identity of one file: its basename plus
@@ -537,9 +543,10 @@ func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 // with different shard totals are different artifacts, and same-directory
 // spellings such as model-Q4_K_M.gguf and model_Q4_K_M.gguf are different
 // artifacts even when they normalize to one descriptor), and candidates merge
-// only when their sorted unique file identities agree. Exact mirrors therefore
-// collapse into one row, while same-named copies with different content or
-// size stay separate rows.
+// only when their sorted unique file identities agree and every file in them is
+// identified by SHA256. Exact mirrors therefore collapse into one row only with
+// matching digests; copies without one stay separate rows (Analyzer 1 parity),
+// as do same-named copies with different content or size.
 func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 	if len(files) == 0 {
 		return nil
@@ -565,7 +572,11 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 	for _, key := range order {
 		set := sets[key]
 		identities := make([]string, 0, len(set))
+		sha256Identified := true
 		for _, f := range set {
+			if f.SHA256 == "" {
+				sha256Identified = false
+			}
 			identities = append(identities, ggufV2FileIdentity(f))
 		}
 		sort.Strings(identities)
@@ -577,11 +588,19 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 			signature.WriteString(identity)
 			signature.WriteByte('\x00')
 		}
-		if idx, ok := merged[signature.String()]; ok {
-			partitions[idx] = append(partitions[idx], set...)
+		sig := signature.String()
+		if idx, ok := merged[sig]; ok {
+			// A cross-directory merge needs content identity on every file:
+			// without a SHA256 the size is only a guess, so identical-looking
+			// copies stay separate rows exactly as in Analyzer 1.
+			if sha256Identified {
+				partitions[idx] = append(partitions[idx], set...)
+				continue
+			}
+			partitions = append(partitions, set)
 			continue
 		}
-		merged[signature.String()] = len(partitions)
+		merged[sig] = len(partitions)
 		partitions = append(partitions, set)
 	}
 	for _, files := range partitions {
@@ -605,7 +624,7 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 	rep.SizeHuman = humanSize(totalSize)
 
 	label := desc.Label()
-	quality, description := ggufV2QualityAndDescription(label)
+	quality, description := ggufV2QualityAndDescription(desc.Chain)
 	if desc.MTP {
 		description += " · MTP (multi-token prediction) variant"
 	}
@@ -621,16 +640,19 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 		Parts:             len(unique),
 		Files:             ggufV2FilePaths(unique),
 		IsMTP:             desc.MTP,
-		CustomRuntime:     ggufV2CustomRuntime(desc.Chain),
+		CustomRuntime:     desc.customRuntime,
+		evidenceFree:      !desc.strong,
 	}
 }
 
-// ggufV2CustomRuntime reports whether a normalized quant chain carries a
+// ggufV2CustomRuntime reports whether artifact stem segments carry a
 // delimiter-bounded custom-runtime packing base (the PrismML PTQ*/PQ* ternary
-// families). The display label may append qualifiers (PTQ1_0_FAST), so the
-// exact-name check alone cannot recognize these.
-func ggufV2CustomRuntime(chain []string) bool {
-	for _, seg := range chain {
+// families). It reads the complete stem, not the extracted chain: chain
+// extraction may drop the marker (model-PQ2_0-FAST-Q4_K_M yields FAST_Q4_K_M)
+// while the artifact still needs the custom llama.cpp fork. The display label
+// stays exactly as parsed.
+func ggufV2CustomRuntime(stemSegments []string) bool {
+	for _, seg := range stemSegments {
 		s := strings.ToUpper(seg)
 		for _, family := range []string{"PTQ", "PQ"} {
 			if strings.HasPrefix(s, family) && len(s) > len(family) && s[len(family)] >= '0' && s[len(family)] <= '9' {
@@ -641,10 +663,12 @@ func ggufV2CustomRuntime(chain []string) bool {
 	return false
 }
 
-// ggufV2PathRole reports whether f's path carries one of the delimiter-bounded
-// role words (case-insensitive).
-func ggufV2PathRole(f FileInfo, roles ...string) bool {
-	for _, seg := range ggufV2Segments(f.Path) {
+// ggufV2BaseRole reports whether f's basename carries one of the
+// delimiter-bounded role words (case-insensitive). Like the mmproj, imatrix and
+// MTP classifiers, it reads only the basename: a directory named draft/ must
+// not hide an ordinary quantization.
+func ggufV2BaseRole(f FileInfo, roles ...string) bool {
+	for _, seg := range ggufV2Segments(filepath.Base(f.Name)) {
 		for _, role := range roles {
 			if strings.EqualFold(seg, role) {
 				return true
@@ -655,16 +679,16 @@ func ggufV2PathRole(f FileInfo, roles ...string) bool {
 }
 
 // ggufV2AdapterFile reports whether a GGUF artifact is a LoRA/adapter
-// companion, recognized by a "lora"/"adapter" segment in its basename or path.
+// companion, recognized by a "lora"/"adapter" segment in its basename.
 func ggufV2AdapterFile(f FileInfo) bool {
-	return ggufV2PathRole(f, "lora", "adapter")
+	return ggufV2BaseRole(f, "lora", "adapter")
 }
 
 // ggufV2DraftFile reports whether a GGUF artifact is a speculative-decoding
-// draft model, recognized by a "draft" segment in its basename or path. Drafts
-// are separate artifacts, never quantization choices of the main model.
+// draft model, recognized by a "draft" segment in its basename. Drafts are
+// separate artifacts, never quantization choices of the main model.
 func ggufV2DraftFile(f FileInfo) bool {
-	return ggufV2PathRole(f, "draft")
+	return ggufV2BaseRole(f, "draft")
 }
 
 // ggufV2WeightExtension reports whether ext (without dot, lowercase) is a
