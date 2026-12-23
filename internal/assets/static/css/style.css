@@ -2264,6 +2264,11 @@ a {
   overflow: hidden;
 }
 
+/* UI-18 exception, maintainer-approved: the Cache Details dialog keeps its own
+   pinned, end-aligned action row in the modal body instead of the shared footer.
+   The bar sits outside the scroll owner next to the resize grip, so moving it
+   into the footer would change grip geometry and scroll ownership without a
+   user-visible placement gain. */
 .modal:has(.cache-detail-modal) .modal-footer {
   display: none;
 }
@@ -3615,12 +3620,14 @@ a {
   gap: 8px;
   flex-shrink: 0;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .page-actions-divider {
   width: 1px;
-  align-self: stretch;
-  min-height: 24px;
+  height: 24px;
+  align-self: center;
   background: var(--color-border);
 }
 
@@ -3816,6 +3823,10 @@ a {
   border-top: 1px solid var(--color-border);
 }
 
+.modal-footer:empty {
+  display: none;
+}
+
 /* Action rows rendered inside a dialog body are moved into the footer, so
    the footer owns their alignment and separation from the scrolling body. */
 .modal-footer .form-actions {
@@ -3935,9 +3946,13 @@ a {
 }
 
 @media (max-width: 600px) {
-  #page-settings .page-actions {
+  .page-actions {
     width: 100%;
     justify-content: flex-start;
+  }
+
+  .page-actions-divider {
+    display: none;
   }
 
   .settings-row {
