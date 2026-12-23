@@ -89,7 +89,7 @@ for (const selector of [
   '#modelsCommunityPanel', '#modelsDetailHeader',
   '#modelsDetailRepo', '#modelsDetailHFLink', '#modelsDetailBack',
   '#modelsDetailForward', '#readmeSection', '#readmePreview', '#modalTitle',
-  '#modalBody', '#modalBackdrop', '#modalClose', '#toastContainer', '#modelsSpinner',
+  '#modalBody', '#modalFooter', '#modalBackdrop', '#modalClose', '#toastContainer', '#modelsSpinner',
   '#modelsResultList', '#modelsSearchClear', '#modelsSortSelect',
   '#modelsTypeSelect', '#modelsGguf', '#modelsDatasets', '#scrollArrowUp',
   '#scrollArrowDown', '#storageModeBadge'
@@ -125,6 +125,39 @@ Object.defineProperty(analyzeResultNode, 'innerHTML', {
     communityPanelNode.innerHTML = '';
   }
 });
+
+// The real dialog (index.html) owns its content in #modalBody and its action
+// row in #modalFooter: setModalBody relocates every .form-actions block into
+// the footer so it stays fixed while the body scrolls. Model that pair, or the
+// transfer silently does nothing and the harness proves only the body string.
+const modalBodyNode = nodes.get('#modalBody');
+const modalFooterNode = nodes.get('#modalFooter');
+let modalBodyHtml = '';
+const formActionsRe = /<div class="form-actions">[\s\S]*?<\/div>/g;
+
+Object.defineProperty(modalBodyNode, 'innerHTML', {
+  get() { return modalBodyHtml; },
+  set(value) { modalBodyHtml = String(value); }
+});
+// The picker's action row is a flat block, so the non-greedy match is exact.
+modalBodyNode.querySelectorAll = selector => {
+  if (selector !== '.form-actions') return [];
+  return Array.from(modalBodyHtml.matchAll(formActionsRe), match => {
+    const raw = match[0];
+    return {
+      innerHTML: raw,
+      closest() { return null; },
+      querySelectorAll() { return []; },
+      detach() { modalBodyHtml = modalBodyHtml.replace(raw, ''); }
+    };
+  });
+};
+modalFooterNode.appendChild = function appendChild(child) {
+  child?.detach?.();
+  const html = child && (child.innerHTML || child.textContent || '');
+  if (html) this.innerHTML = String(this.innerHTML || '') + html;
+  return child;
+};
 
 function makeCreatedNode() {
   const node = makeNode();
@@ -283,7 +316,8 @@ const hook = `
     getModal: () => ({
       active: $('#modalBackdrop')?.classList.contains('active') || false,
       title: $('#modalTitle')?.textContent || '',
-      body: $('#modalBody')?.innerHTML || ''
+      body: $('#modalBody')?.innerHTML || '',
+      footer: $('#modalFooter')?.innerHTML || ''
     }),
     getDetailHeader: () => ({
       repo: $('#modelsDetailRepo')?.textContent || '',
@@ -339,6 +373,7 @@ function resetTest() {
   nodes.get('#modelsDetailForward').disabled = true;
   nodes.get('#modalBackdrop').classList.remove('active');
   nodes.get('#modalBody').innerHTML = '';
+  nodes.get('#modalFooter').innerHTML = '';
   nodes.get('#modalTitle').textContent = '';
 }
 
@@ -456,6 +491,43 @@ function extractLinks(html) {
     });
   }
   return links;
+}
+
+// extractButtons reads the rendered attributes of each <button>, including
+// bare boolean attributes such as disabled, so state assertions come from the
+// markup the app actually emitted.
+function extractButtons(html) {
+  const buttons = [];
+  const buttonRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+  let button;
+  while ((button = buttonRe.exec(html))) {
+    const attrs = {};
+    const attrRe = /([a-zA-Z0-9:-]+)(?:="([^"]*)")?/g;
+    let attr;
+    while ((attr = attrRe.exec(button[1]))) {
+      attrs[attr[1].toLowerCase()] = attr[2] === undefined ? '' : decodeEntities(attr[2]);
+    }
+    buttons.push({
+      attrs,
+      text: String(button[2]).replace(/<[^>]*>/g, '').trim()
+    });
+  }
+  return buttons;
+}
+
+function defaultActionButton(html) {
+  return extractButtons(html).find(button => button.text === 'Use default (main)');
+}
+
+// assertFocusableButton mirrors the dialog's focusable filter for the rendered
+// markup: a native button with no disabled/hidden state and no negative
+// tabindex keeps its tab stop.
+function assertFocusableButton(button, label) {
+  ok(button, `${label}: the default action is a rendered button`);
+  ok(!Object.prototype.hasOwnProperty.call(button.attrs, 'disabled'), `${label}: the default action is enabled`);
+  ok(!Object.prototype.hasOwnProperty.call(button.attrs, 'hidden'), `${label}: the default action is not hidden`);
+  const tabindex = button.attrs.tabindex;
+  ok(tabindex === undefined || Number(tabindex) >= 0, `${label}: the default action keeps a tab stop`);
 }
 
 // internalLinkTuples reduces server-rendered HTML to the repository identity
@@ -991,6 +1063,28 @@ async function testRevisionPickerDefaultAction() {
   ok(!/Use default \(main\)/.test(ui.getModal().body), 'a listed main branch suppresses the default action');
   ok(!/form-actions/.test(ui.getModal().body), 'the suppressed default action leaves no empty action row');
   match(ui.getModal().body, /ref-badge">default</, 'the listed main branch carries the default badge instead');
+  eq(ui.getModal().footer, '', 'a listed main branch leaves the dialog footer empty');
+  ok(!/form-actions/.test(ui.getModal().footer), 'a listed main branch adds no action row to the footer');
+  ok(!defaultActionButton(ui.getModal().footer), 'no default action is reachable from the footer');
+
+  // Without a main branch the fallback action is the only default. The action
+  // row is authored in the body, but setModalBody owns the dialog: it must
+  // relocate the row into #modalFooter so the control stays fixed while the
+  // body scrolls and remains reachable there.
+  resetTest();
+  analyzeImpl = (rawPath) => {
+    const data = defaultAnalyze(rawPath);
+    data.refs = [{ name: 'dev', type: 'branch' }, { name: 'release', type: 'branch' }];
+    return data;
+  };
+  await ui.openRepositoryInDetails('owner/no-main', 'model', null, 'push');
+  eq(ui.getModal().active, true, 'multiple non-main branches open the revision picker');
+  ok(!/form-actions/.test(ui.getModal().body), 'the action row is transferred out of the dialog body');
+  ok(!/Use default \(main\)/.test(ui.getModal().body), 'the default action is not left in the dialog body');
+  match(ui.getModal().footer, /form-actions[\s\S]*Use default \(main\)/, 'no main branch keeps the default action in the dialog footer');
+  eq(extractButtons(ui.getModal().footer).length, 1, 'the footer holds exactly the default action');
+  assertFocusableButton(defaultActionButton(ui.getModal().footer), 'no main branch');
+  match(ui.getModal().body, /data-revision="dev"/, 'the picker still lists the branches in the body');
 
   // Only branch refs count as the default branch: a tag named main does not
   // suppress the fallback action.
@@ -1002,7 +1096,10 @@ async function testRevisionPickerDefaultAction() {
   };
   await ui.openRepositoryInDetails('owner/tag-only-main', 'model', null, 'push');
   eq(ui.getModal().active, true, 'multiple refs open the revision picker');
-  match(ui.getModal().body, /form-actions[\s\S]*Use default \(main\)/, 'a tag named main keeps the default action');
+  match(ui.getModal().footer, /form-actions[\s\S]*Use default \(main\)/, 'a tag named main keeps the default action in the footer');
+  assertFocusableButton(defaultActionButton(ui.getModal().footer), 'tag named main');
+  ok(!/form-actions/.test(ui.getModal().body), 'a tag named main leaves no action row in the dialog body');
+  ok(!/Use default \(main\)/.test(ui.getModal().body), 'a tag named main keeps the default action out of the dialog body');
   ok(!/ref-badge">default</.test(ui.getModal().body), 'a tag named main is not badged as the default branch');
 }
 
