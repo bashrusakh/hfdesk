@@ -1196,11 +1196,12 @@ func humanSize(b int64) string {
 }
 
 // hfModelInfo holds the fields from GET /api/models/{repo} that we need for
-// upstream-mmproj discovery and model-chain building.
+// upstream-mmproj discovery, model-chain building, and Hub task resolution.
 type hfModelInfo struct {
-	ID       string                 `json:"id"`
-	Tags     []string               `json:"tags"`
-	CardData map[string]interface{} `json:"cardData"`
+	ID          string                 `json:"id"`
+	PipelineTag string                 `json:"pipeline_tag"`
+	Tags        []string               `json:"tags"`
+	CardData    map[string]interface{} `json:"cardData"`
 }
 
 // fetchModelInfo calls GET /api/models/{repo} and returns the relevant fields.
@@ -1268,6 +1269,43 @@ func baseModelsFrom(cardData map[string]interface{}) []string {
 	return nil
 }
 
+// hubTaskTags is the set of task tags published as GGUFInfo.HubTask when a
+// repository declares no pipeline_tag. It mirrors the tags recognized by
+// pipelineRouteKey in internal/assets/static/js/app.js:180-186 (the audio set
+// is declared just above it); keep the two in sync. A tag is never normalized
+// to another task: the UI maps each of these to its own route.
+var hubTaskTags = map[string]struct{}{
+	"feature-extraction":           {},
+	"sentence-similarity":          {},
+	"text-to-image":                {},
+	"automatic-speech-recognition": {},
+	"audio-classification":         {},
+	"text-to-speech":               {},
+	"text-to-audio":                {},
+	"audio-to-audio":               {},
+	"voice-activity-detection":     {},
+}
+
+// resolveHubTask returns the Hub task used for download routing: the declared
+// pipeline_tag as-is when non-empty, otherwise the first recognized task tag,
+// lowercased. Tag comparison is case-insensitive. Empty when neither carries a
+// task.
+func resolveHubTask(modelInfo *hfModelInfo) string {
+	if modelInfo == nil {
+		return ""
+	}
+	if tag := strings.TrimSpace(modelInfo.PipelineTag); tag != "" {
+		return tag
+	}
+	for _, tag := range modelInfo.Tags {
+		normalized := strings.ToLower(strings.TrimSpace(tag))
+		if _, ok := hubTaskTags[normalized]; ok {
+			return normalized
+		}
+	}
+	return ""
+}
+
 // relationFromTags extracts the relationship type of a repo to its base model
 // from its HF tags (e.g. "base_model:finetune:..." → "finetune").
 func relationFromTags(tags []string) string {
@@ -1314,6 +1352,11 @@ func (a *Analyzer) buildModelChain(ctx context.Context, info *RepoInfo) {
 	if err != nil {
 		return
 	}
+
+	// Publish the Hub task before the lineage early return: it is routing
+	// metadata and does not depend on a declared base_model. The fetch error
+	// above leaves it empty (non-fatal), as before.
+	info.GGUF.HubTask = resolveHubTask(modelInfo)
 
 	baseModels := baseModelsFrom(modelInfo.CardData)
 	if len(baseModels) == 0 {

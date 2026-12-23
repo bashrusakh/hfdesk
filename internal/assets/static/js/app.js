@@ -198,7 +198,11 @@
     if (analysis.type === 'audio') return 'audio';
     if (analysis.type === 'diffusers') return 'diffusion';
 
-    const pipelineKey = pipelineRouteKey(searchPipelineTag(analysis));
+    // The analyzed Hub task is authoritative once available; the remembered
+    // search tag is only the pre-analysis hint for repositories opened from
+    // search. pipelineRouteKey stays the single tag-to-route mapping owner.
+    const hubTask = analysis.gguf?.hub_task;
+    const pipelineKey = pipelineRouteKey(hubTask || searchPipelineTag(analysis));
     if (pipelineKey) return pipelineKey;
 
     switch (analysis.type) {
