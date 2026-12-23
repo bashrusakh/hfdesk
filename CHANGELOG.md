@@ -5,6 +5,12 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.3-beta.6] - 2026-12-24
+
+Beta build of the upcoming `v1.3.3`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.3.3-beta.6.md](docs/releases/1.3.3-beta.6.md).
+
 ### Added
 
 - Opt-in Analyzer 2 GGUF analysis (`?analyzer=2`): an unrecognized quantization token keeps a structured label instead of an `Unknown` row, duplicate mirror copies collapse into one row, LoRA/adapter/draft GGUFs appear as variants and weight-like non-GGUF files as format rows. The Model Details header gains an Analyzer 1/Analyzer 2 switch.
