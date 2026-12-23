@@ -6211,10 +6211,12 @@ span.quant-dl-btn-unverified {
   cursor: pointer;
 }
 
+/* The caret takes the same 26px slot as the status chip of a file row, so
+   directory and file rows keep one column structure and their names align. */
 .file-tree-caret {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -6251,11 +6253,14 @@ span.quant-dl-btn-unverified {
   white-space: nowrap;
 }
 
-/* Size is the row's stable value column: flush with the trailing edge for
-   directories and files alike, so it does not move between rows. */
+/* Files-tab rows share one column structure, left to right: a fixed size
+   column, the 26px status/caret slot, the checkbox, then the name. The size
+   column fits the longest realistic value ("1023.9 MB") and is right-aligned,
+   so every row's name starts at the same x. */
 .file-tree-row .quant-size {
-  margin-left: auto;
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  width: 9ch;
+  text-align: right;
 }
 
 .file-tree-lfs {
@@ -6269,10 +6274,11 @@ span.quant-dl-btn-unverified {
   padding: 1px 6px;
 }
 
-/* The status/update chip stays beside the file it describes; the size column
-   owns the trailing edge instead of the chip floating there. */
+/* The status/update chip keeps a fixed 26px slot: a file without one still
+   aligns with its neighbours, and the slot never moves between rows. */
 .file-tree-status {
-  flex-shrink: 0;
+  flex: 0 0 26px;
+  width: 26px;
   display: flex;
   align-items: center;
 }

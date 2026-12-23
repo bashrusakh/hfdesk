@@ -3000,21 +3000,23 @@ async function loadRepositoryDetails(entry) {
           // expansion is restored when the query is cleared.
           const open = expanded(child);
           const label = `${child.name}/`;
+          // One column structure for directory and file rows: size, the
+          // status slot (the caret here), the checkbox, then the name.
           html += `<div class="quant-row file-tree-row file-tree-dir" data-path="${escapeHtmlAttribute(child.path)}" style="padding-left:${indent}px">
-              <input type="checkbox" class="file-tree-check" data-dir="${escapeHtmlAttribute(child.path)}"${dirState === 'on' ? ' checked' : ''} aria-label="${escapeHtmlAttribute('Select all files under ' + child.path + '/')}">
+              <span class="quant-size">${formatBytes(child.size)}</span>
               <button type="button" class="file-tree-caret" data-toggle="${escapeHtmlAttribute(child.path)}" aria-expanded="${open ? 'true' : 'false'}" aria-label="${escapeHtmlAttribute((open ? 'Collapse ' : 'Expand ') + label)}">${open ? '▾' : '▸'}</button>
+              <input type="checkbox" class="file-tree-check" data-dir="${escapeHtmlAttribute(child.path)}"${dirState === 'on' ? ' checked' : ''} aria-label="${escapeHtmlAttribute('Select all files under ' + child.path + '/')}">
               <span class="file-tree-name file-tree-name-dir">${escapeHtml(label)}</span>
               <span class="file-tree-meta">${child.fileCount} file${child.fileCount === 1 ? '' : 's'}</span>
-              <span class="quant-size">${formatBytes(child.size)}</span>
             </div><div class="file-tree-children" data-children="${escapeHtmlAttribute(child.path)}"${open ? '' : ' hidden'}>${open ? renderNode(child, depth + 1) : ''}</div>`;
         } else {
           const st = states.get(child.path) || { cached: false, active: '' };
           html += `<div class="quant-row file-tree-row file-tree-file" data-path="${escapeHtmlAttribute(child.path)}" style="padding-left:${indent}px">
+              <span class="quant-size">${formatBytes(child.size)}</span>
+              <span class="file-tree-status" data-status="${escapeHtmlAttribute(child.path)}">${fileTreeChipHtml(st)}</span>
               <input type="checkbox" class="file-tree-check" data-file="${escapeHtmlAttribute(child.path)}"${fileTreeState.selected.has(child.path) ? ' checked' : ''} aria-label="${escapeHtmlAttribute('Select ' + child.path)}">
               <span class="file-tree-name">${escapeHtml(child.name)}</span>
               ${child.isLfs ? '<span class="file-tree-lfs" title="Stored with Large File Storage">LFS</span>' : ''}
-              <span class="file-tree-status" data-status="${escapeHtmlAttribute(child.path)}">${fileTreeChipHtml(st)}</span>
-              <span class="quant-size">${formatBytes(child.size)}</span>
             </div>`;
         }
       });
