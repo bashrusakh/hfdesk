@@ -5,6 +5,12 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.3-beta.4] - 2026-12-23
+
+Beta build of the upcoming `v1.3.3`; the artifacts are pre-release builds for testing and are not marked as the latest stable release.
+
+Long-form notes: [docs/releases/1.3.3-beta.4.md](docs/releases/1.3.3-beta.4.md).
+
 ### Added
 
 - Opt-in Analyzer 2 GGUF analysis (`?analyzer=2`): an unrecognized quantization token keeps a structured label instead of an `Unknown` row, duplicate mirror copies collapse into one row, LoRA/adapter/draft GGUFs appear as variants and weight-like non-GGUF files as format rows. The Model Details header gains an Analyzer 1/Analyzer 2 switch.
@@ -23,6 +29,7 @@ User-visible changes, newest first. Long-form notes live in
 - Deleting the last GGUF of a model through per-file/selected deletion now also removes the empty directories of the removed entries up to the friendly-view model folder or the local model folder under its configured root. An emptied friendly-view folder whose only remaining content is HFDesk's own `hfd.yaml` is removed with the manifest, so repair/rebuild for that model no longer has it; the HF cache layout (repository, `snapshots/`, `blobs/`, `refs/`, ref files, commit directories) is never pruned, and only real, empty directories are removed; retained content, symlinks and configured local roots survive (#274).
 - Repository Details falls back to the Hub file size for a legacy local copy without a recorded digest: a matching size shows it as downloaded, a different size keeps the Update marker, and an incomparable size stays version unknown (#295).
 - The download control in Repository Details now names its state instead of relying on color alone: an available update shows an amber ↻ **Update** control and a local copy with an unknown version shows a neutral dashed ? **Unverified** control, while a fresh download keeps its download icon. The file tree's update and version-unknown chips use the same amber and neutral treatments (#299).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
