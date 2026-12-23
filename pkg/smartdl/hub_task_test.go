@@ -30,9 +30,9 @@ func TestGGUFHubTaskResolution(t *testing.T) {
 		wantChain int
 	}{
 		{
-			name:      "pipeline_tag wins over tags",
-			modelInfo: map[string]any{"id": "owner/model", "pipeline_tag": "feature-extraction", "tags": []string{"text-generation"}},
-			wantTask:  "feature-extraction",
+			name:      "pipeline_tag wins over a recognized tag",
+			modelInfo: map[string]any{"id": "owner/model", "pipeline_tag": "text-to-speech", "tags": []string{"feature-extraction"}},
+			wantTask:  "text-to-speech",
 		},
 		{
 			name:      "tag fallback is case-insensitive",
@@ -40,9 +40,19 @@ func TestGGUFHubTaskResolution(t *testing.T) {
 			wantTask:  "feature-extraction",
 		},
 		{
-			name:      "sentence-similarity normalizes to feature-extraction",
+			name:      "sentence-similarity stays its own task",
 			modelInfo: map[string]any{"id": "owner/model", "tags": []string{"sentence-similarity"}},
-			wantTask:  "feature-extraction",
+			wantTask:  "sentence-similarity",
+		},
+		{
+			name:      "audio tag fallback is published lowercased",
+			modelInfo: map[string]any{"id": "owner/model", "tags": []string{"gguf", "Text-To-Speech"}},
+			wantTask:  "text-to-speech",
+		},
+		{
+			name:      "diffusion tag fallback",
+			modelInfo: map[string]any{"id": "owner/model", "tags": []string{"text-to-image"}},
+			wantTask:  "text-to-image",
 		},
 		{
 			name:      "unrecognized tags leave it empty",

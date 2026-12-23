@@ -607,6 +607,14 @@ async function run(entry, type, { dataset = false, manual = '', low = false, cho
     'the weight-format default still applies without a Hub task');
   assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-audio', type: 'gguf', gguf: {hub_task: 'text-to-speech'}}), 'audio',
     'the analyzed Hub task still maps through pipelineRouteKey');
+  // A present but unmapped analyzed Hub task is authoritative: it suppresses
+  // the remembered search hint instead of falling back to it, so routing stays
+  // deterministic once analysis has spoken.
+  ui.renderModelsResultList([{id: 'fixture/gguf-unmapped', pipelineTag: 'feature-extraction'}], '', false);
+  assert.equal(ui.searchPipelineTags.get('fixture/gguf-unmapped'), 'feature-extraction',
+    'the remembered hint must exist for the suppression case to discriminate');
+  assert.equal(ui.routeKeyForAnalysis({repo: 'fixture/gguf-unmapped', type: 'gguf', gguf: {hub_task: 'text-generation'}}), 'llm/gguf',
+    'an unmapped analyzed Hub task must suppress the remembered hint');
   for (const type of ['gguf', 'gptq', 'awq']) {
     for (const [repo, want] of [
       ['fixture/asr', 'audio'], ['fixture/tts', 'audio'],

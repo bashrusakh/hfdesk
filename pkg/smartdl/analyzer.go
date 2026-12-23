@@ -1269,18 +1269,27 @@ func baseModelsFrom(cardData map[string]interface{}) []string {
 	return nil
 }
 
-// hubTaskTagAliases maps task tags to the Hub task published as
-// GGUFInfo.HubTask when a repository declares no pipeline_tag. Keep this small
-// and explicit: only tags that change download routing are listed, mirroring
-// the embedding mapping of the UI's pipelineRouteKey.
-var hubTaskTagAliases = map[string]string{
-	"feature-extraction":  "feature-extraction",
-	"sentence-similarity": "feature-extraction",
+// hubTaskTags is the set of task tags published as GGUFInfo.HubTask when a
+// repository declares no pipeline_tag. It mirrors the tags recognized by
+// pipelineRouteKey in internal/assets/static/js/app.js:180-186 (the audio set
+// is declared just above it); keep the two in sync. A tag is never normalized
+// to another task: the UI maps each of these to its own route.
+var hubTaskTags = map[string]struct{}{
+	"feature-extraction":           {},
+	"sentence-similarity":          {},
+	"text-to-image":                {},
+	"automatic-speech-recognition": {},
+	"audio-classification":         {},
+	"text-to-speech":               {},
+	"text-to-audio":                {},
+	"audio-to-audio":               {},
+	"voice-activity-detection":     {},
 }
 
 // resolveHubTask returns the Hub task used for download routing: the declared
-// pipeline_tag when non-empty, otherwise the first recognized task tag.
-// Tag comparison is case-insensitive. Empty when neither carries a task.
+// pipeline_tag as-is when non-empty, otherwise the first recognized task tag,
+// lowercased. Tag comparison is case-insensitive. Empty when neither carries a
+// task.
 func resolveHubTask(modelInfo *hfModelInfo) string {
 	if modelInfo == nil {
 		return ""
@@ -1289,8 +1298,9 @@ func resolveHubTask(modelInfo *hfModelInfo) string {
 		return tag
 	}
 	for _, tag := range modelInfo.Tags {
-		if task, ok := hubTaskTagAliases[strings.ToLower(strings.TrimSpace(tag))]; ok {
-			return task
+		normalized := strings.ToLower(strings.TrimSpace(tag))
+		if _, ok := hubTaskTags[normalized]; ok {
+			return normalized
 		}
 	}
 	return ""
