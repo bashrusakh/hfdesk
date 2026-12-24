@@ -49,6 +49,7 @@ function makeNode(extra = {}) {
     innerHTML: '',
     hidden: false,
     disabled: false,
+    checked: false,
     style: {},
     dataset: {},
     classList: makeClassList(),
@@ -88,7 +89,8 @@ for (const selector of [
   '#analyzeInput', '#analyzeBtn', '#analyzeResult', '#modelsOverviewPanel',
   '#modelsCommunityPanel', '#modelsDetailHeader',
   '#modelsDetailRepo', '#modelsDetailHFLink', '#modelsDetailBack',
-  '#modelsDetailForward', '#readmeSection', '#readmePreview', '#modalTitle',
+  '#modelsDetailForward', '#modelsAnalyzerExtrasLabel', '#modelsAnalyzerExtras',
+  '#readmeSection', '#readmePreview', '#modalTitle',
   '#modalBody', '#modalFooter', '#modalBackdrop', '#modalClose', '#toastContainer', '#modelsSpinner',
   '#modelsResultList', '#modelsSearchClear', '#modelsSortSelect',
   '#modelsTypeSelect', '#modelsGguf', '#modelsDatasets', '#scrollArrowUp',
@@ -369,6 +371,9 @@ function resetTest() {
   nodes.get('#modelsDetailRepo').textContent = '';
   nodes.get('#modelsDetailHFLink').href = '';
   nodes.get('#modelsDetailHFLink').hidden = false;
+  nodes.get('#modelsAnalyzerExtrasLabel').hidden = true;
+  nodes.get('#modelsAnalyzerExtras').disabled = true;
+  nodes.get('#modelsAnalyzerExtras').checked = false;
   nodes.get('#modelsDetailBack').disabled = true;
   nodes.get('#modelsDetailForward').disabled = true;
   nodes.get('#modalBackdrop').classList.remove('active');
@@ -441,6 +446,20 @@ function assertAnalyzerSwitchState(checked, label) {
     eq(btn.classList.contains('is-active'), value === checked, `${label}: Analyzer ${value} active class`);
     eq(btn.getAttribute('tabindex'), value === checked ? '0' : '-1', `${label}: Analyzer ${value} roving tabindex`);
   }
+}
+function analyzerExtrasInput() { return nodes.get('#modelsAnalyzerExtras'); }
+function analyzerExtrasLabel() { return nodes.get('#modelsAnalyzerExtrasLabel'); }
+function assertAnalyzerExtrasState(visible, enabled, checked, label) {
+  eq(analyzerExtrasLabel().hidden, !visible, `${label}: extras visibility`);
+  eq(analyzerExtrasInput().disabled, !enabled, `${label}: extras enabled state`);
+  eq(analyzerExtrasInput().checked, checked, `${label}: extras checked state`);
+}
+function clickAnalyzerExtras(checked) {
+  const input = analyzerExtrasInput();
+  input.checked = checked;
+  const handlers = input.handlers?.change || [];
+  ok(handlers.length > 0, 'Analyzer extras must have a change handler');
+  return handlers.at(-1)();
 }
 
 function fakeAnchor(attrs) {
@@ -1809,13 +1828,17 @@ async function testNavigationPreservesCommunityPanel() {
 
 async function testAnalyzerSwitch() {
   // Runs before any other test, so this is the genuine load-time default:
-  // Analyzer 1 checked and owning the group's tab stop.
+  // Analyzer 1 checked and owning the group's tab stop; extras hidden,
+  // disabled, and unchecked.
   assertAnalyzerSwitchState('1', 'initial load');
+  assertAnalyzerExtrasState(false, false, false, 'initial load');
 
   resetTest();
   await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
   eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Analyzer 1 request carries no analyzer parameter');
   ok(!/[?&]analyzer=/.test(lastAnalyzePath()), 'Analyzer 1 never sends an analyzer parameter');
+  ok(!/[?&]artifacts=/.test(lastAnalyzePath()), 'Analyzer 1 never sends an artifacts parameter');
+  assertAnalyzerExtrasState(false, false, false, 'Analyzer 1 with repository');
 
   // Selecting Analyzer 2 re-runs the same repo/revision with analyzer=2 and
   // refines the current stop instead of adding a duplicate history entry.
@@ -1823,23 +1846,84 @@ async function testAnalyzerSwitch() {
   clickAnalyzer('2');
   await flush();
   eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'Analyzer 2 re-runs the current analysis with analyzer=2');
+  ok(!/[?&]artifacts=/.test(lastAnalyzePath()), 'Analyzer 2 starts without the extras opt-in');
   deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'Analyzer 2 refines the current stop without duplicating history');
   eq(ui.historyIndex(), 0, 'Analyzer 2 keeps the single stop current');
   assertAnalyzerSwitchState('2', 'after selecting Analyzer 2');
+  assertAnalyzerExtrasState(true, true, false, 'after selecting Analyzer 2');
 
   // Re-selecting the active option must not launch another request.
   calls = [];
   clickAnalyzer('2');
   await flush();
   eq(analyzePaths().length, 0, 're-selecting the active Analyzer 2 issues no new request');
+  assertAnalyzerExtrasState(true, true, false, 'after re-selecting Analyzer 2');
+
+  // Checking the opt-in re-runs with artifacts=variant,format and replaces
+  // the current stop rather than adding history.
+  calls = [];
+  clickAnalyzerExtras(true);
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2&artifacts=variant,format', 'checked extras opts into variant and format rows');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'extras re-run refines the current stop');
+  eq(ui.historyIndex(), 0, 'extras re-run keeps the single stop current');
+  assertAnalyzerExtrasState(true, true, true, 'after checking extras');
+
+  // Re-applying the active checkbox issues no duplicate request.
+  calls = [];
+  clickAnalyzerExtras(true);
+  await flush();
+  eq(analyzePaths().length, 0, 're-applying the checked extras option issues no new request');
+
+  // Unchecking drops artifacts again while keeping Analyzer 2.
+  calls = [];
+  clickAnalyzerExtras(false);
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'unchecking extras drops the artifacts parameter');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'unchecking extras keeps one history stop');
+  assertAnalyzerExtrasState(true, true, false, 'after unchecking extras');
+
+  calls = [];
+  clickAnalyzerExtras(false);
+  await flush();
+  eq(analyzePaths().length, 0, 're-applying the unchecked extras option issues no new request');
+
+  // Switch to Analyzer 1 with extras checked: no analyzer/artifacts params,
+  // and the control stays hidden/disabled while retaining its in-page choice.
+  calls = [];
+  clickAnalyzerExtras(true);
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2&artifacts=variant,format', 're-checking extras restores artifacts');
+  calls = [];
+  clickAnalyzer('1');
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Analyzer 1 drops analyzer and artifacts even when extras is checked');
+  ok(!/[?&](analyzer|artifacts)=/.test(lastAnalyzePath()), 'Analyzer 1 sends neither analyzer nor artifacts');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'switching analyzers keeps one history stop');
+  assertAnalyzerSwitchState('1', 'switching back to Analyzer 1');
+  assertAnalyzerExtrasState(false, false, true, 'Analyzer 1 hides and disables extras');
+
+  // Returning to Analyzer 2 restores the in-page opt-in; unchecking leaves the
+  // switch in the state expected by the switch-back assertions below.
+  calls = [];
+  clickAnalyzer('2');
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2&artifacts=variant,format', 'returning to Analyzer 2 keeps the opt-in');
+  assertAnalyzerExtrasState(true, true, true, 'returning to Analyzer 2');
+  calls = [];
+  clickAnalyzerExtras(false);
+  await flush();
+  eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'unchecking extras before switching keeps Analyzer 2 only');
+  assertAnalyzerExtrasState(true, true, false, 'extras cleared before switch');
 
   // Switching back to Analyzer 1 drops the parameter again.
   calls = [];
   clickAnalyzer('1');
   await flush();
   eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Analyzer 1 drops the analyzer parameter');
-  ok(!/[?&]analyzer=/.test(lastAnalyzePath()), 'switching back never sends an analyzer parameter');
+  ok(!/[?&](analyzer|artifacts)=/.test(lastAnalyzePath()), 'switching back never sends analyzer or artifacts parameters');
   deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'switching back keeps one history stop');
+  assertAnalyzerExtrasState(false, false, false, 'after switching back to Analyzer 1');
 
   // Radio-group keyboard behavior: ArrowRight moves focus and selects.
   lastFocusedAnalyzer = null;
@@ -1848,6 +1932,7 @@ async function testAnalyzerSwitch() {
   await flush();
   eq(lastFocusedAnalyzer, '2', 'ArrowRight moves focus to Analyzer 2');
   assertAnalyzerSwitchState('2', 'after ArrowRight');
+  assertAnalyzerExtrasState(true, true, false, 'after ArrowRight');
   eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'ArrowRight selects Analyzer 2 and re-runs the analysis');
 
   // Home and End reach the ends of the group.
@@ -1857,6 +1942,7 @@ async function testAnalyzerSwitch() {
   await flush();
   eq(lastFocusedAnalyzer, '1', 'Home focuses the first option');
   assertAnalyzerSwitchState('1', 'after Home');
+  assertAnalyzerExtrasState(false, false, false, 'after Home');
   eq(lastAnalyzePath(), '/api/analyze/owner/model?type=model&revision=main', 'Home selects Analyzer 1 and drops the parameter');
 
   lastFocusedAnalyzer = null;
@@ -1865,12 +1951,14 @@ async function testAnalyzerSwitch() {
   await flush();
   eq(lastFocusedAnalyzer, '2', 'End focuses the last option');
   assertAnalyzerSwitchState('2', 'after End');
+  assertAnalyzerExtrasState(true, true, false, 'after End');
 
   // Leave the shared switch at its default so later exact-URL assertions are
   // unaffected.
   clickAnalyzer('1');
   await flush();
   assertAnalyzerSwitchState('1', 'restored default');
+  assertAnalyzerExtrasState(false, false, false, 'restored default');
 }
 
 (async () => {

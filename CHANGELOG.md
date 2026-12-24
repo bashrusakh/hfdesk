@@ -10,6 +10,7 @@ User-visible changes, newest first. Long-form notes live in
 - Opt-in Analyzer 2 GGUF analysis (`?analyzer=2`): an unrecognized quantization token keeps a structured label instead of an `Unknown` row and duplicate mirror copies collapse into one row. The Model Details header gains an Analyzer 1/Analyzer 2 switch.
 - Analyzer 2 extra rows are opt-in through `artifacts` (`variant` for LoRA/adapter and draft GGUFs, `format` for weight-like non-GGUF files, or `variant,format`/`format,variant` for both); plain `analyzer=2` adds neither, invalid values return `400 Invalid artifacts`, and valid values are ignored by Analyzer 1, dataset analysis, and non-GGUF repositories.
 - Collapsed Analyzer 2 mirror copies expose every other complete candidate file set as sorted path slices in `alternate_files` on quantizations and selectable items, while `files` keeps the canonical representative set.
+- Models: the detail header offers an unchecked **Adapters & formats** opt-in when Analyzer 2 is selected, and downloaded status recognizes complete cached mirror copies from `alternate_files` while downloads keep the canonical files (#316, #317).
 
 ### Changed
 
