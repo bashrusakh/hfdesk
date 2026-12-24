@@ -5,34 +5,26 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+Long-form notes for the 1.3.3-beta.8 pre-release: [docs/releases/1.3.3-beta.8.md](docs/releases/1.3.3-beta.8.md).
+
 ### Added
 
-- Opt-in Analyzer 2 GGUF analysis (`?analyzer=2`): an unrecognized quantization token keeps a structured label instead of an `Unknown` row and duplicate mirror copies collapse into one row. The Model Details header gains an Analyzer 1/Analyzer 2 switch.
-- Analyzer 2 extra rows are opt-in through `artifacts` (`variant` for LoRA/adapter and draft GGUFs, `format` for weight-like non-GGUF files, or `variant,format`/`format,variant` for both); plain `analyzer=2` adds neither, invalid values return `400 Invalid artifacts`, and valid values are ignored by Analyzer 1, dataset analysis, and non-GGUF repositories.
-- Collapsed Analyzer 2 mirror copies expose every other complete candidate file set as sorted path slices in `alternate_files` on quantizations and selectable items, while `files` keeps the canonical representative set.
-- Models: the detail header offers an unchecked **Adapters & formats** opt-in when Analyzer 2 is selected, and downloaded status recognizes complete cached mirror copies from `alternate_files` while downloads keep the canonical files (#316, #317).
+- Optional Analyzer 2 for GGUF models (`?analyzer=2` or the Model Details switch; Analyzer 1 is still the default and only explicit values `1`/`2` are accepted): structural quantization labels, SHA256 mirror collapsing with `alternate_files`, and optional **Adapters & formats** rows through `artifacts=variant,format`; Analyzer 1, datasets and non-GGUF repositories are unchanged (#316, #317).
+- Models recognizes any complete cached mirror copy from `alternate_files` as downloaded while downloads keep the canonical `files`.
 
 ### Changed
 
-- Page-header action groups in the web UI now share one order and size: the committing action comes first, Refresh comes last, and a group uses one button size. Header actions wrap instead of clipping at narrow widths, the Preview dialog no longer leaves an empty action band, the revision picker no longer repeats its default action, and icon-only mirror target actions have accessible names.
-- Action groups in the web UI stay beside their content on wide screens: the models detail header, community filter, files footer, job card actions and the cache, mirror and history page headers are start-aligned instead of pushed to the far edge.
-- Settings: the recommended quant RAM budget offers 32/64/128/256 GiB presets with a 16 GiB stepper and a GiB unit; an empty value still means no budget.
-- Settings: the max speed stepper buttons adjust by 20 Mbit/s, while typed precision is unchanged.
-- The web UI is more keyboard- and screen-reader-accessible: buttons follow their form type (dialog actions in the footer with the primary action first), dialogs contain and restore focus, navigation and toggle groups expose their state, clickable cache/model/target rows work with Enter and Space, form fields have programmatic names, the sidebar and model-list resize handles are keyboard separators, and Save and the mirror actions are single-flight (#304).
-- The download destination selector now preselects the configured route from the detected model type: a speech model opened from search prefills Audio instead of LLM, using the Hub `pipeline_tag` already reported by the search result (#275).
+- Web UI headers keep action groups beside their content, use one consistent order and size, and wrap instead of clipping; the accessibility pass names controls, keeps focus in dialogs, and makes keyboard/toggle/form interactions and sidebar resizes reliable (#304).
+- Settings: the RAM budget offers 32/64/128/256 GiB presets and a 16 GiB stepper; the max speed stepper moves 20 Mbit/s while typed precision is unchanged.
 
 ### Fixed
 
-- Analyzer 2 GGUF analysis (`?analyzer=2`) is hardened (#312): a label without a strong quantization-family anchor is no longer auto-recommended, version, context-length and bit-width tokens (`v2`, `8k`, `4bit`) stay model identity instead of extending a quant chain, quality and description come only from the longest known prefix of a single-family chain, custom-runtime detection reads the complete artifact stem or the directory segments contributing to an accepted directory-derived chain or identity (`PQ2_0` in `model-PQ2_0-FAST-Q4_K_M.gguf` and `variants/PQ2_0-Q4_K_M/shard-00001-of-00002.gguf`, `PTQ1_0_FAST` in `variants/PTQ1_0_FAST/shard-00001-of-00002.gguf`), mirror copies collapse only with matching SHA256 digests, and a `draft/` or `lora/` directory no longer reclassifies ordinary quantizations.
-- The History Refresh button now works: it was bound to a dead inline handler.
-- For GGUF, GPTQ and AWQ models opened from search, Save to now prefers the configured Audio, Embedding or Diffusion folder when the Hub task identifies one (#275).
-- GGUF download routing now recognizes audio and text-to-image Hub task tags, not only embedding ones, when a repository declares no `pipeline_tag`, so those models prefill their matching Audio or Diffusion folder (#275).
-- Repository Details refreshes the file list after deleting a GGUF group and closes when the model is gone. Other copies remain available for explicit selection (#274).
-- The Repository Details notice after deleting a GGUF group is a compact summary: a heading naming the artifact and outcome, one line of honest entry counts with the location source or the exception that matters, and all reference detail (repository, location, group, removed and remaining paths, errors, link and shared-payload notes) in a closed native disclosure. The notice is cleared when the user switches locations, so it never describes a deletion above another location's groups (#281).
-- Download jobs acknowledged by the API are written to the jobs state file before they start, and an accepted resume/retry is persisted before it can run. A server restart or reboot therefore restores them instead of losing them. The write is flushed before it is acknowledged (file and parent directory on Unix, a write-through move on Windows), so a process kill or orderly reboot cannot lose it. On Unix an abrupt power loss is covered once the parent directory has been synced; when that sync is unsupported or fails after the rename, the replacement stands and is acknowledged, but its survival of a power loss is unconfirmed (a failure is logged as a warning). Windows guarantees only that the move reached disk. A failed state write is reported to the caller (`500`) rather than starting an untracked transfer. An existing but unreadable state file is preserved instead of being replaced by an empty baseline (#273).
-- Deleting the last GGUF of a model through per-file/selected deletion now also removes the empty directories of the removed entries up to the friendly-view model folder or the local model folder under its configured root. An emptied friendly-view folder whose only remaining content is HFDesk's own `hfd.yaml` is removed with the manifest, so repair/rebuild for that model no longer has it; the HF cache layout (repository, `snapshots/`, `blobs/`, `refs/`, ref files, commit directories) is never pruned, and only real, empty directories are removed; retained content, symlinks and configured local roots survive (#274).
-- Repository Details falls back to the Hub file size for a legacy local copy without a recorded digest: a matching size shows it as downloaded, a different size keeps the Update marker, and an incomparable size stays version unknown (#295).
-- The download control in Repository Details now names its state instead of relying on color alone: an available update shows an amber ↻ **Update** control and a local copy with an unknown version shows a neutral dashed ? **Unverified** control, while a fresh download keeps its download icon. The file tree's update and version-unknown chips use the same amber and neutral treatments (#299).
+- Analyzer 2 GGUF analysis is hardened: unanchored labels are never auto-recommended, version/bit-width tokens stay model identity, quality inherits only from a chain's strongest prefix, custom-runtime detection survives directory-derived chains, copies without SHA256 stay separate, and `draft`/`lora` directory names no longer reclassify weights (#312).
+- Download routing from search now follows the Hub task: speech models and GGUF/GPTQ/AWQ models preselect Audio, Diffusion, or Embedding destinations, and audio/text-to-image task tags are recognized without a `pipeline_tag` (#275).
+- Download jobs acknowledged by the API and accepted resume/retry requests are persisted before they run, so restarts and reboots restore them (#273).
+- Repository Details refreshes after deleting a GGUF group and summarizes the result; deleting a model's last GGUF cleans empty folders up to its model folder, also removing HFDesk's owned `hfd.yaml` when it is the only remaining entry, without touching the HF cache layout (#274, #281).
+- Legacy local copies without a digest fall back to Hub file size for status; Update and Unverified states are labeled explicitly; History Refresh works again (#295, #299).
+
 ## [1.3.2] - 2026-12-14
 
 Long-form notes: [docs/releases/1.3.2.md](docs/releases/1.3.2.md).
