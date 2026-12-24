@@ -89,7 +89,8 @@ for (const selector of [
   '#analyzeInput', '#analyzeBtn', '#analyzeResult', '#modelsOverviewPanel',
   '#modelsCommunityPanel', '#modelsDetailHeader',
   '#modelsDetailRepo', '#modelsDetailHFLink', '#modelsDetailBack',
-  '#modelsDetailForward', '#modelsAnalyzerExtrasLabel', '#modelsAnalyzerExtras',
+  '#modelsDetailForward', '#modelsAnalyzerSwitch', '#modelsAnalyzerExtrasLabel', '#modelsAnalyzerExtras',
+  '#analysisLiveRegion',
   '#readmeSection', '#readmePreview', '#modalTitle',
   '#modalBody', '#modalFooter', '#modalBackdrop', '#modalClose', '#toastContainer', '#modelsSpinner',
   '#modelsResultList', '#modelsSearchClear', '#modelsSortSelect',
@@ -110,6 +111,44 @@ Object.defineProperty(detailHfLinkNode, 'href', {
   },
   set(value) { this.attributes.href = String(value); }
 });
+
+// #analyzeBtn starts with a 14px SVG icon. setButtonBusy replaces that icon
+// with the shared spinner in place and restores the saved markup when done.
+const analyzeBtnNode = nodes.get('#analyzeBtn');
+const analyzeBtnRestingHtml = '<svg viewBox="0 0 24 24" width="14" height="14"></svg>';
+let analyzeBtnHtml = analyzeBtnRestingHtml;
+const analyzeBtnIcon = () => ({
+  getBoundingClientRect() { return { width: 14, height: 14 }; },
+  get outerHTML() { return analyzeBtnHtml.match(/<svg\b[\s\S]*?<\/svg>/)?.[0] || ''; },
+  set outerHTML(value) {
+    analyzeBtnHtml = analyzeBtnHtml.replace(/<svg\b[\s\S]*?<\/svg>/, String(value));
+  }
+});
+Object.defineProperty(analyzeBtnNode, 'innerHTML', {
+  get() { return analyzeBtnHtml; },
+  set(value) { analyzeBtnHtml = String(value); }
+});
+analyzeBtnNode.querySelector = selector =>
+  selector === 'svg' && /<svg\b/.test(analyzeBtnHtml) ? analyzeBtnIcon() : null;
+
+// Persistent polite status region outside the replaceable analysis panels.
+// Track text assignments so tests can prove each state announces once.
+const analysisLiveRegionNode = nodes.get('#analysisLiveRegion');
+analysisLiveRegionNode.setAttribute('role', 'status');
+analysisLiveRegionNode.setAttribute('aria-live', 'polite');
+analysisLiveRegionNode.setAttribute('aria-atomic', 'true');
+analysisLiveRegionNode.classList.add('visually-hidden');
+let analysisLiveText = '';
+const analysisLiveWrites = [];
+Object.defineProperty(analysisLiveRegionNode, 'textContent', {
+  get() { return analysisLiveText; },
+  set(value) {
+    analysisLiveText = String(value);
+    if (analysisLiveText) analysisLiveWrites.push(analysisLiveText);
+  }
+});
+const analyzerSwitchGroupNode = nodes.get('#modelsAnalyzerSwitch');
+analyzerSwitchGroupNode.setAttribute('role', 'radiogroup');
 
 // #modelsOverviewPanel and #modelsCommunityPanel are real children of
 // #analyzeResult. Writing the shared container's innerHTML replaces both tab
@@ -192,6 +231,7 @@ const document = {
 
 let calls = [];
 let analyzeImpl = defaultAnalyze;
+let cacheImpl = () => notFoundResponse();
 let readmeImpl = () => ({ html: '<p>readme</p>' });
 let healthImpl = () => ({ status: 'ok', version: 'test', endpoint: fixture.endpoint });
 let settingsImpl = () => ({ endpoint: fixture.endpoint });
@@ -274,7 +314,7 @@ const context = {
     if (rawPath === '/api/settings') return okResponse(await settingsImpl());
     if (rawPath.startsWith('/api/analyze/')) return okResponse(await analyzeImpl(rawPath));
     if (rawPath.startsWith('/api/readme/')) return okResponse(await readmeImpl(rawPath));
-    if (rawPath.startsWith('/api/cache/')) return notFoundResponse();
+    if (rawPath.startsWith('/api/cache/')) return cacheImpl(rawPath);
     throw new Error('unexpected fetch: ' + rawPath);
   }
 };
@@ -304,6 +344,21 @@ const hook = `
     modelsSelectRow: window.modelsSelectRow,
     initModelsPage,
     initModal,
+    activateDetailTab,
+    handleWSMessage,
+    async flushLiveReconcile() {
+      if (liveStatusReconcileTimer !== null) {
+        clearTimeout(liveStatusReconcileTimer);
+        liveStatusReconcileTimer = null;
+      }
+      await runLiveAnalysisReconcile();
+    },
+    resetLiveReconcile() {
+      if (liveStatusReconcileTimer !== null) clearTimeout(liveStatusReconcileTimer);
+      liveStatusReconcileTimer = null;
+      liveStatusReconcilePending = false;
+      liveStatusReconcileNeedsCache = false;
+    },
     showModal,
     hideModal,
     reopenRevisionPicker: window.reopenRevisionPicker,
@@ -330,9 +385,16 @@ const hook = `
       analyzeRequestId++;
       readmeRequestId++;
       currentAnalysis = null;
+      renderedAnalysis = null;
+      stopQuietRefresh();
       currentSelectedRepo = null;
       currentSelectedIsDataset = false;
       currentSelectedBranch = 'main';
+      currentAnalyzer = '1';
+      currentAnalyzerExtras = false;
+      syncAnalyzerSwitch();
+      detailActiveTab = 'overview';
+      renderDetailTabs(false);
       hasShownRevisionPicker = false;
       revisionPickerNavigationMode = 'replace';
       revisionPickerCancelHandler = null;
@@ -352,8 +414,10 @@ ui.initModal();
 
 function resetTest() {
   ui.resetNavigation();
+  ui.resetLiveReconcile();
   calls = [];
   analyzeImpl = defaultAnalyze;
+  cacheImpl = () => notFoundResponse();
   readmeImpl = () => ({ html: '<p>readme</p>' });
   healthImpl = () => ({ status: 'ok', version: 'test', endpoint: fixture.endpoint });
   settingsImpl = () => ({ endpoint: fixture.endpoint });
@@ -380,6 +444,12 @@ function resetTest() {
   nodes.get('#modalBody').innerHTML = '';
   nodes.get('#modalFooter').innerHTML = '';
   nodes.get('#modalTitle').textContent = '';
+  analyzeBtnNode.innerHTML = analyzeBtnRestingHtml;
+  delete analyzeBtnNode.dataset.busyHtml;
+  analyzeBtnNode.removeAttribute('aria-busy');
+  nodes.get('#analyzeResult').removeAttribute('aria-busy');
+  analysisLiveRegionNode.textContent = '';
+  analysisLiveWrites.length = 0;
 }
 
 async function flush() {
@@ -439,20 +509,25 @@ function pressAnalyzerKey(value, key) {
   ok(handlers.length > 0, `Analyzer ${value} must have a keydown handler`);
   handlers.forEach(handler => handler({ key, currentTarget: btn, preventDefault() {} }));
 }
-function assertAnalyzerSwitchState(checked, label) {
+function assertAnalyzerSwitchState(checked, label, locked = false) {
   for (const value of ['1', '2']) {
     const btn = analyzerButton(value);
     eq(btn.getAttribute('aria-checked'), value === checked ? 'true' : 'false', `${label}: Analyzer ${value} aria-checked`);
     eq(btn.classList.contains('is-active'), value === checked, `${label}: Analyzer ${value} active class`);
     eq(btn.getAttribute('tabindex'), value === checked ? '0' : '-1', `${label}: Analyzer ${value} roving tabindex`);
+    eq(btn.getAttribute('aria-disabled'), locked ? 'true' : null, `${label}: Analyzer ${value} aria-disabled`);
+    eq(btn.disabled, false, `${label}: Analyzer ${value} stays focusable`);
   }
+  eq(analyzerSwitchGroupNode.getAttribute('aria-disabled'), locked ? 'true' : null, `${label}: analyzer group aria-disabled`);
 }
 function analyzerExtrasInput() { return nodes.get('#modelsAnalyzerExtras'); }
 function analyzerExtrasLabel() { return nodes.get('#modelsAnalyzerExtrasLabel'); }
-function assertAnalyzerExtrasState(visible, enabled, checked, label) {
+function assertAnalyzerExtrasState(visible, enabled, checked, label, locked = false) {
   eq(analyzerExtrasLabel().hidden, !visible, `${label}: extras visibility`);
   eq(analyzerExtrasInput().disabled, !enabled, `${label}: extras enabled state`);
   eq(analyzerExtrasInput().checked, checked, `${label}: extras checked state`);
+  eq(analyzerExtrasInput().getAttribute('aria-disabled'), locked ? 'true' : null, `${label}: extras aria-disabled`);
+  eq(analyzerExtrasLabel().getAttribute('aria-disabled'), locked ? 'true' : null, `${label}: extras label aria-disabled`);
 }
 function clickAnalyzerExtras(checked) {
   const input = analyzerExtrasInput();
@@ -460,6 +535,17 @@ function clickAnalyzerExtras(checked) {
   const handlers = input.handlers?.change || [];
   ok(handlers.length > 0, 'Analyzer extras must have a change handler');
   return handlers.at(-1)();
+}
+
+function analysisLiveStatus() { return analysisLiveRegionNode.textContent; }
+function analysisLiveAnnouncements() { return analysisLiveWrites.slice(); }
+
+function assertAnalyzeRefreshBusy(busy, label) {
+  eq(analyzeBtnNode.getAttribute('aria-busy'), busy ? 'true' : null, `${label}: refresh button aria-busy`);
+  eq(/spinner-sm/.test(analyzeBtnNode.innerHTML), busy, `${label}: refresh button spinner`);
+  if (busy) match(analyzeBtnNode.innerHTML, /style="width:14px;height:14px"/, `${label}: spinner matches the 14px icon box`);
+  else match(analyzeBtnNode.innerHTML, /<svg\b/, `${label}: resting SVG icon restored`);
+  eq(nodes.get('#analyzeResult').getAttribute('aria-busy'), busy ? 'true' : null, `${label}: analyze result region aria-busy`);
 }
 
 function fakeAnchor(attrs) {
@@ -1812,7 +1898,9 @@ async function testNavigationPreservesCommunityPanel() {
   const seeded = '<div class="community-view">preserved community content</div>';
   community.innerHTML = seeded;
 
-  const pending = ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  // A different revision is a full view transition: it clears to the loading
+  // state while the Overview panel, not the shared container, owns the render.
+  const pending = ui.openRepositoryInDetails('owner/model', 'model', 'dev', 'push');
   // loadRepositoryDetails writes its loading state synchronously, before the
   // first await, so the Overview panel must already own it here.
   match(overview.innerHTML, /Analyzing owner\/model/, 'loading state renders in the Overview panel');
@@ -1824,6 +1912,361 @@ async function testNavigationPreservesCommunityPanel() {
   match(overview.innerHTML, /analysis-card/, 'analysis result renders in the Overview panel');
   eq(community.innerHTML, seeded, 'Community panel is preserved across repository navigation');
   eq(shared.innerHTML, '', 'shared result container is not the render target');
+}
+
+async function testSameViewRefreshKeepsRenderedDetails() {
+  resetTest();
+  eq(analysisLiveRegionNode.getAttribute('role'), 'status', 'analysis live region has status role');
+  eq(analysisLiveRegionNode.getAttribute('aria-live'), 'polite', 'analysis live region is polite');
+  eq(analysisLiveRegionNode.getAttribute('aria-atomic'), 'true', 'analysis live region is atomic');
+  ok(analysisLiveRegionNode.classList.contains('visually-hidden'), 'analysis live region is visually hidden');
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  const overview = nodes.get('#modelsOverviewPanel');
+  const initialHtml = overview.innerHTML;
+  ok(/analysis-card/.test(initialHtml), 'initial view renders the analysis details');
+
+  const deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  eq(deferred.path(), '/api/analyze/owner/model?type=model&revision=main', 'same-view refresh requests the displayed view');
+  eq(overview.innerHTML, initialHtml, 'same-view refresh keeps rendered details mounted while pending');
+  ok(!/loading-state|Analyzing/.test(overview.innerHTML), 'same-view refresh does not render the loading state');
+  assertAnalyzeRefreshBusy(true, 'same-view refresh pending');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'same-view refresh announces progress');
+
+  deferred.settle.resolve({ ...defaultAnalyze(deferred.path()), type_description: 'refreshed-result' });
+  await flush();
+  match(overview.innerHTML, /refreshed-result/, 'same-view refresh renders the new result when it arrives');
+  ok(!/loading-state|Analyzing/.test(overview.innerHTML), 'completed same-view refresh leaves no loading state');
+  assertAnalyzeRefreshBusy(false, 'same-view refresh resolved');
+  eq(analysisLiveStatus(), 'Analysis updated for owner/model.', 'same-view refresh announces completion');
+  eq(ui.getCurrentAnalysis().type_description, 'refreshed-result', 'same-view refresh commits the new analysis');
+  eq(ui.history().length, 1, 'same-view refresh refines the current history stop');
+
+  ui.activateDetailTab('files');
+  eq(overview.hidden, true, 'Files tab hides the Overview panel');
+  const tabDeferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  eq(overview.hidden, true, 'Overview stays hidden while a quiet refresh is pending on Files');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'live status announces progress while Overview is hidden');
+  tabDeferred.settle.resolve({ ...defaultAnalyze(tabDeferred.path()), type_description: 'files-tab-result' });
+  await flush();
+  match(overview.innerHTML, /files-tab-result/, 'quiet refresh on Files renders the result');
+  eq(analysisLiveStatus(), 'Analysis updated for owner/model.', 'live status announces completion across tabs');
+  eq(overview.hidden, false, 'settled refresh returns to the Overview panel');
+}
+
+async function testSameViewRefreshGuardsDuplicateTriggers() {
+  resetTest();
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  const overview = nodes.get('#modelsOverviewPanel');
+
+  calls = [];
+  let deferred = deferredAnalyze();
+  clickAnalyzer('2');
+  await flush();
+  eq(deferred.path(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2', 'Analyzer 2 refresh sends analyzer=2');
+  eq(analyzePaths().length, 1, 'Analyzer 2 refresh issues one request');
+  assertAnalyzeRefreshBusy(true, 'Analyzer 2 refresh pending');
+  ok(/analysis-card/.test(overview.innerHTML) && !/loading-state/.test(overview.innerHTML), 'Analyzer 2 refresh keeps rendered details mounted');
+  assertAnalyzerSwitchState('2', 'Analyzer 2 pending', true);
+  assertAnalyzerExtrasState(true, true, false, 'Analyzer 2 pending', true);
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'Analyzer 2 refresh announces progress');
+  eq(analysisLiveAnnouncements().length, 1, 'Analyzer 2 refresh announces progress once');
+
+  click('#analyzeBtn');
+  clickAnalyzer('1');
+  pressAnalyzerKey('2', 'ArrowLeft');
+  clickAnalyzerExtras(true);
+  eq(analyzePaths().length, 1, 'duplicate same-view triggers issue no second analyze request');
+  assertAnalyzerSwitchState('2', 'guarded triggers keep Analyzer 2', true);
+  assertAnalyzerExtrasState(true, true, false, 'guarded extras change is reverted', true);
+  assertAnalyzeRefreshBusy(true, 'still waiting after duplicate triggers');
+  eq(analysisLiveAnnouncements().length, 1, 'guarded triggers do not duplicate the live announcement');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'guarded triggers keep the progress status');
+
+  deferred.settle.resolve({ ...defaultAnalyze(deferred.path()), type_description: 'analyzer-2-result' });
+  await flush();
+  match(overview.innerHTML, /analyzer-2-result/, 'Analyzer 2 quiet refresh renders its result');
+  assertAnalyzeRefreshBusy(false, 'Analyzer 2 refresh resolved');
+  assertAnalyzerSwitchState('2', 'Analyzer 2 refresh resolved');
+  assertAnalyzerExtrasState(true, true, false, 'Analyzer 2 refresh resolved');
+  eq(analysisLiveStatus(), 'Analysis updated for owner/model.', 'Analyzer 2 refresh announces completion');
+
+  calls = [];
+  deferred = deferredAnalyze();
+  clickAnalyzerExtras(true);
+  await flush();
+  eq(deferred.path(), '/api/analyze/owner/model?type=model&revision=main&analyzer=2&artifacts=variant,format', 'extras refresh keeps Analyzer 2 and artifacts params');
+  eq(analyzePaths().length, 1, 'extras refresh issues one request');
+  assertAnalyzeRefreshBusy(true, 'extras refresh pending');
+  ok(/analyzer-2-result/.test(overview.innerHTML) && !/loading-state|Analyzing/.test(overview.innerHTML), 'extras refresh keeps rendered details mounted');
+  assertAnalyzerSwitchState('2', 'extras refresh pending', true);
+  assertAnalyzerExtrasState(true, true, true, 'extras refresh pending', true);
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'extras refresh announces progress');
+  deferred.settle.resolve({ ...defaultAnalyze(deferred.path()), type_description: 'extras-result' });
+  await flush();
+  match(overview.innerHTML, /extras-result/, 'extras quiet refresh renders its result');
+  assertAnalyzeRefreshBusy(false, 'extras refresh resolved');
+  assertAnalyzerSwitchState('2', 'extras refresh resolved');
+  assertAnalyzerExtrasState(true, true, true, 'extras refresh resolved');
+  eq(analysisLiveStatus(), 'Analysis updated for owner/model.', 'extras refresh announces completion');
+  deepEq(historyTuples(), [['owner/model', 'model', 'main']], 'analyzer and extras quiet refreshes keep one history stop');
+}
+
+async function testDifferentViewNavigationSupersedesQuietRefresh() {
+  resetTest();
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  const overview = nodes.get('#modelsOverviewPanel');
+  const pending = [];
+  analyzeImpl = rawPath => new Promise(resolve => pending.push({ rawPath, resolve }));
+  const settle = (entry, data) => entry.resolve(data || defaultAnalyze(entry.rawPath));
+
+  calls = [];
+  click('#analyzeBtn');
+  await flush();
+  eq(pending.length, 1, 'quiet refresh starts one request');
+  assertAnalyzeRefreshBusy(true, 'quiet refresh before different navigation');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'quiet refresh announces progress before navigation');
+
+  const navigation = ui.openRepositoryInDetails('owner/other', 'dataset', 'dev', 'push');
+  await flush();
+  eq(pending.length, 2, 'different view navigation starts its own request');
+  eq(pending[1].rawPath, '/api/analyze/owner/other?type=dataset&revision=dev', 'different view sends its target identity');
+  match(overview.innerHTML, /Analyzing owner\/other \(dev\)/, 'different view shows the loading state immediately');
+  assertAnalyzeRefreshBusy(false, 'different view clears the quiet busy indicator');
+  eq(analysisLiveStatus(), '', 'different view clears the quiet live status');
+  eq(ui.getCurrentAnalysis(), null, 'different view clears the displayed analysis while loading');
+
+  settle(pending[1]);
+  await navigation;
+  await flush();
+  match(overview.innerHTML, /owner\/other/, 'different view renders its own result');
+  assertAnalyzeRefreshBusy(false, 'different view resolved with no busy indicator');
+
+  calls = [];
+  click('#analyzeBtn');
+  await flush();
+  eq(pending.length, 3, 'new same-view refresh starts after navigation settles');
+  eq(pending[2].rawPath, '/api/analyze/owner/other?type=dataset&revision=dev', 'new quiet refresh targets the displayed view');
+  assertAnalyzeRefreshBusy(true, 'new quiet refresh owns busy state');
+  eq(analysisLiveStatus(), 'Refreshing owner/other…', 'new quiet refresh announces its own progress');
+
+  settle(pending[0]);
+  await flush();
+  assertAnalyzeRefreshBusy(true, 'stale quiet response does not clear the newer busy indicator');
+  eq(analysisLiveStatus(), 'Refreshing owner/other…', 'stale quiet response keeps the newer live status');
+  ok(/owner\/other/.test(overview.innerHTML) && !/owner\/model/.test(overview.innerHTML), 'stale quiet response does not redraw the old repository');
+
+  settle(pending[2], { ...defaultAnalyze(pending[2].rawPath), type_description: 'owner-other-refreshed' });
+  await flush();
+  match(overview.innerHTML, /owner-other-refreshed/, 'new quiet refresh renders its refreshed result');
+  assertAnalyzeRefreshBusy(false, 'new quiet refresh clears busy state on settle');
+  eq(analysisLiveStatus(), 'Analysis updated for owner/other.', 'new quiet refresh announces its completion');
+}
+
+async function testQuietRefreshFallbacksAndErrorStates() {
+  const startRendered = async () => {
+    resetTest();
+    await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  };
+
+  await startRendered();
+  let deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  assertAnalyzeRefreshBusy(true, 'error case pending');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'error case announces progress');
+  deferred.settle.reject(new Error('analysis unavailable'));
+  await flush();
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /Analysis Failed/, 'same-view error renders the failure state after the request');
+  ok(!/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'same-view error replaces the old rendered analysis');
+  assertAnalyzeRefreshBusy(false, 'same-view error clears busy');
+  eq(ui.getCurrentAnalysis(), null, 'same-view error clears the previous analysis');
+  eq(analysisLiveStatus(), 'Analysis failed for owner/model.', 'same-view error announces failure once');
+  deepEq(analysisLiveAnnouncements(), ['Refreshing owner/model…', 'Analysis failed for owner/model.'], 'error state produces one progress and one failure announcement');
+
+  deferred = deferredAnalyze();
+  const retry = ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /Analyzing owner\/model/, 'navigation from the error state shows the loading state immediately');
+  assertAnalyzeRefreshBusy(false, 'full navigation from error state does not show quiet busy');
+  eq(analysisLiveStatus(), '', 'new navigation clears the quiet failure status');
+  deferred.settle.resolve();
+  await retry;
+  await flush();
+  ok(/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'navigation from error state renders normally');
+
+  await startRendered();
+  deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  const gated = new Error('gated');
+  gated.code = 'gated_repo';
+  gated.payload = { repo: 'owner/model', repo_type: 'model', details: 'Access requested', has_token: false, accept_url: 'https://huggingface.co/owner/model' };
+  deferred.settle.reject(gated);
+  await flush();
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /Gated repository/, 'same-view gated response renders the gated card');
+  ok(!/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'gated response replaces the previous analysis');
+  ok(!/role="alert"/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'gated fallback relies on the single polite status announcement');
+  assertAnalyzeRefreshBusy(false, 'gated fallback clears busy');
+  eq(ui.getCurrentAnalysis(), null, 'gated fallback clears the stale analysis');
+  eq(analysisLiveStatus(), 'Analysis failed: owner/model is gated.', 'gated fallback announces the gated failure');
+  deepEq({ ...ui.getSelectionState() }, { repo: 'owner/model', type: 'model', isDataset: false, branch: 'main' }, 'gated fallback keeps the target selection');
+
+  await startRendered();
+  deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  deferred.settle.resolve({ needsSelection: true, repo: 'owner/model', message: 'Choose a namespace' });
+  await flush();
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /Selection Required/, 'same-view needsSelection renders the selection card');
+  assertAnalyzeRefreshBusy(false, 'needsSelection fallback clears busy');
+  eq(ui.getCurrentAnalysis(), null, 'needsSelection fallback clears the previous analysis');
+  eq(analysisLiveStatus(), 'Selection required for owner/model.', 'needsSelection fallback announces the result');
+
+  await startRendered();
+  deferred = deferredAnalyze();
+  const replace = ui.openRepositoryInDetails('owner/model', 'model', null, 'replace');
+  await flush();
+  eq(deferred.path(), '/api/analyze/owner/model?type=model', 'unresolved same-view refresh keeps revision unset');
+  assertAnalyzeRefreshBusy(true, 'picker fallback pending keeps rendered details');
+  ok(/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'picker fallback pending keeps rendered details mounted');
+  deferred.settle.resolve({
+    ...defaultAnalyze(deferred.path()),
+    refs: [{ name: 'main', type: 'branch' }, { name: 'dev', type: 'branch' }]
+  });
+  await replace;
+  await flush();
+  eq(ui.getModal().active, true, 'multi-ref same-view response opens the revision picker');
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /Analyzing owner\/model/, 'picker fallback replaces the view with the loading state');
+  assertAnalyzeRefreshBusy(false, 'picker fallback clears busy');
+  eq(analysisLiveStatus(), '', 'picker fallback hands status to its loading state');
+  ok(ui.getCurrentAnalysis()?.refs?.length === 2, 'picker fallback commits the picker analysis');
+}
+
+async function testSameViewRefreshPreservesRouteSelection() {
+  resetTest();
+  ui.state.settings.downloadRoutes = { 'llm/gguf': '/gguf', audio: '/audio' };
+  const itemData = {
+    files: [{ path: 'model.gguf', size: 10 }],
+    selectable_items: [{ id: 'q4', filter_value: 'q4', label: 'Q4', files: ['model.gguf'] }]
+  };
+  analyzeImpl = rawPath => ({ ...defaultAnalyze(rawPath), ...itemData });
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  const makeTrackedSelect = () => {
+    const node = makeNode({ dataset: { optionCount: '2' } });
+    let value = '1';
+    const assigned = [];
+    Object.defineProperty(node, 'value', {
+      get() { return value; },
+      set(next) { value = String(next); assigned.push(value); }
+    });
+    return { node, assigned };
+  };
+  const quant = makeTrackedSelect();
+  const files = makeTrackedSelect();
+  nodes.set('#quantRouteSelect', quant.node);
+  nodes.set('#nonSelectableRoute', files.node);
+  try {
+    const deferred = deferredAnalyze();
+    calls = [];
+    click('#analyzeBtn');
+    await flush();
+    assertAnalyzeRefreshBusy(true, 'route refresh pending');
+    deferred.settle.resolve({ ...defaultAnalyze(deferred.path()), ...itemData });
+    await flush();
+    assertAnalyzeRefreshBusy(false, 'route refresh resolved');
+    ok(calls.some(path => path.startsWith('/api/cache/owner/model?')
+      && path.includes('destination=selected&routeKey=audio')), 'cache sync uses the user-selected destination route');
+    match(nodes.get('#modelsOverviewPanel').innerHTML, /quantRouteSelect/, 'refreshed result renders the destination control');
+    deepEq(quant.assigned, ['1'], 'rendered overview select keeps the user-selected route');
+    deepEq(files.assigned, ['1'], 'rendered files select keeps the user-selected route');
+  } finally {
+    nodes.delete('#quantRouteSelect');
+    nodes.delete('#nonSelectableRoute');
+  }
+}
+
+async function testQuietRefreshCacheSyncRace() {
+  resetTest();
+  const oldFiles = [{ path: 'shared.gguf', size: 100, sha256: 'a'.repeat(64), is_lfs: true }];
+  const oldItem = { category: 'quantization', filter_value: 'old-q4', label: 'Old Q4', files: ['shared.gguf'] };
+  analyzeImpl = rawPath => ({
+    ...defaultAnalyze(rawPath),
+    files: oldFiles,
+    selectable_items: [oldItem]
+  });
+  cacheImpl = () => okResponse({
+    files: [{ name: 'shared.gguf', size: 100, sha256: 'a'.repeat(64) }]
+  });
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  ui.resetLiveReconcile();
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /quant-dl-btn-done/, 'initial analysis renders its done cache marker');
+
+  const deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  const cacheRequests = [];
+  let resolveQuietCache = null;
+  cacheImpl = rawPath => {
+    cacheRequests.push(rawPath);
+    if (cacheRequests.length === 1) {
+      return new Promise(resolve => { resolveQuietCache = resolve; });
+    }
+    return okResponse({ files: [{ name: 'shared.gguf', size: 100, sha256: 'a'.repeat(64) }] });
+  };
+  deferred.settle.resolve({
+    ...defaultAnalyze(deferred.path()),
+    files: [{ path: 'shared.gguf', size: 100, is_lfs: true }],
+    selectable_items: [{ category: 'quantization', filter_value: 'new-q4', label: 'New Q4', files: ['shared.gguf'] }]
+  });
+  await flush();
+  eq(cacheRequests.length, 1, 'quiet refresh starts its own cache lookup');
+  ok(typeof resolveQuietCache === 'function', 'quiet refresh cache lookup is pending');
+  assertAnalyzeRefreshBusy(true, 'quiet cache lookup pending');
+
+  // A live reconcile for the still-rendered old analysis runs during the
+  // quiet refresh's delayed cache lookup and must not claim presenceRequest.
+  ui.handleWSMessage({ type: 'init', data: { jobs: [] } });
+  await ui.flushLiveReconcile();
+  eq(cacheRequests.length, 1, 'old-analysis live reconcile does not supersede the quiet cache lookup');
+  assertAnalyzeRefreshBusy(true, 'quiet refresh still pending after old reconcile');
+
+  resolveQuietCache(okResponse({
+    files: [{ name: 'shared.gguf', size: 100, sha256: 'a'.repeat(64) }]
+  }));
+  await flush();
+  assertAnalyzeRefreshBusy(false, 'quiet refresh commits after delayed cache response');
+  const resultHtml = nodes.get('#modelsOverviewPanel').innerHTML;
+  match(resultHtml, /New Q4/, 'quiet refresh renders the new selectable row');
+  match(resultHtml, /quant-dl-btn-unverified/, 'quiet refresh renders its own unknown cache status');
+  ok(!/quant-dl-btn-done/.test(resultHtml), 'old done snapshot does not survive the quiet commit');
+
+  const cacheCountAfterCommit = cacheRequests.length;
+  await ui.flushLiveReconcile();
+  eq(cacheRequests.length, cacheCountAfterCommit + 1, 'post-commit reconcile still syncs cache after the quiet token clears');
+  match(nodes.get('#modelsOverviewPanel').innerHTML, /quant-dl-btn-unverified/, 'post-commit reconcile keeps the quiet snapshot result');
+}
+
+async function testClearAnalysisCancelsQuietRefresh() {
+  resetTest();
+  await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
+  const deferred = deferredAnalyze();
+  click('#analyzeBtn');
+  await flush();
+  assertAnalyzeRefreshBusy(true, 'quiet refresh pending before clear');
+  eq(analysisLiveStatus(), 'Refreshing owner/model…', 'quiet refresh announces progress before clear');
+  window.clearAnalysis();
+  assertAnalyzeRefreshBusy(false, 'clearAnalysis clears quiet busy');
+  eq(analysisLiveStatus(), '', 'clearAnalysis clears the analysis live status');
+  ok(!/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'clearAnalysis replaces the rendered view');
+  deferred.settle.resolve();
+  await flush();
+  assertAnalyzeRefreshBusy(false, 'stale quiet response after clear stays idle');
+  eq(analysisLiveStatus(), '', 'stale quiet response after clear stays silent');
+  eq(ui.getCurrentAnalysis(), null, 'stale quiet response after clear does not restore analysis');
+  ok(!/analysis-card/.test(nodes.get('#modelsOverviewPanel').innerHTML), 'stale quiet response after clear does not redraw');
 }
 
 async function testAnalyzerSwitch() {
@@ -1994,6 +2437,13 @@ async function testAnalyzerSwitch() {
   await testDetailHeaderEndpointFromSettings();
   await testSettingsEndpointAuthoritativeOverLateHealth();
   await testNavigationPreservesCommunityPanel();
+  await testSameViewRefreshKeepsRenderedDetails();
+  await testSameViewRefreshGuardsDuplicateTriggers();
+  await testDifferentViewNavigationSupersedesQuietRefresh();
+  await testQuietRefreshFallbacksAndErrorStates();
+  await testSameViewRefreshPreservesRouteSelection();
+  await testQuietRefreshCacheSyncRace();
+  await testClearAnalysisCancelsQuietRefresh();
   console.log(`PASS: ${assertions} navigation/history/readme assertions against real app.js`);
 })().catch(error => {
   console.error('navigation-ui FAILED:', error && error.message ? error.message : error);
