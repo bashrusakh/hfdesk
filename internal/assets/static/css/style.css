@@ -5463,6 +5463,17 @@ a {
   outline-offset: 2px;
 }
 
+.models-analyzer-extras {
+  font-size: 12px;
+  min-height: 24px;
+  max-width: 100%;
+}
+
+.models-analyzer-extras input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
 .models-detail-header-right {
   display: flex;
   align-items: center;
@@ -5478,10 +5489,15 @@ a {
   white-space: nowrap;
 }
 
-/* .btn's display rule outranks the UA [hidden] rule, so hidden buttons in the
-   detail header need an explicit display override (e.g. the Hub link while the
-   endpoint is unknown). */
+/* .btn's display rule and .checkbox-label's inline-flex rule outrank the UA
+   [hidden] rule, so hidden header controls need explicit display overrides
+   (the Hub link while the endpoint is unknown, or Analyzer 2 extras under
+   Analyzer 1). */
 .models-detail-header-right .btn[hidden] {
+  display: none;
+}
+
+.models-detail-header-right .checkbox-label[hidden] {
   display: none;
 }
 

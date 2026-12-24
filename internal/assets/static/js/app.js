@@ -626,6 +626,9 @@ let analyzeRequestId = 0;
 // (no analyzer query param); '2' adds analyzer=2. In-page state only: it
 // defaults to '1' on load and applies to every analysis launched afterwards.
 let currentAnalyzer = '1';
+// Optional Analyzer 2 artifacts opt-in. In-page state only, default off; the
+// control is hidden and disabled under Analyzer 1.
+let currentAnalyzerExtras = false;
 // Set just before a gated-card Retry so the loading state and its eventual
 // result can receive focus without changing analyzeRepo's public signature.
 let retryFocusPending = false;
@@ -639,6 +642,14 @@ function syncAnalyzerSwitch() {
     btn.setAttribute('aria-checked', selected ? 'true' : 'false');
     btn.setAttribute('tabindex', selected ? '0' : '-1');
   });
+  const analyzer2 = currentAnalyzer === '2';
+  const extras = $('#modelsAnalyzerExtras');
+  if (extras) {
+    extras.checked = currentAnalyzerExtras;
+    extras.disabled = !analyzer2;
+  }
+  const extrasLabel = $('#modelsAnalyzerExtrasLabel');
+  if (extrasLabel) extrasLabel.hidden = !analyzer2;
 }
 
 function handleAnalyzerKeydown(event) {
@@ -662,17 +673,9 @@ function handleAnalyzerKeydown(event) {
   selectAnalyzer(target.dataset.analyzer);
 }
 
-function selectAnalyzer(value) {
-  const next = value === '2' ? '2' : '1';
-  if (next === currentAnalyzer) {
-    syncAnalyzerSwitch();
-    return;
-  }
-  currentAnalyzer = next;
-  syncAnalyzerSwitch();
-  // Re-run the current analysis with the new analyzer, refining the current
-  // history entry like a refresh instead of adding a duplicate stop. Without
-  // a current repository view the selection only applies to the next launch.
+// Re-run the current repository with replace history semantics so changing an
+// analysis option refines the current stop instead of adding a duplicate.
+function rerunCurrentRepositoryAnalysis() {
   const entry = currentRepoHistoryEntry();
   const repo = entry?.repo || currentSelectedRepo || currentAnalysis?.repo;
   if (!repo) return;
@@ -682,7 +685,33 @@ function selectAnalyzer(value) {
   const revision = entry
     ? entry.revision
     : currentSelectedBranch || currentAnalysis?.branch || 'main';
-  openRepositoryInDetails(repo, repoType, revision, 'replace');
+  return openRepositoryInDetails(repo, repoType, revision, 'replace');
+}
+
+function selectAnalyzer(value) {
+  const next = value === '2' ? '2' : '1';
+  if (next === currentAnalyzer) {
+    syncAnalyzerSwitch();
+    return;
+  }
+  currentAnalyzer = next;
+  syncAnalyzerSwitch();
+  return rerunCurrentRepositoryAnalysis();
+}
+
+function selectAnalyzerExtras(checked) {
+  if (currentAnalyzer !== '2') {
+    syncAnalyzerSwitch();
+    return;
+  }
+  const next = !!checked;
+  if (next === currentAnalyzerExtras) {
+    syncAnalyzerSwitch();
+    return;
+  }
+  currentAnalyzerExtras = next;
+  syncAnalyzerSwitch();
+  return rerunCurrentRepositoryAnalysis();
 }
 
 // Detail tabs and Community are local UI state only. Do not mirror them into
@@ -1850,7 +1879,10 @@ async function loadRepositoryDetails(entry) {
     if (entry.repoType) queryParams.push(`type=${entry.repoType === 'dataset' ? 'dataset' : 'model'}`);
     if (revision) queryParams.push(`revision=${encodeURIComponent(revision)}`);
     // Analyzer 1 sends no param, keeping the default request unchanged.
-    if (currentAnalyzer === '2') queryParams.push('analyzer=2');
+    if (currentAnalyzer === '2') {
+      queryParams.push('analyzer=2');
+      if (currentAnalyzerExtras) queryParams.push('artifacts=variant,format');
+    }
     const queryString = queryParams.length > 0 ? `?${queryParams.join('&')}` : '';
 
     const data = await api('GET', `/analyze/${repo}${queryString}`);
@@ -2289,9 +2321,21 @@ async function loadRepositoryDetails(entry) {
         }
         for (const item of items) {
           if (isBranch(item) || !item.files?.length) continue;
-          const states = item.files.map(path => cached.get(normalizeRepoPath(path)));
-          if (states.some(state => !state)) continue;
-          const status = states.includes('update') ? 'update' : states.includes('unknown') ? 'unknown' : 'done';
+          // alternate_files are cache-presence evidence for the canonical row.
+          // Prefer a current complete set; else keep update/unknown precedence.
+          const alternateSets = Array.isArray(item.alternate_files) ? item.alternate_files : [];
+          const fileSets = [item.files, ...alternateSets]
+            .filter(files => Array.isArray(files) && files.length);
+          const completeStatuses = [];
+          for (const files of fileSets) {
+            const states = files.map(path => cached.get(normalizeRepoPath(path)));
+            if (states.some(state => !state)) continue;
+            completeStatuses.push(states.includes('update') ? 'update' : states.includes('unknown') ? 'unknown' : 'done');
+          }
+          if (!completeStatuses.length) continue;
+          const status = completeStatuses.includes('done')
+            ? 'done'
+            : completeStatuses.includes('update') ? 'update' : 'unknown';
           versions.set(selectableStatusKey(item), status);
         }
       }
@@ -7917,6 +7961,8 @@ async function loadRepositoryDetails(entry) {
       btn.addEventListener('click', () => selectAnalyzer(btn.dataset.analyzer));
       btn.addEventListener('keydown', handleAnalyzerKeydown);
     });
+    const analyzerExtras = $('#modelsAnalyzerExtras');
+    analyzerExtras?.addEventListener('change', () => selectAnalyzerExtras(analyzerExtras.checked));
     syncAnalyzerSwitch();
 
     syncRepoHistoryButtons();

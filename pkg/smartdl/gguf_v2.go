@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -541,6 +542,38 @@ func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 	return stem, false, 0
 }
 
+// ggufV2MirrorPartition is one merged row's files plus the complete candidate
+// path sets preserved for alternate mirror reporting.
+type ggufV2MirrorPartition struct {
+	files      []FileInfo
+	candidates [][]string
+}
+
+// ggufV2MirrorAlternates returns sorted non-canonical complete candidate sets.
+func (p ggufV2MirrorPartition) ggufV2MirrorAlternates(canonical []string) [][]string {
+	if len(p.candidates) <= 1 {
+		return nil
+	}
+	seen := make(map[string]bool, len(p.candidates))
+	seen[strings.Join(canonical, "\x00")] = true
+	alternates := make([][]string, 0, len(p.candidates)-1)
+	for _, candidate := range p.candidates {
+		key := strings.Join(candidate, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		alternates = append(alternates, candidate)
+	}
+	if len(alternates) == 0 {
+		return nil
+	}
+	sort.Slice(alternates, func(i, j int) bool {
+		return slices.Compare(alternates[i], alternates[j]) < 0
+	})
+	return alternates
+}
+
 // ggufV2MirrorPartitions splits one structural group into artifact rows. Files
 // form a candidate artifact per directory, raw artifact stem and shard shape (a
 // complete single file is not the same artifact as a split form, two split sets
@@ -551,7 +584,7 @@ func ggufV2ShardKey(name string) (stem string, split bool, total int) {
 // identified by SHA256. Exact mirrors therefore collapse into one row only with
 // matching digests; copies without one stay separate rows (Analyzer 1 parity),
 // as do same-named copies with different content or size.
-func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
+func ggufV2MirrorPartitions(files []FileInfo) []ggufV2MirrorPartition {
 	if len(files) == 0 {
 		return nil
 	}
@@ -572,7 +605,7 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 	}
 
 	merged := make(map[string]int, len(sets))
-	partitions := make([][]FileInfo, 0, len(sets))
+	partitions := make([]ggufV2MirrorPartition, 0, len(sets))
 	for _, key := range order {
 		set := sets[key]
 		identities := make([]string, 0, len(set))
@@ -593,21 +626,30 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 			signature.WriteByte('\x00')
 		}
 		sig := signature.String()
+		paths := ggufV2FilePaths(set)
 		if idx, ok := merged[sig]; ok {
 			// A cross-directory merge needs content identity on every file:
 			// without a SHA256 the size is only a guess, so identical-looking
 			// copies stay separate rows exactly as in Analyzer 1.
 			if sha256Identified {
-				partitions[idx] = append(partitions[idx], set...)
+				partitions[idx].files = append(partitions[idx].files, set...)
+				partitions[idx].candidates = append(partitions[idx].candidates, paths)
 				continue
 			}
-			partitions = append(partitions, set)
+			partitions = append(partitions, ggufV2MirrorPartition{
+				files:      set,
+				candidates: [][]string{paths},
+			})
 			continue
 		}
 		merged[sig] = len(partitions)
-		partitions = append(partitions, set)
+		partitions = append(partitions, ggufV2MirrorPartition{
+			files:      set,
+			candidates: [][]string{paths},
+		})
 	}
-	for _, files := range partitions {
+	for i := range partitions {
+		files := partitions[i].files
 		sort.Slice(files, func(i, j int) bool {
 			if files[i].Name != files[j].Name {
 				return files[i].Name < files[j].Name
@@ -615,14 +657,13 @@ func ggufV2MirrorPartitions(files []FileInfo) [][]FileInfo {
 			return files[i].Path < files[j].Path
 		})
 	}
-	sort.Slice(partitions, func(i, j int) bool { return partitions[i][0].Path < partitions[j][0].Path })
+	sort.Slice(partitions, func(i, j int) bool { return partitions[i].files[0].Path < partitions[j].files[0].Path })
 	return partitions
 }
 
-// ggufV2Quantization assembles one quantization row from every file of a
-// structural group.
-func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantization {
-	unique, totalSize := ggufV2DedupFiles(files)
+// ggufV2Quantization assembles one quantization row from a merged partition.
+func ggufV2Quantization(desc ggufV2Descriptor, partition ggufV2MirrorPartition) GGUFQuantization {
+	unique, totalSize := ggufV2DedupFiles(partition.files)
 	rep := unique[0]
 	rep.Size = totalSize
 	rep.SizeHuman = humanSize(totalSize)
@@ -633,6 +674,7 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 		description += " · MTP (multi-token prediction) variant"
 	}
 	ram := estimateRAM(totalSize)
+	files := ggufV2FilePaths(unique)
 	return GGUFQuantization{
 		Name:              label,
 		File:              rep,
@@ -642,7 +684,8 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 		EstimatedRAMHuman: humanSize(ram),
 		Description:       description,
 		Parts:             len(unique),
-		Files:             ggufV2FilePaths(unique),
+		Files:             files,
+		AlternateFiles:    partition.ggufV2MirrorAlternates(files),
 		IsMTP:             desc.MTP,
 		CustomRuntime:     desc.customRuntime,
 		evidenceFree:      !desc.strong,
@@ -801,8 +844,8 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 
 	for _, key := range order {
 		g := groups[key]
-		for _, files := range ggufV2MirrorPartitions(g.files) {
-			info.Quantizations = append(info.Quantizations, ggufV2Quantization(g.desc, files))
+		for _, partition := range ggufV2MirrorPartitions(g.files) {
+			info.Quantizations = append(info.Quantizations, ggufV2Quantization(g.desc, partition))
 		}
 	}
 
@@ -890,8 +933,8 @@ func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 	items := make([]SelectableItem, 0, len(order))
 	for _, key := range order {
 		g := groups[key]
-		for _, files := range ggufV2MirrorPartitions(g.files) {
-			unique, totalSize := ggufV2DedupFiles(files)
+		for _, partition := range ggufV2MirrorPartitions(g.files) {
+			unique, totalSize := ggufV2DedupFiles(partition.files)
 			label := g.label
 			description := g.description
 			id := "variant-" + strings.ToLower(label)
@@ -900,15 +943,17 @@ func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 				description = strings.ToUpper(g.format) + " weight file"
 				id = "format-" + g.format + "-" + strings.ToLower(g.label)
 			}
+			files := ggufV2FilePaths(unique)
 			items = append(items, SelectableItem{
-				ID:          id,
-				Label:       label,
-				Description: description,
-				Size:        totalSize,
-				SizeHuman:   humanSize(totalSize),
-				Category:    g.category,
-				FilterValue: strings.ToLower(g.label),
-				Files:       ggufV2FilePaths(unique),
+				ID:             id,
+				Label:          label,
+				Description:    description,
+				Size:           totalSize,
+				SizeHuman:      humanSize(totalSize),
+				Category:       g.category,
+				FilterValue:    strings.ToLower(g.label),
+				Files:          files,
+				AlternateFiles: partition.ggufV2MirrorAlternates(files),
 			})
 		}
 	}
@@ -921,23 +966,48 @@ func ggufV2ExtraItems(files []FileInfo) []SelectableItem {
 	return items
 }
 
-// GGUFV2ToSelectableItems converts an Analyzer 2 GGUF analysis (plus the raw
-// repository files) into selectable items. Quantization and vision-encoder rows
-// reuse the Analyzer 1 builder so recommendation, MTP labelling and mmproj
-// bundling stay identical; the Analyzer 2 extras are appended and the combined
-// list is disambiguated once more (the first pass only saw quant/vision rows).
-func GGUFV2ToSelectableItems(info *GGUFInfo, files []FileInfo) []SelectableItem {
+// ggufV2RequestedExtraItems selects requested Analyzer 2 extra rows; unknown
+// library tokens are ignored.
+func ggufV2RequestedExtraItems(files []FileInfo, artifacts []string) []SelectableItem {
+	wanted := make(map[string]bool, len(artifacts))
+	for _, artifact := range artifacts {
+		switch artifact {
+		case "variant", "format":
+			wanted[artifact] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	items := ggufV2ExtraItems(files)
+	if len(wanted) == 2 {
+		return items
+	}
+	filtered := make([]SelectableItem, 0, len(items))
+	for _, item := range items {
+		if wanted[item.Category] {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+// GGUFV2ToSelectableItems converts an Analyzer 2 GGUF analysis (plus raw files)
+// into selectable items. Quantization and vision rows reuse the Analyzer 1
+// builder; extras are opt-in through artifacts ("variant", "format") and the
+// combined list is disambiguated once more when extras exist.
+func GGUFV2ToSelectableItems(info *GGUFInfo, files []FileInfo, artifacts ...string) []SelectableItem {
 	items := GGUFToSelectableItems(info)
-	items = append(items, ggufV2ExtraItems(files)...)
+	items = append(items, ggufV2RequestedExtraItems(files, artifacts)...)
 	return disambiguateGGUFSelectableItems(items)
 }
 
 // populateSelectableItemsForVersion dispatches on the requested analyzer. Only
-// the GGUF pipeline differs; every other repository type keeps Analyzer 1's
-// output exactly.
-func populateSelectableItemsForVersion(info *RepoInfo, analyzerVersion int) {
-	if analyzerVersion >= 2 && info.Type == TypeGGUF {
-		info.SelectableItems = GGUFV2ToSelectableItems(info.GGUF, info.Files)
+// the exact value 2 selects Analyzer 2 for GGUF repositories; other versions
+// keep Analyzer 1.
+func populateSelectableItemsForVersion(info *RepoInfo, analyzerVersion int, artifacts ...string) {
+	if analyzerVersion == 2 && info.Type == TypeGGUF {
+		info.SelectableItems = GGUFV2ToSelectableItems(info.GGUF, info.Files, artifacts...)
 		return
 	}
 	populateSelectableItems(info)

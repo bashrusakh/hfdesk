@@ -1071,6 +1071,29 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// artifacts opts into Analyzer 2 extra rows; validation always runs.
+	var artifacts []string
+	if artifactValues, ok := query["artifacts"]; ok {
+		valid := len(artifactValues) == 1
+		if valid {
+			switch artifactValues[0] {
+			case "variant":
+				artifacts = []string{"variant"}
+			case "format":
+				artifacts = []string{"format"}
+			case "variant,format", "format,variant":
+				artifacts = []string{"variant", "format"}
+			default:
+				valid = false
+			}
+		}
+		if !valid {
+			writeError(w, http.StatusBadRequest, "Invalid artifacts",
+				"Expected artifacts=variant, artifacts=format, artifacts=variant,format or artifacts=format,variant; omit artifacts for no extra artifact rows")
+			return
+		}
+	}
+
 	cfg := s.snapshotConfig()
 	client, err := hfdownloader.BuildHTTPClient(cfg.Proxy)
 	if err != nil {
@@ -1082,6 +1105,7 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		Endpoint:        cfg.Endpoint,
 		HTTPClient:      client,
 		AnalyzerVersion: analyzerVersion,
+		Artifacts:       artifacts,
 	}
 	analyzer := smartdl.NewAnalyzer(opts)
 

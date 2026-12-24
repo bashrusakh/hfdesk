@@ -884,19 +884,20 @@ func GGUFToSelectableItems(info *GGUFInfo) []SelectableItem {
 		label, id := ggufSelectableIdentity(q)
 
 		item := SelectableItem{
-			ID:           id,
-			Label:        label,
-			Description:  desc,
-			Size:         q.File.Size,
-			SizeHuman:    q.File.SizeHuman,
-			Quality:      q.Quality,
-			QualityStars: q.QualityStars,
-			Recommended:  recommended,
-			Category:     "quantization",
-			FilterValue:  filterValue,
-			Files:        files,
-			RAM:          q.EstimatedRAM,
-			RAMHuman:     q.EstimatedRAMHuman,
+			ID:             id,
+			Label:          label,
+			Description:    desc,
+			Size:           q.File.Size,
+			SizeHuman:      q.File.SizeHuman,
+			Quality:        q.Quality,
+			QualityStars:   q.QualityStars,
+			Recommended:    recommended,
+			Category:       "quantization",
+			FilterValue:    filterValue,
+			Files:          files,
+			AlternateFiles: q.AlternateFiles,
+			RAM:            q.EstimatedRAM,
+			RAMHuman:       q.EstimatedRAMHuman,
 		}
 		items = append(items, item)
 	}

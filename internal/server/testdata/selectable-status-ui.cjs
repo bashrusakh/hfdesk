@@ -34,6 +34,10 @@ const LEGACY_STORAGE = `dlStatus:${REPO}`;
 const BRANCH_REVISION = '4.00bpw';
 const BRANCH_COMMIT = '2222222222222222222222222222222222222222';
 const BRANCH_KEY = `branchVariant:${BRANCH_REVISION}`;
+const MIRROR_FILES = [
+  'mirror/model-Q4_0-00001-of-00002.gguf',
+  'mirror/model-Q4_0-00002-of-00002.gguf'
+];
 
 let assertions = 0;
 function eq(actual, expected, message) { assertions++; assert.equal(actual, expected, message); }
@@ -1254,6 +1258,86 @@ scenario('variant row is done only when all exact files are present', async () =
   result = await reconcile([item]);
   eq(result.map[VARIANT_KEY], 'done', 'all exact files present is done');
   assertDone(result.html, 'Variant', 'fully present variant');
+});
+
+scenario('complete alternate mirror set marks an artifact done', async () => {
+  const item = artifactItem(FILES);
+  item.alternate_files = [MIRROR_FILES];
+  reset({ cacheFiles: MIRROR_FILES });
+  const { map, html } = await reconcile([item]);
+  eq(ui.selectableStatusKey(item), ARTIFACT_KEY, 'alternate sets do not change the canonical status key');
+  eq(map[ARTIFACT_KEY], 'done', 'a complete cached alternate set completes the canonical artifact');
+  eq(map[`artifact:${JSON.stringify(MIRROR_FILES)}`], undefined, 'the alternate set does not create a second status key');
+  assertDone(html, 'Q4_0', 'mirror-complete artifact');
+  eq(downloadRequests.length, 0, 'a done alternate-mirror row starts no download request');
+});
+
+scenario('partial alternate mirror set leaves the artifact idle and downloadable', async () => {
+  const item = artifactItem(FILES);
+  item.alternate_files = [MIRROR_FILES];
+  reset({ cacheFiles: [MIRROR_FILES[0]] });
+  const { map, html } = await reconcile([item]);
+  eq(map[ARTIFACT_KEY], undefined, 'a partial alternate set is not complete');
+  assertIdle(html, 'Q4_0', 'partial alternate mirror copy');
+  deepEq(downloadPayload(rowFor(html, 'Q4_0')).files, FILES, 'the idle row still requests the canonical files');
+  eq(downloadRequests.length, 0, 'rendering the idle row starts no download request');
+});
+
+scenario('canonical files remain the primary completion path', async () => {
+  reset({ cacheFiles: FILES });
+  let result = await reconcile([artifactItem(FILES)]);
+  eq(result.map[ARTIFACT_KEY], 'done', 'complete canonical files work without alternate_files');
+  assertDone(result.html, 'Q4_0', 'canonical-only artifact');
+
+  const item = artifactItem(FILES);
+  item.alternate_files = [MIRROR_FILES];
+  reset({ cacheFiles: FILES });
+  result = await reconcile([item]);
+  eq(result.map[ARTIFACT_KEY], 'done', 'complete canonical files work with alternate_files present');
+  assertDone(result.html, 'Q4_0', 'canonical complete with mirror missing');
+  eq(downloadRequests.length, 0, 'a done canonical row starts no download request');
+});
+
+scenario('alternate mirror sets prefer done and keep update/unknown precedence', async () => {
+  const mirrorCurrent = ['mirror-a/model-Q4_0-00001-of-00002.gguf', 'mirror-a/model-Q4_0-00002-of-00002.gguf'];
+  const mirrorUnknown = ['mirror-b/model-Q4_0-00001-of-00002.gguf', 'mirror-b/model-Q4_0-00002-of-00002.gguf'];
+  const remote = [
+    ...FILES.map(path => ({ path, size: 100, sha256: 'a'.repeat(64), is_lfs: true })),
+    ...mirrorCurrent.map(path => ({ path, size: 100, sha256: 'b'.repeat(64), is_lfs: true })),
+    ...mirrorUnknown.map(path => ({ path, size: 100, is_lfs: true }))
+  ];
+  const staleCanonical = FILES.map(name => ({ name, size: 99, sha256: 'a'.repeat(64) }));
+  const cachedMirrors = [
+    ...mirrorCurrent.map(name => ({ name, size: 100, sha256: 'b'.repeat(64) })),
+    ...mirrorUnknown.map(name => ({ name, size: 100 }))
+  ];
+  const item = artifactItem(FILES);
+  item.alternate_files = [mirrorUnknown, mirrorCurrent];
+  reset({ cacheFiles: [...cachedMirrors, ...staleCanonical] });
+  let result = await reconcile([item], { files: remote });
+  eq(result.map[ARTIFACT_KEY], 'done', 'cached alternate sets mark the artifact present');
+  assertDone(result.html, 'Q4_0', 'a matching alternate set wins over a stale canonical set');
+  eq(downloadRequests.length, 0, 'a done alternate-mirror row starts no download request');
+
+  item.alternate_files = [mirrorUnknown];
+  reset({ cacheFiles: [...cachedMirrors, ...staleCanonical] });
+  result = await reconcile([item], { files: remote });
+  eq(result.map[ARTIFACT_KEY], 'done', 'cached alternate sets stay present when versions differ');
+  match(rowFor(result.html, 'Q4_0'), /Update this artifact/, 'update outranks unknown when no complete set matches');
+  deepEq(downloadPayload(rowFor(result.html, 'Q4_0')).files, FILES, 'the update row keeps canonical files');
+});
+
+scenario('alternate mirror presence does not change branch variant status', async () => {
+  const artifact = artifactItem(FILES);
+  artifact.alternate_files = [MIRROR_FILES];
+  const branch = branchItem();
+  reset({ cacheFiles: MIRROR_FILES, branchDownloaded: true, items: [artifact, branch] });
+  const { map, html } = await reconcile([artifact, branch]);
+  eq(map[ARTIFACT_KEY], 'done', 'alternate mirror completion applies to the artifact row');
+  eq(map[BRANCH_KEY], 'done', 'branch presence still comes from the qualified branch lookup');
+  assertDone(html, 'Q4_0', 'mirror-complete artifact');
+  assertBranchDone(html, BRANCH_REVISION, 'branch row');
+  eq(downloadRequests.length, 0, 'no download request starts for done mirror or branch rows');
 });
 
 // Without files a variant row keeps the legacy filter-token status path.

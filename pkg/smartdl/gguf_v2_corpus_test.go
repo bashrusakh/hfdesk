@@ -243,7 +243,7 @@ func TestGGUFV2CorpusAdapterRowsStayNonQuantization(t *testing.T) {
 	corpus := loadGGUFV2Corpus(t)
 	repo := corpusRepo(t, corpus, "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
 	const loraPath = "lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf"
-	items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files)
+	items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files, "variant")
 
 	var adapterRows []SelectableItem
 	for _, item := range items {
@@ -273,7 +273,7 @@ func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 
 	t.Run("strata", func(t *testing.T) {
 		repo := corpusRepo(t, corpus, "strata-engine/Qwen4-35B-A3B-Strata")
-		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files)
+		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files, "format")
 		strataRows := 0
 		for _, item := range selectableByCategory(items, "format") {
 			if len(item.Files) > 0 && strings.HasSuffix(item.Files[0], ".strata") {
@@ -292,7 +292,7 @@ func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 
 	t.Run("mirrored safetensors stay separate without digests", func(t *testing.T) {
 		repo := corpusRepo(t, corpus, "unsloth/MiniMax-H3-GGUF")
-		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files)
+		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files, "format")
 		var audioRows []*SelectableItem
 		for i := range items {
 			for _, file := range items[i].Files {
@@ -325,7 +325,7 @@ func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 
 	t.Run("media assets stay unlisted", func(t *testing.T) {
 		repo := corpusRepo(t, corpus, "unsloth/MiniMax-H3-GGUF")
-		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files)
+		items := GGUFV2ToSelectableItems(analyzeGGUFV2(repo.Files), repo.Files, "format")
 		for _, item := range items {
 			for _, file := range item.Files {
 				switch {
@@ -394,7 +394,7 @@ func TestGGUFV2CorpusLabelSetMatchesV1(t *testing.T) {
 
 // analyzeCorpusRepo runs the public analysis pipeline over a recorded listing
 // through a fake Hub endpoint.
-func analyzeCorpusRepo(t *testing.T, repo ggufV2CorpusRepo, version int) *RepoInfo {
+func analyzeCorpusRepo(t *testing.T, repo ggufV2CorpusRepo, version int, artifacts ...string) *RepoInfo {
 	t.Helper()
 	tree := make([]map[string]any, 0, len(repo.Files))
 	for _, f := range repo.Files {
@@ -419,7 +419,12 @@ func analyzeCorpusRepo(t *testing.T, repo ggufV2CorpusRepo, version int) *RepoIn
 	}))
 	defer hub.Close()
 
-	analyzer := NewAnalyzer(AnalyzerOptions{Endpoint: hub.URL, HTTPClient: hub.Client(), AnalyzerVersion: version})
+	analyzer := NewAnalyzer(AnalyzerOptions{
+		Endpoint:        hub.URL,
+		HTTPClient:      hub.Client(),
+		AnalyzerVersion: version,
+		Artifacts:       artifacts,
+	})
 	info, err := analyzer.AnalyzeExplicitWithRevision(context.Background(), repo.ID, false, "main")
 	if err != nil {
 		t.Fatalf("analyze %s (version %d): %v", repo.ID, version, err)
@@ -489,5 +494,53 @@ func TestAnalyzerVersionDefaultsToV1(t *testing.T) {
 	populateSelectableItemsForVersion(info, 1)
 	if !reflect.DeepEqual(info.SelectableItems, want) {
 		t.Fatalf("version 1 items = %+v, want the Analyzer 1 output %+v", info.SelectableItems, want)
+	}
+}
+
+// TestAnalyzerVersionExactDispatchAndArtifacts pins that only exact version 2
+// selects Analyzer 2 (later versions keep Analyzer 1 output) and that library
+// artifacts carry through only for Analyzer 2 GGUF analysis.
+func TestAnalyzerVersionExactDispatchAndArtifacts(t *testing.T) {
+	repo := ggufV2CorpusRepo{
+		ID: "owner/exact",
+		Files: []FileInfo{
+			{Name: "model-NVFP4.gguf", Path: "model-NVFP4.gguf", Size: 100},
+			{Name: "model-Q4_K_M-lora.gguf", Path: "model-Q4_K_M-lora.gguf", Size: 50},
+			{Name: "weights.bin", Path: "weights.bin", Size: 10},
+		},
+	}
+	v1 := analyzeCorpusRepo(t, repo, 1)
+	v3 := analyzeCorpusRepo(t, repo, 3)
+	assertDeepEqual(t, "version 3 quantizations", v3.GGUF.Quantizations, v1.GGUF.Quantizations)
+	assertDeepEqual(t, "version 3 selectable items", v3.SelectableItems, v1.SelectableItems)
+	v1Artifacts := analyzeCorpusRepo(t, repo, 1, "variant", "format")
+	v3Artifacts := analyzeCorpusRepo(t, repo, 3, "variant", "format")
+	assertDeepEqual(t, "Analyzer 1 with artifacts", v1Artifacts.SelectableItems, v1.SelectableItems)
+	assertDeepEqual(t, "version 3 with artifacts", v3Artifacts.SelectableItems, v1.SelectableItems)
+
+	extras := func(info *RepoInfo) (variants, formats int) {
+		for _, item := range info.SelectableItems {
+			switch item.Category {
+			case "variant":
+				variants++
+			case "format":
+				formats++
+			}
+		}
+		return variants, formats
+	}
+	v2 := analyzeCorpusRepo(t, repo, 2)
+	assertDeepEqual(t, "Analyzer 2 labels", quantLabels(v2.GGUF), []string{"NVFP4"})
+	if variants, formats := extras(v2); variants != 0 || formats != 0 {
+		t.Fatalf("default Analyzer 2 extras = %d/%d, want none", variants, formats)
+	}
+	if variants, formats := extras(analyzeCorpusRepo(t, repo, 2, "variant")); variants != 1 || formats != 0 {
+		t.Fatalf("variant extras = %d/%d, want 1/0", variants, formats)
+	}
+	if variants, formats := extras(analyzeCorpusRepo(t, repo, 2, "format")); variants != 0 || formats != 1 {
+		t.Fatalf("format extras = %d/%d, want 0/1", variants, formats)
+	}
+	if variants, formats := extras(analyzeCorpusRepo(t, repo, 2, "variant", "format")); variants != 1 || formats != 1 {
+		t.Fatalf("both extras = %d/%d, want 1/1", variants, formats)
 	}
 }

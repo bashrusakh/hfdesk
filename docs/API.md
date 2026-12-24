@@ -124,6 +124,7 @@ GET /api/analyze/{owner}/{repo}?revision=main&type=dataset
 GET /api/analyze/{owner}/{repo}?revision=main&dataset=true
 GET /api/analyze/{owner}/{repo}?revision=main&dataset=false
 GET /api/analyze/{owner}/{repo}?revision=main&analyzer=2
+GET /api/analyze/{owner}/{repo}?revision=main&analyzer=2&artifacts=variant,format
 ```
 
 Without `type` or `dataset`, analysis auto-detects the namespace (model first, then dataset). A name that exists as both returns HTTP 200 with a selection request:
@@ -134,18 +135,23 @@ Without `type` or `dataset`, analysis auto-detects the namespace (model first, t
 
 `type` is the explicit selector and takes precedence over the legacy `dataset` parameter. `model` probes only the model namespace; `dataset` probes only the dataset namespace. Values are exact; an unknown, repeated, or case-mismatched value returns `400 Invalid repository type`. `type=model&dataset=true` is contradictory and returns `400`; `type=dataset&dataset=true` is consistent. When `type` is present, `dataset=false` does not override it. Without `type`, `dataset=true` forces dataset analysis, while `dataset=false`, other present values, and empty values keep auto-detection.
 
-`analyzer` selects the GGUF analysis pipeline for model analysis: `1` (the default when the parameter is absent) keeps the existing analyzer, and `2` opts into the structural analyzer. Values are exact; an unknown, repeated, or case-mismatched value returns `400 Invalid analyzer`. It applies to GGUF model analysis only: dataset analysis ignores it and returns its usual result, and non-GGUF repositories return the same analysis for both values. With `analyzer=2`, an unrecognized quantization token keeps a structured label (for example `NVFP4` or `Q5_0_XL`) instead of an `Unknown` row, a quantization row's file list names one representative path per unique shard, copies merge into one artifact only when every file in both sets carries an equal SHA256 (copies without a digest stay separate rows, as in Analyzer 1), single-file and split forms of one quantization are separate rows, and weight-like non-GGUF files in a GGUF repository appear as non-quantization rows. Split shards in one directory still group into one row.
+`analyzer` selects the GGUF analysis pipeline for model analysis: `1` (the default when the parameter is absent) keeps the existing analyzer, and `2` opts into the structural analyzer. Values are exact; an unknown, repeated, or case-mismatched value returns `400 Invalid analyzer`. It applies to GGUF model analysis only: dataset analysis ignores it and returns its usual result, and non-GGUF repositories return the same analysis for both values. With `analyzer=2`, an unrecognized quantization token keeps a structured label (for example `NVFP4` or `Q5_0_XL`) instead of an `Unknown` row, a quantization row's `files` list names one canonical representative path per unique shard, copies merge into one artifact only when every file in both sets carries an equal SHA256 (copies without a digest stay separate rows, as in Analyzer 1), single-file and split forms of one quantization are separate rows, and split shards in one directory group into one row. Analyzer 2 changes only structural GGUF analysis and does not add `variant` or `format` rows by default.
+
+`artifacts` opts Analyzer 2 GGUF model analysis into non-quantization selectable rows. Accepted values are exact comma-separated lowercase tokens from `variant` and `format`: `variant`, `format`, `variant,format`, or `format,variant`; omit it for no extra rows. Values are validated on every request: an empty value or segment, unknown or duplicate token, case mismatch, or repeated `artifacts` parameter returns `400 Invalid artifacts` with the accepted values in the detail. A valid value is accepted but ignored for Analyzer 1, dataset analysis, and non-GGUF repositories. `artifacts=variant` adds LoRA/adapter and draft GGUFs as `variant` rows, `artifacts=format` adds weight-like non-GGUF files as `format` rows, and both values add both row categories.
+
+When cross-directory SHA256-equal copies collapse into one Analyzer 2 row, `files` remains the canonical representative set (sorted repository-relative paths), and `alternate_files` lists every other complete candidate set as a sorted path slice in deterministic order. `alternate_files` is omitted when only one set exists or no digest merge occurred, is present on both `gguf.quantizations[]` and `selectable_items[]`, and is always absent from Analyzer 1 rows. Clients and cache checks may treat any complete set in `alternate_files` as present alongside `files`; parts and size count the canonical set once.
 
 | Response field | Meaning |
 |---|---|
 | `repo`, `is_dataset`, `type` | Repository identity and selected namespace/format. |
 | `files` | Repository file list. |
-| `selectable_items` | Download choices; each row has `id`, `label`, `filter_value`, `recommended`, and `files`. Exact artifact rows use repository-relative paths. |
+| `selectable_items` | Download choices; each row has `id`, `label`, `filter_value`, `recommended`, and `files`; Analyzer 2 mirror rows may also have `alternate_files`. Exact artifact rows use repository-relative paths. |
 | `recommended_filters` | Exact recommended filters. |
 | `recommended_download` | Ready-to-send `POST /api/download` body. |
 | `analysis_warnings` | Optional bounded non-fatal diagnostics. |
 | `quantized` | Optional quantization projection. |
 | `gguf.hub_task` | Optional Hub task resolved for download routing: the declared `pipeline_tag` as-is, otherwise the first recognized task tag, lowercased. Omitted when no task is known. |
+| `gguf.quantizations[]` | GGUF quantization rows; each has canonical `files` and, for collapsed mirrored copies, `alternate_files`. |
 | `diffusers.components` | Diffusers component rows and their chosen weight files. |
 
 `recommended_download` is a ready-to-send `POST /api/download` body. GGUF recommendations use exact `selectable_items[].files` paths with `exactMatch: true` (root-level paths prefixed `./`, nested paths unchanged). Dataset recommendations use the group's `filter_value` with `exactMatch: true`. Diffusers component rows with a chosen weight set use exact files; weightless components keep their folder filter. Other model recommendations keep their existing filter values and leave `exactMatch` unset.
