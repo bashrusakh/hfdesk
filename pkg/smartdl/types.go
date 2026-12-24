@@ -263,6 +263,12 @@ type GGUFInfo struct {
 	// to the current repo. Built from HF model card base_model metadata.
 	// Only populated when the repo declares a base_model in its card data.
 	ModelChain []ModelChainEntry `json:"model_chain,omitempty"`
+
+	// HubTask is the Hub task resolved for download routing: the repository's
+	// declared pipeline_tag, or a recognized task tag (for example
+	// "feature-extraction") when that is empty. Empty when the Hub metadata
+	// was unavailable or carried no task.
+	HubTask string `json:"hub_task,omitempty"`
 }
 
 // GGUFQuantization represents a single GGUF quantization option.
