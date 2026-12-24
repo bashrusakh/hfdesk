@@ -310,10 +310,17 @@ type GGUFQuantization struct {
 
 	// CustomRuntime reports whether this quantization requires a custom
 	// llama.cpp fork (the PrismML PTQ*/PQ* ternary packings). The structural
-	// analyzer sets it from the parsed chain because the display label may add
-	// qualifiers (PTQ1_0_FAST) that the exact-name check cannot recognize.
-	// Analyzer 1 leaves it false, so its output is unchanged.
+	// analyzer sets it from the complete artifact stem and from the directory
+	// segments contributing to an accepted directory-derived chain or identity,
+	// because chain extraction may drop the marker (PQ2_0 in
+	// model-PQ2_0-FAST-Q4_K_M.gguf or variants/PQ2_0-Q4_K_M). Analyzer 1 leaves
+	// it false, so its output is unchanged.
 	CustomRuntime bool `json:"custom_runtime,omitempty"`
+
+	// evidenceFree marks a label parsed without a strong quantization-family
+	// anchor. Such a row keeps its display label but is never auto-recommended.
+	// Analyzer 1 leaves it false, so its recommendation behavior is unchanged.
+	evidenceFree bool
 }
 
 // DiffusersInfo contains Diffusers-specific analysis results.

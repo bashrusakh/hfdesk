@@ -128,9 +128,10 @@ func ggufV2TestShards(dir string, sizes ...int64) []FileInfo {
 }
 
 // TestGGUFV2MirrorIdentityPartitionsArtifacts covers the mirror-identity rule:
-// only files with equal (basename, size) are interchangeable copies. A shard
-// set with a conflicting size for the same basename stays a separate row,
-// while an exact mirror collapses into one row that publishes exactly one
+// cross-directory candidates merge only when every file carries a SHA256 and
+// the sorted identities match. Copies without a digest stay separate rows, a
+// shard set with a conflicting size for the same basename stays a separate
+// row, and an exact mirror collapses into one row that publishes exactly one
 // representative path per unique shard.
 func TestGGUFV2MirrorIdentityPartitionsArtifacts(t *testing.T) {
 	t.Run("same basename different size stays two rows", func(t *testing.T) {
@@ -173,8 +174,27 @@ func TestGGUFV2MirrorIdentityPartitionsArtifacts(t *testing.T) {
 		}
 	})
 
-	t.Run("exact mirror publishes representative shards only", func(t *testing.T) {
+	t.Run("mirror without digests stays separate", func(t *testing.T) {
 		files := append(ggufV2TestShards("a", 100, 150), ggufV2TestShards("b", 100, 150)...)
+		info := analyzeGGUFV2(files)
+		if info == nil || len(info.Quantizations) != 2 {
+			t.Fatalf("got %+v, want two independent rows without a digest", info)
+		}
+		for _, q := range info.Quantizations {
+			if q.Parts != 2 || len(q.Files) != 2 {
+				t.Fatalf("row %+v should keep its own two shards", q)
+			}
+			if got, want := q.File.Size, int64(250); got != want {
+				t.Fatalf("row size = %d, want %d (no double counting)", got, want)
+			}
+		}
+	})
+
+	t.Run("equal digests collapse mirror shards", func(t *testing.T) {
+		files := append(ggufV2TestShards("a", 100, 150), ggufV2TestShards("b", 100, 150)...)
+		for i := range files {
+			files[i].SHA256 = "sha-" + filepath.Base(files[i].Name)
+		}
 		info := analyzeGGUFV2(files)
 		if info == nil || len(info.Quantizations) != 1 {
 			t.Fatalf("got %+v, want one mirrored shard set", info)
@@ -618,28 +638,31 @@ func TestGGUFV2ArtifactSignaturePartitions(t *testing.T) {
 	})
 }
 
-// TestGGUFV2QualityAliases pins the enrichment-only alias map: a parsed
-// spelling borrows the quality of its canonical table key while the display
-// label stays exactly as parsed.
-func TestGGUFV2QualityAliases(t *testing.T) {
-	for _, tc := range []struct{ label, canonical string }{
-		{"FP16", "F16"},
-		{"FP32", "F32"},
-		{"MXFP4", "MXFP4_MOE"},
+// TestGGUFV2QualityInheritance pins the enrichment rule: only the longest
+// known prefix of a single-family chain lends its rating, so tails, mixed
+// families and unaliased spellings fall back to the neutral default.
+func TestGGUFV2QualityInheritance(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		chain       []string
+		wantQuality int
+		wantDesc    string
+	}{
+		{"longest prefix", []string{"Q5", "0", "XL"}, quantQuality["Q5_0"], quantDescriptions["Q5_0"]},
+		{"UD prefix trimmed", []string{"UD", "Q4", "K", "XL"}, quantQuality["Q4_K_XL"], quantDescriptions["Q4_K_XL"]},
+		{"exact profile key", []string{"MXFP4", "MOE"}, quantQuality["MXFP4_MOE"], quantDescriptions["MXFP4_MOE"]},
+		{"real BF16 key", []string{"BF16"}, quantQuality["BF16"], quantDescriptions["BF16"]},
+		{"tail token never lends quality", []string{"FAST", "Q4", "K", "M"}, 3, "GGUF quantization"},
+		{"mixed families are neutral", []string{"IQ2", "XS", "ENGRAM", "Q2", "K"}, 3, "GGUF quantization"},
+		{"no FP16 alias", []string{"FP16"}, 3, "GGUF quantization"},
+		{"no FP32 alias", []string{"FP32"}, 3, "GGUF quantization"},
+		{"no MXFP4 alias", []string{"MXFP4"}, 3, "GGUF quantization"},
+		{"no known prefix", []string{"DSPARK"}, 3, "GGUF quantization"},
 	} {
-		t.Run(tc.label, func(t *testing.T) {
-			wantQuality, _ := ggufV2QualityAndDescription(tc.canonical)
-			gotQuality, _ := ggufV2QualityAndDescription(tc.label)
-			if gotQuality != wantQuality {
-				t.Fatalf("quality(%q) = %d, want %d from %q", tc.label, gotQuality, wantQuality, tc.canonical)
-			}
-			name := "model-" + tc.label + ".gguf"
-			info := analyzeGGUFV2([]FileInfo{{Name: name, Path: name, Size: 1}})
-			if info == nil || len(info.Quantizations) != 1 {
-				t.Fatalf("analyzeGGUFV2(%q) = %+v, want one row", name, info)
-			}
-			if got := info.Quantizations[0].Name; got != tc.label {
-				t.Fatalf("label = %q, want the parsed spelling %q", got, tc.label)
+		t.Run(tc.name, func(t *testing.T) {
+			quality, desc := ggufV2QualityAndDescription(tc.chain)
+			if quality != tc.wantQuality || desc != tc.wantDesc {
+				t.Fatalf("quality(%v) = %d %q, want %d %q", tc.chain, quality, desc, tc.wantQuality, tc.wantDesc)
 			}
 		})
 	}
@@ -910,5 +933,243 @@ func TestGGUFV2ChainStopsAtIdentityWords(t *testing.T) {
 				t.Fatalf("identity %q absorbed the quant chain", desc.Identity)
 			}
 		})
+	}
+}
+
+// TestGGUFV2EvidenceFreeNeverAutoRecommended pins that an unanchored chain
+// keeps its label but is never chosen, with or without a RAM budget, while the
+// zero value preserves Analyzer 1's recommendation.
+func TestGGUFV2EvidenceFreeNeverAutoRecommended(t *testing.T) {
+	info := analyzeGGUFV2([]FileInfo{{Name: "model-ZZ9_XL.gguf", Path: "model-ZZ9_XL.gguf", Size: 1 << 20}})
+	if info == nil || len(info.Quantizations) != 1 {
+		t.Fatalf("got %+v, want one row", info)
+	}
+	q := info.Quantizations[0]
+	if q.Name != "ZZ9_XL" {
+		t.Fatalf("label = %q, want the parsed ZZ9_XL", q.Name)
+	}
+	if !q.evidenceFree {
+		t.Fatalf("evidenceFree = false for an unanchored chain")
+	}
+	if got := recommendedQuantIndex(info.Quantizations, 0); got != -1 {
+		t.Fatalf("recommended index without a budget = %d, want -1", got)
+	}
+	const budget = int64(1 << 40)
+	if got := recommendedQuantIndex(info.Quantizations, budget); got != -1 {
+		t.Fatalf("recommended index with a budget = %d, want -1", got)
+	}
+	repo := &RepoInfo{Repo: "owner/repo", Type: TypeGGUF, GGUF: info, SelectableItems: GGUFToSelectableItems(info)}
+	ApplyGGUFRAMBudget(repo, budget)
+	for _, item := range repo.SelectableItems {
+		if item.Recommended {
+			t.Fatalf("evidence-free row was recommended: %+v", item)
+		}
+	}
+
+	// The zero value keeps Analyzer 1's rule: a quality-4 row is still picked.
+	v1 := []GGUFQuantization{{Name: "Q4_K_M", Quality: 4, File: FileInfo{Size: 1 << 20}}}
+	if got := recommendedQuantIndex(v1, 0); got != 0 {
+		t.Fatalf("Analyzer 1-style recommended index = %d, want 0", got)
+	}
+	if got := recommendedQuantIndex(v1, budget); got != 0 {
+		t.Fatalf("Analyzer 1-style recommended index with budget = %d, want 0", got)
+	}
+}
+
+// TestGGUFV2AnchoredRightSideKeepsModelIdentity pins that version markers and
+// digit-leading non-numeric tokens after an anchor never extend the quant
+// chain, while numeric and named profile atoms still do.
+func TestGGUFV2AnchoredRightSideKeepsModelIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, want, identity string }{
+		{"model-Q4_K_M-v2.gguf", "Q4_K_M", "v2"},
+		{"model-Q4_K_M-V0.gguf", "Q4_K_M", "v0"},
+		{"model-Q4_K_M-8k.gguf", "Q4_K_M", "8k"},
+		{"model-Q4_K_M-4bit.gguf", "Q4_K_M", "4bit"},
+		{"model-Q4_0_4_4.gguf", "Q4_0_4_4", ""},
+		{"model-Q5_0_XL.gguf", "Q5_0_XL", ""},
+		{"model-IQ2_XS.gguf", "IQ2_XS", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desc := parseGGUFV2Descriptor(FileInfo{Name: tc.name, Path: tc.name})
+			if got := desc.Label(); got != tc.want {
+				t.Fatalf("label = %q, want %q", got, tc.want)
+			}
+			if tc.identity != "" && !strings.Contains(strings.ToLower(desc.Identity), tc.identity) {
+				t.Fatalf("identity = %q, want it to keep %q", desc.Identity, tc.identity)
+			}
+		})
+	}
+}
+
+// TestGGUFV2CustomRuntimeFromStem pins that the custom-runtime marker is read
+// from the complete artifact stem: chain extraction may drop PQ2_0, but the
+// artifact still needs the custom fork and keeps its display label.
+func TestGGUFV2CustomRuntimeFromStem(t *testing.T) {
+	info := analyzeGGUFV2([]FileInfo{
+		{Name: "model-PQ2_0-FAST-Q4_K_M.gguf", Path: "model-PQ2_0-FAST-Q4_K_M.gguf", Size: 4_000_000_000},
+	})
+	if info == nil || len(info.Quantizations) != 1 {
+		t.Fatalf("got %+v, want one row", info)
+	}
+	q := info.Quantizations[0]
+	if got, want := q.Name, "FAST_Q4_K_M"; got != want {
+		t.Fatalf("label = %q, want the full display chain %q", got, want)
+	}
+	if !q.CustomRuntime {
+		t.Fatalf("CustomRuntime = false for %q: the PQ2_0 marker was dropped from the chain", q.Name)
+	}
+	if got := recommendedQuantIndex(info.Quantizations, 1<<40); got != -1 {
+		t.Fatalf("recommended index = %d, want -1 for a custom-runtime packing", got)
+	}
+}
+
+// TestGGUFV2DirectoryCustomRuntimeNeverAutoRecommended covers split shards
+// whose custom-runtime packing marker lives in the containing directory: every
+// directory segment contributing to the accepted chain or identity still marks
+// CustomRuntime, so the artifact stays an explicit choice instead of becoming
+// the recommended download.
+func TestGGUFV2DirectoryCustomRuntimeNeverAutoRecommended(t *testing.T) {
+	for _, tc := range []struct {
+		dir         string
+		label       string
+		wantQuality int
+	}{
+		{"variants/PTQ1_0_FAST", "PTQ1_0_FAST", 2},
+		{"variants/PQ2_0", "PQ2_0", 2},
+		{"variants/PQ2_0-Q4_K_M", "Q4_K_M", 4},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			files := []FileInfo{
+				{Name: "shard-00001-of-00002.gguf", Path: tc.dir + "/shard-00001-of-00002.gguf", Size: 100},
+				{Name: "shard-00002-of-00002.gguf", Path: tc.dir + "/shard-00002-of-00002.gguf", Size: 200},
+			}
+			info := analyzeGGUFV2(files)
+			if info == nil || len(info.Quantizations) != 1 {
+				t.Fatalf("got %+v, want one row", info)
+			}
+			q := info.Quantizations[0]
+			if got := q.Name; got != tc.label {
+				t.Fatalf("label = %q, want %q", got, tc.label)
+			}
+			if got := q.Quality; got != tc.wantQuality {
+				t.Fatalf("quality = %d, want %d for %q", got, tc.wantQuality, q.Name)
+			}
+			if got := q.File.Size; got != 300 {
+				t.Fatalf("size = %d, want the summed shard size 300", got)
+			}
+			if !q.CustomRuntime {
+				t.Fatalf("CustomRuntime = false for %q", q.Name)
+			}
+			if q.evidenceFree {
+				t.Fatalf("evidenceFree = true for directory-anchored chain %q", q.Name)
+			}
+			const budget = int64(1 << 40)
+			for _, limit := range []int64{0, budget} {
+				if got := recommendedQuantIndex(info.Quantizations, limit); got != -1 {
+					t.Fatalf("recommended index with budget %d = %d, want -1 for a custom-runtime packing", limit, got)
+				}
+			}
+			repo := &RepoInfo{Repo: "owner/repo", Type: TypeGGUF, GGUF: info, SelectableItems: GGUFToSelectableItems(info)}
+			ApplyGGUFRAMBudget(repo, budget)
+			for _, item := range repo.SelectableItems {
+				if item.Recommended {
+					t.Fatalf("custom-runtime row was recommended: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+// TestGGUFV2CustomRuntimeGroupOrderIndependent pins that grouping files by
+// structural identity does not let the first parsed file decide another file's
+// custom-runtime state: a stem-marked single file and directory-derived shards
+// sharing identity and label produce the same rows in either input order, all
+// marked CustomRuntime, with no recommendation without or with a RAM budget.
+func TestGGUFV2CustomRuntimeGroupOrderIndependent(t *testing.T) {
+	single := FileInfo{Name: "PQ2_0-Q4_K_M.gguf", Path: "PQ2_0-Q4_K_M.gguf", Size: 400}
+	shard1 := FileInfo{Name: "shard-00001-of-00002.gguf", Path: "PQ2_0-Q4_K_M-v2/shard-00001-of-00002.gguf", Size: 100}
+	shard2 := FileInfo{Name: "shard-00002-of-00002.gguf", Path: "PQ2_0-Q4_K_M-v2/shard-00002-of-00002.gguf", Size: 200}
+	wantRows := []string{
+		"Q4_K_M|custom=true|evidenceFree=false|parts=1|size=400|files=PQ2_0-Q4_K_M.gguf",
+		"Q4_K_M|custom=true|evidenceFree=false|parts=2|size=300|files=PQ2_0-Q4_K_M-v2/shard-00001-of-00002.gguf,PQ2_0-Q4_K_M-v2/shard-00002-of-00002.gguf",
+	}
+	const budget = int64(1 << 40)
+	for _, tc := range []struct {
+		name  string
+		files []FileInfo
+	}{
+		{"single first", []FileInfo{single, shard1, shard2}},
+		{"directory shards first", []FileInfo{shard1, shard2, single}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := analyzeGGUFV2(tc.files)
+			if info == nil {
+				t.Fatal("analyzeGGUFV2 returned nil")
+			}
+			var rows []string
+			for _, q := range info.Quantizations {
+				rows = append(rows, fmt.Sprintf("%s|custom=%t|evidenceFree=%t|parts=%d|size=%d|files=%s",
+					q.Name, q.CustomRuntime, q.evidenceFree, q.Parts, q.File.Size, strings.Join(q.Files, ",")))
+			}
+			if got, want := strings.Join(rows, "\n"), strings.Join(wantRows, "\n"); got != want {
+				t.Fatalf("rows =\n%s\nwant\n%s", got, want)
+			}
+			for _, limit := range []int64{0, budget} {
+				if got := recommendedQuantIndex(info.Quantizations, limit); got != -1 {
+					t.Fatalf("recommended index with budget %d = %d, want -1", limit, got)
+				}
+			}
+			repo := &RepoInfo{Repo: "owner/repo", Type: TypeGGUF, GGUF: info, Files: tc.files, SelectableItems: GGUFV2ToSelectableItems(info, tc.files)}
+			ApplyGGUFRAMBudget(repo, budget)
+			for _, item := range repo.SelectableItems {
+				if item.Category == "quantization" && item.Recommended {
+					t.Fatalf("custom-runtime row was recommended: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+// TestGGUFV2RoleWordsAreBasenameBounded pins that adapter/draft classification
+// reads the basename like mmproj/imatrix/MTP: a directory named draft/ or lora/
+// never reclassifies an ordinary quantization, and role words stay exact
+// segments.
+func TestGGUFV2RoleWordsAreBasenameBounded(t *testing.T) {
+	files := []FileInfo{
+		{Name: "model-Q4_K_M.gguf", Path: "draft/model-Q4_K_M.gguf", Size: 100},
+		{Name: "model-Q8_0.gguf", Path: "lora/model-Q8_0.gguf", Size: 200},
+		{Name: "adapter.gguf", Path: "lora/adapter.gguf", Size: 300},
+		{Name: "draft-Q4_K_M.gguf", Path: "draft-Q4_K_M.gguf", Size: 400},
+		{Name: "drafter-Q4_K_M.gguf", Path: "drafter-Q4_K_M.gguf", Size: 500},
+	}
+	info := analyzeGGUFV2(files)
+	if info == nil {
+		t.Fatal("analyzeGGUFV2 returned nil")
+	}
+	quantized := map[string]bool{}
+	for _, q := range info.Quantizations {
+		for _, path := range q.Files {
+			quantized[path] = true
+		}
+	}
+	for _, want := range []string{"draft/model-Q4_K_M.gguf", "lora/model-Q8_0.gguf", "drafter-Q4_K_M.gguf"} {
+		if !quantized[want] {
+			t.Errorf("%q is not a quantization row: %+v", want, info.Quantizations)
+		}
+	}
+	variants := map[string]bool{}
+	for _, item := range GGUFV2ToSelectableItems(info, files) {
+		if item.Category != "variant" {
+			continue
+		}
+		for _, path := range item.Files {
+			variants[path] = true
+		}
+	}
+	if !variants["lora/adapter.gguf"] || !variants["draft-Q4_K_M.gguf"] {
+		t.Errorf("variant rows = %v, want the adapter and the draft-named GGUF", variants)
+	}
+	if variants["draft/model-Q4_K_M.gguf"] || variants["lora/model-Q8_0.gguf"] {
+		t.Errorf("directory name reclassified an ordinary quantization: %v", variants)
 	}
 }

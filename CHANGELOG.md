@@ -20,6 +20,7 @@ User-visible changes, newest first. Long-form notes live in
 
 ### Fixed
 
+- Analyzer 2 GGUF analysis (`?analyzer=2`) is hardened (#312): a label without a strong quantization-family anchor is no longer auto-recommended, version, context-length and bit-width tokens (`v2`, `8k`, `4bit`) stay model identity instead of extending a quant chain, quality and description come only from the longest known prefix of a single-family chain, custom-runtime detection reads the complete artifact stem or the directory segments contributing to an accepted directory-derived chain or identity (`PQ2_0` in `model-PQ2_0-FAST-Q4_K_M.gguf` and `variants/PQ2_0-Q4_K_M/shard-00001-of-00002.gguf`, `PTQ1_0_FAST` in `variants/PTQ1_0_FAST/shard-00001-of-00002.gguf`), mirror copies collapse only with matching SHA256 digests, and a `draft/` or `lora/` directory no longer reclassifies ordinary quantizations.
 - The History Refresh button now works: it was bound to a dead inline handler.
 - For GGUF, GPTQ and AWQ models opened from search, Save to now prefers the configured Audio, Embedding or Diffusion folder when the Hub task identifies one (#275).
 - GGUF download routing now recognizes audio and text-to-image Hub task tags, not only embedding ones, when a repository declares no `pipeline_tag`, so those models prefill their matching Audio or Diffusion folder (#275).

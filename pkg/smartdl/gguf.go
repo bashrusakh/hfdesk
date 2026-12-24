@@ -798,13 +798,14 @@ func isCustomRuntimeQuant(name string) bool {
 }
 
 // autoRecommendable reports whether a quantization may be chosen by
-// recommendedQuantIndex. MTP variants and custom-runtime packings are offered
-// as explicit choices but never auto-recommended. CustomRuntime is the
-// analyzer-reported form of the same exclusion for structured labels such as
+// recommendedQuantIndex. MTP variants, custom-runtime packings and
+// evidence-free labels (a chain with no strong quantization-family anchor) are
+// offered as explicit choices but never auto-recommended. CustomRuntime is the
+// analyzer-reported form of the runtime exclusion for structured labels such as
 // PTQ1_0_FAST that the exact-name check cannot recognize; Analyzer 1 always
-// leaves it false, so its behavior is unchanged.
+// leaves it and evidenceFree false, so its behavior is unchanged.
 func autoRecommendable(q *GGUFQuantization) bool {
-	return !q.IsMTP && !q.CustomRuntime && !isCustomRuntimeQuant(q.Name)
+	return !q.IsMTP && !q.CustomRuntime && !q.evidenceFree && !isCustomRuntimeQuant(q.Name)
 }
 
 // GGUFToSelectableItems converts GGUF quantizations to SelectableItems.
@@ -812,10 +813,11 @@ func autoRecommendable(q *GGUFQuantization) bool {
 //
 // Exactly one auto-recommendable quantization artifact is Recommended when
 // recommendedQuantIndex finds a suitable one, following that deterministic
-// rule; a repository whose artifacts are all MTP or custom-runtime packings has
-// no recommended quant row. A configured RAM budget does not change this build
-// step: ApplyGGUFRAMBudget re-picks the recommended row afterwards for callers
-// whose setting is set. When the repo contains mmproj vision-encoder files
+// rule; a repository whose artifacts are all MTP variants, custom-runtime
+// packings or evidence-free labels has no recommended quant row. A configured
+// RAM budget does not change this build step: ApplyGGUFRAMBudget re-picks the
+// recommended row afterwards for callers whose setting is set. When the repo
+// contains mmproj vision-encoder files
 // (multimodal models), an additional SelectableItem with
 // Category="vision_encoder" is emitted for the preferred mmproj file. It is
 // Recommended only when a quant row is also Recommended (or the repository has
