@@ -187,8 +187,10 @@
                       aria-selected="false" aria-controls="modelsFilesPanel" tabindex="-1">Files</button>
             </div>
 
-            <!-- Persistent polite live region for Community load announcements -->
-            <div id="communityLiveRegion" class="community-live-region" role="status"
+            <!-- Persistent polite live regions for Community and analysis announcements -->
+            <div id="communityLiveRegion" class="visually-hidden" role="status"
+                 aria-live="polite" aria-atomic="true"></div>
+            <div id="analysisLiveRegion" class="visually-hidden" role="status"
                  aria-live="polite" aria-atomic="true"></div>
 
             <!-- Scroll arrows: contextual top/bottom -->

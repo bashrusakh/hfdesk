@@ -83,9 +83,13 @@
       if (btn.dataset.busyHtml !== undefined) return;
       const icon = btn.querySelector('svg');
       if (!icon) return;
-      const box = Math.max(Math.round(icon.getBoundingClientRect().width), 16);
+      const rect = icon.getBoundingClientRect?.();
+      const width = Math.round(rect?.width || 0);
+      const height = Math.round(rect?.height || 0);
+      const widthPx = width > 0 ? width : (height > 0 ? height : 16);
+      const heightPx = height > 0 ? height : widthPx;
       btn.dataset.busyHtml = btn.innerHTML;
-      icon.outerHTML = `<span class="spinner-sm" aria-hidden="true" style="width:${box}px;height:${box}px"></span>`;
+      icon.outerHTML = `<span class="spinner-sm" aria-hidden="true" style="width:${widthPx}px;height:${heightPx}px"></span>`;
       btn.setAttribute('aria-busy', 'true');
       return;
     }
@@ -600,6 +604,9 @@
 
 // Store current analysis for wizard
 let currentAnalysis = null;
+// The analysis whose result is actually rendered. Pending picker states also
+// assign currentAnalysis, so same-view refresh detection requires this match.
+let renderedAnalysis = null;
 let currentGatedState = null;
 let hasShownRevisionPicker = false; // Track if we've shown picker for this repo
 // The initial picker refines the pending navigation entry. A picker reopened
@@ -622,6 +629,8 @@ let currentSelectedType = null;
 let currentSelectedIsDataset = false;
 let currentSelectedBranch = 'main';
 let analyzeRequestId = 0;
+// analyzeRequestId of the active same-view refresh that owns the busy indicator.
+let quietRefreshRequestId = null;
 // Analyzer selection for /api/analyze. '1' keeps today's request unchanged
 // (no analyzer query param); '2' adds analyzer=2. In-page state only: it
 // defaults to '1' on load and applies to every analysis launched afterwards.
@@ -634,6 +643,7 @@ let currentAnalyzerExtras = false;
 let retryFocusPending = false;
 
 function syncAnalyzerSwitch() {
+  const locked = quietRefreshActive();
   $$('.models-analyzer-btn').forEach(btn => {
     const selected = btn.dataset.analyzer === currentAnalyzer;
     btn.classList.toggle('is-active', selected);
@@ -641,15 +651,28 @@ function syncAnalyzerSwitch() {
     // and arrow keys move the selection within the group.
     btn.setAttribute('aria-checked', selected ? 'true' : 'false');
     btn.setAttribute('tabindex', selected ? '0' : '-1');
+    if (locked) btn.setAttribute('aria-disabled', 'true');
+    else btn.removeAttribute('aria-disabled');
   });
+  const group = $('#modelsAnalyzerSwitch');
+  if (group) {
+    if (locked) group.setAttribute('aria-disabled', 'true');
+    else group.removeAttribute('aria-disabled');
+  }
   const analyzer2 = currentAnalyzer === '2';
   const extras = $('#modelsAnalyzerExtras');
   if (extras) {
     extras.checked = currentAnalyzerExtras;
     extras.disabled = !analyzer2;
+    if (locked) extras.setAttribute('aria-disabled', 'true');
+    else extras.removeAttribute('aria-disabled');
   }
   const extrasLabel = $('#modelsAnalyzerExtrasLabel');
-  if (extrasLabel) extrasLabel.hidden = !analyzer2;
+  if (extrasLabel) {
+    extrasLabel.hidden = !analyzer2;
+    if (locked) extrasLabel.setAttribute('aria-disabled', 'true');
+    else extrasLabel.removeAttribute('aria-disabled');
+  }
 }
 
 function handleAnalyzerKeydown(event) {
@@ -658,6 +681,10 @@ function handleAnalyzerKeydown(event) {
   const radios = Array.from($$('.models-analyzer-btn'));
   if (!radios.length) return;
   event.preventDefault();
+  if (quietRefreshActive()) {
+    syncAnalyzerSwitch();
+    return;
+  }
   const current = radios.indexOf(event.currentTarget);
   const last = radios.length - 1;
   let next;
@@ -689,6 +716,10 @@ function rerunCurrentRepositoryAnalysis() {
 }
 
 function selectAnalyzer(value) {
+  if (quietRefreshActive()) {
+    syncAnalyzerSwitch();
+    return;
+  }
   const next = value === '2' ? '2' : '1';
   if (next === currentAnalyzer) {
     syncAnalyzerSwitch();
@@ -700,6 +731,10 @@ function selectAnalyzer(value) {
 }
 
 function selectAnalyzerExtras(checked) {
+  if (quietRefreshActive()) {
+    syncAnalyzerSwitch();
+    return;
+  }
   if (currentAnalyzer !== '2') {
     syncAnalyzerSwitch();
     return;
@@ -977,6 +1012,7 @@ function prepareDetailForAnalysis(repo, isDataset = false) {
   analysisVersions.clear();
   presenceRequest++;
   currentAnalysis = null;
+  renderedAnalysis = null;
 
   const nextRepo = normalizeCommunityRepo(repo);
   if (!communityState.repo) {
@@ -1045,6 +1081,18 @@ function announceCommunity(message) {
   const region = document.getElementById('communityLiveRegion');
   if (!region || !message) return;
   region.textContent = message;
+}
+
+function announceAnalysisStatus(message) {
+  const region = document.getElementById('analysisLiveRegion');
+  if (!region || !message) return;
+  if (region.textContent === message) return;
+  region.textContent = message;
+}
+
+function clearAnalysisLiveStatus() {
+  const region = document.getElementById('analysisLiveRegion');
+  if (region && region.textContent) region.textContent = '';
 }
 
 function communityListNoun(count) {
@@ -1808,31 +1856,100 @@ async function analyzeRepo(forceType = null, revision = null, repoOverride = nul
   return openRepositoryInDetails(repo, forceType, revision, 'push');
 }
 
+function isSameDisplayedAnalysisView(entry) {
+  if (!currentAnalysis?.repo || renderedAnalysis !== currentAnalysis) return false;
+  if (!entry?.repo || entry.repo !== currentAnalysis.repo) return false;
+  if (!entry.repoType) return false;
+  if ((entry.repoType === 'dataset') !== !!currentAnalysis.is_dataset) return false;
+  return effectiveRepoRevision(entry.revision) === effectiveRepoRevision(currentAnalysis.branch);
+}
+
+function quietRefreshActive() {
+  return quietRefreshRequestId !== null;
+}
+
+function setAnalysisRefreshBusy(busy) {
+  setButtonBusy($('#analyzeBtn'), busy);
+  const region = $('#analyzeResult');
+  if (!region) return;
+  if (busy) region.setAttribute('aria-busy', 'true');
+  else region.removeAttribute('aria-busy');
+}
+
+function stopQuietRefresh() {
+  if (quietRefreshRequestId === null) return;
+  quietRefreshRequestId = null;
+  setAnalysisRefreshBusy(false);
+  syncAnalyzerSwitch();
+}
+
+function renderAnalysisLoading(resultDiv, repo, revision, focusAfterRetry = false) {
+  const loadingDiv = document.createElement('div');
+  loadingDiv.className = 'loading-state';
+  loadingDiv.id = 'analyzeLoadingStatus';
+  loadingDiv.setAttribute('role', 'status');
+  loadingDiv.setAttribute('aria-live', 'polite');
+  loadingDiv.setAttribute('tabindex', '-1');
+  const spinner = document.createElement('div');
+  spinner.className = 'spinner';
+  const p = document.createElement('p');
+  p.textContent = `Analyzing ${repo}${revision && revision !== 'main' ? ` (${revision})` : ''}...`;
+  loadingDiv.appendChild(spinner);
+  loadingDiv.appendChild(p);
+  resultDiv.innerHTML = '';
+  resultDiv.appendChild(loadingDiv);
+  if (focusAfterRetry) loadingDiv.focus();
+}
+
+function currentAnalysisRouteSelection() {
+  const id = $('#quantRouteSelect') ? 'quantRouteSelect'
+    : ($('#nonSelectableRoute') ? 'nonSelectableRoute' : '');
+  return id ? routeSelectValue(id) : undefined;
+}
+
+function applyAnalysisRouteSelection(routeKey) {
+  if (routeKey === undefined) return;
+  const options = getConfiguredRouteOptions();
+  const index = routeKey ? options.findIndex(option => option.key === routeKey) : -1;
+  if (routeKey && index < 0) return;
+  const value = index >= 0 ? String(index) : '-1';
+  for (const id of ['quantRouteSelect', 'nonSelectableRoute']) {
+    const select = $(`#${id}`);
+    if (select) select.value = value;
+  }
+}
+
 async function loadRepositoryDetails(entry) {
   // Render into the Overview tab panel, not the shared #analyzeResult
   // container: the Community panel is its sibling and must survive navigation.
   const resultDiv = $('#modelsOverviewPanel') || $('#analyzeResult');
   if (!resultDiv) return;
 
+  const sameView = isSameDisplayedAnalysisView(entry);
+  if (sameView && quietRefreshActive()) return;
+
   // A new repository transition supersedes a revision picker opened by the
   // previous navigation. Close it and disarm its handlers without running the
   // pending-picker cancel hook; the new navigation owns the view now.
   dismissRevisionPickerForNavigation();
+  stopQuietRefresh();
 
   const repo = entry.repo;
   const revision = entry.revision;
   const isDataset = entry.repoType === 'dataset';
-  // The history entry is the explicit type chosen for this navigation. An
-  // auto-detect entry has no type, so refresh must not force a stale choice.
-  currentSelectedType = entry.repoType || null;
-  // Selection state belongs to the transition, not to its result. Point it at
-  // the target before the request so an in-flight or failed navigation never
-  // leaves the previous repository's identity on screen. An untyped entry
-  // keeps its Hub action hidden until analysis resolves the namespace.
-  currentSelectedRepo = repo;
-  currentSelectedIsDataset = isDataset;
-  currentSelectedBranch = revision || 'main';
-  syncSelectedModelHeader();
+  if (!sameView) {
+    // The history entry is the explicit type chosen for this navigation. An
+    // auto-detect entry has no type, so refresh must not force a stale choice.
+    currentSelectedType = entry.repoType || null;
+    // Selection state belongs to the transition, not to its result. Point it at
+    // the target before the request so an in-flight or failed navigation never
+    // leaves the previous repository's identity on screen. An untyped entry
+    // keeps its Hub action hidden until analysis resolves the namespace.
+    currentSelectedRepo = repo;
+    currentSelectedIsDataset = isDataset;
+    currentSelectedBranch = revision || 'main';
+    syncSelectedModelHeader();
+  }
 
   const focusAfterRetry = retryFocusPending;
   retryFocusPending = false;
@@ -1847,28 +1964,21 @@ async function loadRepositoryDetails(entry) {
     hasShownRevisionPicker = false;
   }
 
-  // A new analysis always starts on Overview. Hide the tabs until the
-  // repository analysis is actually displayed, and drop another repository's
-  // Community state before any request for it can render.
-  prepareDetailForAnalysis(repo, isDataset);
-
-  // Show loading — build with DOM methods to avoid XSS via repo/revision values
-  {
-    const loadingDiv = document.createElement('div');
-    loadingDiv.className = 'loading-state';
-    loadingDiv.id = 'analyzeLoadingStatus';
-    loadingDiv.setAttribute('role', 'status');
-    loadingDiv.setAttribute('aria-live', 'polite');
-    loadingDiv.setAttribute('tabindex', '-1');
-    const spinner = document.createElement('div');
-    spinner.className = 'spinner';
-    const p = document.createElement('p');
-    p.textContent = `Analyzing ${repo}${revision && revision !== 'main' ? ` (${revision})` : ''}...`;
-    loadingDiv.appendChild(spinner);
-    loadingDiv.appendChild(p);
-    resultDiv.innerHTML = '';
-    resultDiv.appendChild(loadingDiv);
-    if (focusAfterRetry) loadingDiv.focus();
+  if (sameView) {
+    // Keep the rendered analysis mounted while the refresh is in flight; the
+    // attempt owns the shared busy indicator until it settles.
+    quietRefreshRequestId = requestId;
+    setAnalysisRefreshBusy(true);
+    syncAnalyzerSwitch();
+    announceAnalysisStatus(`Refreshing ${repo}…`);
+  } else {
+    clearAnalysisLiveStatus();
+    // A new analysis always starts on Overview. Hide the tabs until the
+    // repository analysis is actually displayed, and drop another repository's
+    // Community state before any request for it can render.
+    prepareDetailForAnalysis(repo, isDataset);
+    // Show loading — build with DOM methods to avoid XSS via repo/revision values
+    renderAnalysisLoading(resultDiv, repo, revision, focusAfterRetry);
   }
 
   try {
@@ -1892,6 +2002,7 @@ async function loadRepositoryDetails(entry) {
 
     // Check if we need user to select model vs dataset
     if (data.needsSelection) {
+      if (sameView) prepareDetailForAnalysis(repo, isDataset);
       // The repo exists as both, so the type is unknown until the user picks
       // one. Point selection/header state at this repo and drop the previous
       // analysis so refresh auto-detects instead of forcing its type.
@@ -1901,14 +2012,21 @@ async function loadRepositoryDetails(entry) {
       currentSelectedIsDataset = false;
       currentSelectedBranch = revision || 'main';
       currentAnalysis = null;
+      renderedAnalysis = null;
       syncSelectedModelHeader();
       renderTypeSelection(data);
+      if (sameView) announceAnalysisStatus(`Selection required for ${selectionRepo || repo}.`);
       if (focusAfterRetry) resultDiv.querySelector('button')?.focus();
       return;
     }
 
     // Check if there are multiple refs and we haven't shown the picker yet
     if (data.refs && data.refs.length > 1 && !hasShownRevisionPicker && !revision) {
+      if (sameView) {
+        clearAnalysisLiveStatus();
+        prepareDetailForAnalysis(repo, isDataset);
+        renderAnalysisLoading(resultDiv, repo, revision, focusAfterRetry);
+      }
       hasShownRevisionPicker = true;
       currentAnalysis = data;
       currentSelectedRepo = data.repo;
@@ -1924,15 +2042,17 @@ async function loadRepositoryDetails(entry) {
       return;
     }
 
+    const routeSelection = sameView ? currentAnalysisRouteSelection() : undefined;
     // Jobs supply active artifact states; cache presence determines artifact completion.
     refreshDlStatusFromJobs(data.repo, data.selectable_items, !!data.is_dataset);
-    await syncLocalAnalysisStatus(data);
+    await syncLocalAnalysisStatus(data, routeSelection);
     if (requestId !== analyzeRequestId) return;
     // Restore completed legacy token statuses after the cache check, matching
     // the previous behavior for non-artifact rows. Artifact keys stay owned by
     // cache presence, so a 404 or missing file still clears their done state.
     refreshDlStatusFromJobs(data.repo, data.selectable_items, !!data.is_dataset);
 
+    const renderedRouteSelection = sameView ? currentAnalysisRouteSelection() : undefined;
     currentAnalysis = data;
     currentSelectedRepo = data.repo;
     currentSelectedType = data.is_dataset ? 'dataset' : 'model';
@@ -1946,6 +2066,11 @@ async function loadRepositoryDetails(entry) {
     replaceRepoHistoryEntry(resolvedEntry);
     syncModelsDetailHeader(data.repo, data.is_dataset, currentSelectedBranch);
     renderAnalysisResult(data);
+    renderedAnalysis = data;
+    if (sameView) {
+      applyAnalysisRouteSelection(renderedRouteSelection);
+      announceAnalysisStatus(`Analysis updated for ${data.repo}.`);
+    }
     // A job event can arrive after the cache fetch above but before
     // currentAnalysis points at this repository. handleWSMessage compares
     // against the previous analysis and cannot schedule it, so reconcile once
@@ -1962,12 +2087,14 @@ async function loadRepositoryDetails(entry) {
     }
   } catch (e) {
     if (requestId !== analyzeRequestId) return;
+    if (sameView) prepareDetailForAnalysis(repo, isDataset);
     detailActiveTab = 'overview';
     renderDetailTabs(false);
     currentGatedState = null;
 
     if (e.code === 'gated_repo' || e.payload?.gated === true) {
-      renderGatedRepo(e.payload || {}, repo, isDataset, revision, e.details);
+      renderGatedRepo(e.payload || {}, repo, isDataset, revision, e.details, sameView);
+      if (sameView) announceAnalysisStatus(`Analysis failed: ${repo} is gated.`);
       if (focusAfterRetry) document.getElementById('gatedRepoTitle')?.focus();
       updateScrollArrows();
       return;
@@ -1984,8 +2111,15 @@ async function loadRepositoryDetails(entry) {
         <p>${escapeHtml(e.message)}</p>
       </div>
     `;
+    if (sameView) announceAnalysisStatus(`Analysis failed for ${repo}.`);
     if (focusAfterRetry) document.getElementById('analysisErrorTitle')?.focus();
     updateScrollArrows();
+  } finally {
+    if (sameView && quietRefreshRequestId === requestId) {
+      quietRefreshRequestId = null;
+      setAnalysisRefreshBusy(false);
+      syncAnalyzerSwitch();
+    }
   }
 }
 
@@ -1998,7 +2132,7 @@ async function loadRepositoryDetails(entry) {
     }
   }
 
-  function renderGatedRepo(payload, fallbackRepo, fallbackIsDataset, revision = null, fallbackDetails = '') {
+  function renderGatedRepo(payload, fallbackRepo, fallbackIsDataset, revision = null, fallbackDetails = '', usingLiveStatus = false) {
     const repo = String(payload.repo || fallbackRepo || '').trim();
     const isDataset = payload.repo_type
       ? payload.repo_type === 'dataset'
@@ -2010,6 +2144,7 @@ async function loadRepositoryDetails(entry) {
     // A gated response is an access state, not an analysis result. Drop the
     // previous analysis so stale options/download actions cannot target it.
     currentAnalysis = null;
+    renderedAnalysis = null;
     currentSelectedRepo = repo || null;
     currentSelectedType = isDataset ? 'dataset' : 'model';
     currentSelectedIsDataset = isDataset;
@@ -2029,8 +2164,9 @@ async function loadRepositoryDetails(entry) {
       ? '<a id="gatedAcceptLink" class="btn btn-primary" href="#" target="_blank" rel="noopener">Open on Hugging Face ↗</a>'
       : '';
 
+    const alertAttrs = usingLiveStatus ? '' : ' role="alert" aria-atomic="true"';
     resultDiv.innerHTML = `
-      <div class="empty-state gated-state" role="alert" aria-atomic="true" aria-labelledby="gatedRepoTitle">
+      <div class="empty-state gated-state"${alertAttrs} aria-labelledby="gatedRepoTitle">
         <div class="empty-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="64" height="64">
             <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
@@ -2293,7 +2429,12 @@ async function loadRepositoryDetails(entry) {
     return local.sha256.toLowerCase() === remote.sha256.toLowerCase() ? 'done' : 'update';
   }
 
-  async function syncLocalAnalysisStatus(data) {
+  async function syncLocalAnalysisStatus(data, routeKey = undefined) {
+    // A same-view refresh keeps the old analysis rendered until its result
+    // commits. Suppress live cache syncs for that old analysis so they cannot
+    // supersede the quiet refresh snapshot; the post-commit reconcile syncs
+    // the committed analysis after the quiet token clears.
+    if (quietRefreshActive() && (data === currentAnalysis || data === renderedAnalysis)) return;
     if (!data?.repo || (!data.selectable_items?.length && !data.files?.length)) return;
     const request = ++presenceRequest;
     const isDataset = !!data.is_dataset;
@@ -2303,8 +2444,12 @@ async function loadRepositoryDetails(entry) {
     const options = getConfiguredRouteOptions();
     const suggested = routeKeyForAnalysis(data);
     let route = options.find(option => option.key === suggested)?.key || '';
-    if (data === currentAnalysis && !isDataset) {
-      route = routeSelectValue($('#quantRouteSelect') ? 'quantRouteSelect' : 'nonSelectableRoute');
+    if (!isDataset) {
+      if (data === currentAnalysis) {
+        route = routeSelectValue($('#quantRouteSelect') ? 'quantRouteSelect' : 'nonSelectableRoute');
+      } else if (routeKey !== undefined) {
+        route = routeKey;
+      }
     }
     const destination = route ? '&destination=selected&routeKey=' + encodeURIComponent(route) : '&destination=selected';
     let cached = new Map();
@@ -3362,7 +3507,10 @@ async function loadRepositoryDetails(entry) {
     analyzeRequestId++;
     presenceRequest++;
     readmeRequestId++;
+    stopQuietRefresh();
+    clearAnalysisLiveStatus();
     currentAnalysis = null;
+    renderedAnalysis = null;
     currentGatedState = null;
     currentSelectedRepo = null;
     currentSelectedType = null;

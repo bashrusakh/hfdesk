@@ -5463,10 +5463,20 @@ a {
   outline-offset: 2px;
 }
 
+.models-analyzer-btn[aria-disabled="true"],
+.models-analyzer-extras[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .models-analyzer-extras {
   font-size: 12px;
   min-height: 24px;
   max-width: 100%;
+}
+
+.models-analyzer-extras[aria-disabled="true"] input {
+  cursor: not-allowed;
 }
 
 .models-analyzer-extras input[type="checkbox"]:focus-visible {
@@ -5579,7 +5589,8 @@ a {
    Community (read-only Discussions / PRs)
    ============================================ */
 
-.community-live-region {
+/* Visually hidden status regions remain in the accessibility tree across tabs. */
+.visually-hidden {
   position: absolute;
   width: 1px;
   height: 1px;
