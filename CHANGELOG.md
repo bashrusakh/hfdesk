@@ -5,6 +5,8 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+Long-form notes for the 1.3.3-beta.8 pre-release: [docs/releases/1.3.3-beta.8.md](docs/releases/1.3.3-beta.8.md).
+
 ### Added
 
 - Optional Analyzer 2 for GGUF models (`?analyzer=2` or the Model Details switch; Analyzer 1 is still the default and only explicit values `1`/`2` are accepted): structural quantization labels, SHA256 mirror collapsing with `alternate_files`, and optional **Adapters & formats** rows through `artifacts=variant,format`; Analyzer 1, datasets and non-GGUF repositories are unchanged (#316, #317).
@@ -20,7 +22,7 @@ User-visible changes, newest first. Long-form notes live in
 - Analyzer 2 GGUF analysis is hardened: unanchored labels are never auto-recommended, version/bit-width tokens stay model identity, quality inherits only from a chain's strongest prefix, custom-runtime detection survives directory-derived chains, copies without SHA256 stay separate, and `draft`/`lora` directory names no longer reclassify weights (#312).
 - Download routing from search now follows the Hub task: speech models and GGUF/GPTQ/AWQ models preselect Audio, Diffusion, or Embedding destinations, and audio/text-to-image task tags are recognized without a `pipeline_tag` (#275).
 - Download jobs acknowledged by the API and accepted resume/retry requests are persisted before they run, so restarts and reboots restore them (#273).
-- Repository Details refreshes after deleting a GGUF group and summarizes the result; deleting a model's last GGUF cleans empty folders up to its model folder without touching the HF cache layout (#274, #281).
+- Repository Details refreshes after deleting a GGUF group and summarizes the result; deleting a model's last GGUF cleans empty folders up to its model folder, also removing HFDesk's owned `hfd.yaml` when it is the only remaining entry, without touching the HF cache layout (#274, #281).
 - Legacy local copies without a digest fall back to Hub file size for status; Update and Unverified states are labeled explicitly; History Refresh works again (#295, #299).
 
 ## [1.3.2] - 2026-12-14
