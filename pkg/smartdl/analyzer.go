@@ -32,11 +32,15 @@ type AnalyzerOptions struct {
 	// HTTPClient is an optional custom HTTP client.
 	HTTPClient *http.Client
 
-	// AnalyzerVersion selects the analysis pipeline. 0 and 1 are the default
-	// Analyzer 1; 2 opts into the structural Analyzer 2 GGUF pipeline (later
-	// values are reserved and behave like 2). It only changes GGUF model
-	// analysis; every other repository type keeps Analyzer 1's output.
+	// AnalyzerVersion selects the analysis pipeline. Only the exact value 2
+	// selects the structural Analyzer 2 GGUF pipeline; all other values keep
+	// Analyzer 1. It only changes GGUF model analysis.
 	AnalyzerVersion int
+
+	// Artifacts requests optional Analyzer 2 GGUF selectable rows: "variant"
+	// adds LoRA/adapter and draft GGUFs and "format" adds weight-like non-GGUF
+	// files. Unknown entries are ignored; other analyzers/non-GGUF ignore it.
+	Artifacts []string
 }
 
 // Analyzer analyzes HuggingFace repositories to determine their type and structure.
@@ -45,6 +49,7 @@ type Analyzer struct {
 	endpoint        string
 	client          *http.Client
 	analyzerVersion int
+	artifacts       []string
 }
 
 // NewAnalyzer creates a new Analyzer with the given options.
@@ -72,6 +77,7 @@ func NewAnalyzer(opts AnalyzerOptions) *Analyzer {
 		endpoint:        endpoint,
 		client:          client,
 		analyzerVersion: opts.AnalyzerVersion,
+		artifacts:       append([]string(nil), opts.Artifacts...),
 	}
 }
 
@@ -190,7 +196,7 @@ func (a *Analyzer) analyzeWithRevision(ctx context.Context, repo string, isDatas
 		a.buildModelChain(ctx, info)
 	}
 
-	populateSelectableItemsForVersion(info, a.analyzerVersion)
+	populateSelectableItemsForVersion(info, a.analyzerVersion, a.artifacts...)
 
 	// Repositories that keep EXL2/EXL3 bitrate variants on branches may have
 	// no model weights on main. Keep ordinary main-branch analysis unchanged;
@@ -1118,7 +1124,7 @@ func decodeQuantizationHead(content []byte) (map[string]interface{}, error) {
 func (a *Analyzer) analyzeTypeSpecific(info *RepoInfo) {
 	switch info.Type {
 	case TypeGGUF:
-		if a.analyzerVersion >= 2 {
+		if a.analyzerVersion == 2 {
 			info.GGUF = analyzeGGUFV2(info.Files)
 		} else {
 			info.GGUF = analyzeGGUF(info.Files)

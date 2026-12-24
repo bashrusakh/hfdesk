@@ -301,6 +301,11 @@ type GGUFQuantization struct {
 	// (all shards for a split GGUF). Used so the downloader pulls the whole set.
 	Files []string `json:"files,omitempty"`
 
+	// AlternateFiles lists other complete mirror candidate sets when
+	// cross-directory SHA256-identical copies collapse into one row. Files stays
+	// canonical; each entry is a sorted repo-relative path slice. Nil otherwise.
+	AlternateFiles [][]string `json:"alternate_files,omitempty"`
+
 	// IsMTP reports whether this quantization is a Multi-Token Prediction
 	// variant — a full model that bakes in an MTP head, named with an "-MTP-"
 	// segment (e.g. model-MTP-Q4_K_M.gguf). It shares a quantization token with
@@ -593,6 +598,11 @@ type SelectableItem struct {
 	FilterValue string `json:"filter_value"`
 
 	Files []string `json:"files,omitempty"`
+
+	// AlternateFiles lists other complete mirror candidate sets when
+	// cross-directory SHA256-identical copies collapse into one row. Files stays
+	// canonical; entries are sorted paths clients/cache may treat as present.
+	AlternateFiles [][]string `json:"alternate_files,omitempty"`
 
 	// RAM is the estimated RAM needed (for GGUF quantizations).
 	RAM int64 `json:"ram,omitempty"`

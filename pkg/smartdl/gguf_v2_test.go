@@ -328,7 +328,7 @@ func TestGGUFV2DraftGGUFIsVariantNotQuantization(t *testing.T) {
 					}
 				}
 			}
-			items := GGUFV2ToSelectableItems(info, files)
+			items := GGUFV2ToSelectableItems(info, files, "variant")
 			var draftRows []SelectableItem
 			for _, item := range items {
 				for _, path := range item.Files {
@@ -753,7 +753,7 @@ func TestGGUFV2AdapterOnlyRepoKeepsModelInfo(t *testing.T) {
 			}
 		}
 	}
-	items := GGUFV2ToSelectableItems(info, files)
+	items := GGUFV2ToSelectableItems(info, files, "variant")
 	adapterRows := 0
 	for _, item := range items {
 		for _, path := range item.Files {
@@ -848,7 +848,7 @@ func TestGGUFV2DraftOnlyRepoKeepsModelInfo(t *testing.T) {
 		}
 	}
 	variantRows := 0
-	for _, item := range GGUFV2ToSelectableItems(info, files) {
+	for _, item := range GGUFV2ToSelectableItems(info, files, "variant") {
 		for _, path := range item.Files {
 			if path != files[0].Path {
 				continue
@@ -1158,7 +1158,7 @@ func TestGGUFV2RoleWordsAreBasenameBounded(t *testing.T) {
 		}
 	}
 	variants := map[string]bool{}
-	for _, item := range GGUFV2ToSelectableItems(info, files) {
+	for _, item := range GGUFV2ToSelectableItems(info, files, "variant") {
 		if item.Category != "variant" {
 			continue
 		}
