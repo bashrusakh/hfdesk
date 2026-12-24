@@ -5,7 +5,9 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
-Long-form notes for the 1.3.3-beta.8 pre-release: [docs/releases/1.3.3-beta.8.md](docs/releases/1.3.3-beta.8.md).
+## [1.3.3] - 2026-12-25
+
+Long-form notes: [docs/releases/1.3.3.md](docs/releases/1.3.3.md).
 
 ### Added
 
@@ -16,6 +18,7 @@ Long-form notes for the 1.3.3-beta.8 pre-release: [docs/releases/1.3.3-beta.8.md
 
 - Web UI headers keep action groups beside their content, use one consistent order and size, and wrap instead of clipping; the accessibility pass names controls, keeps focus in dialogs, and makes keyboard/toggle/form interactions and sidebar resizes reliable (#304).
 - Settings: the RAM budget offers 32/64/128/256 GiB presets and a 16 GiB stepper; the max speed stepper moves 20 Mbit/s while typed precision is unchanged.
+- Updated the Goldmark v2 Markdown dependency to v2.2.1 (#269, #319).
 
 ### Fixed
 
