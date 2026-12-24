@@ -4,12 +4,17 @@
 
 ## Current stable release
 
-- [1.3.2](1.3.2.md)
+- [1.3.3](1.3.3.md)
 
 ## Previous stable releases
 
+- [1.3.2](1.3.2.md)
 - [1.3.1](1.3.1.md)
 - [1.3.0](1.3.0.md)
+
+## 1.3.3 pre-release history
+
+- [1.3.3-beta.8](1.3.3-beta.8.md)
 
 ## 1.3.0 pre-release history
 
