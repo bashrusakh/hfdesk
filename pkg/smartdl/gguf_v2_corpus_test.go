@@ -193,7 +193,7 @@ func TestGGUFV2CorpusSpotExpectations(t *testing.T) {
 // (b) for directory-agnostic grouping: the root and Q2_K-Fast/ copies of the
 // same shards stay two rows because the recorded listing carries no SHA256.
 // Each row counts its own shards once and publishes exactly one path per shard;
-// equal digests collapse such copies (covered by unit tests).
+// copies with equal SHA256 digests collapse (covered by unit tests).
 func TestGGUFV2CorpusMirroredShardsStaySeparateWithoutDigest(t *testing.T) {
 	corpus := loadGGUFV2Corpus(t)
 	repo := corpusRepo(t, corpus, "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
@@ -266,7 +266,8 @@ func TestGGUFV2CorpusAdapterRowsStayNonQuantization(t *testing.T) {
 
 // TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible is corpus assertion (b) for
 // multi-format visibility: weight-like non-GGUF files become non-quantization
-// rows, mirrors collapse, and media/text assets stay unlisted.
+// rows, mirror copies without SHA256 digests stay separate, and media/text
+// assets stay unlisted.
 func TestGGUFV2CorpusNonGGUFWeightFormatsAreVisible(t *testing.T) {
 	corpus := loadGGUFV2Corpus(t)
 

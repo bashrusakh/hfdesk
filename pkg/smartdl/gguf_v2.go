@@ -45,8 +45,9 @@ type ggufV2Descriptor struct {
 	// strong reports whether a quantization-family anchor justified Chain;
 	// an unanchored chain is display-only and never auto-recommended.
 	strong bool
-	// customRuntime reports whether the artifact stem names a custom-runtime
-	// packing family, whether or not Chain kept the marker.
+	// customRuntime reports whether the artifact stem or the directory
+	// segments contributing to an accepted directory-derived descriptor name a
+	// custom-runtime packing family, whether or not Chain kept the marker.
 	customRuntime bool
 }
 
@@ -344,7 +345,9 @@ func ggufV2QuantChain(segs []string) (start, end int, strong bool) {
 // for split shards whose quantization token lives in the containing folder
 // (variants/Q4_K_M/shard-00001-of-00002.gguf), mirroring Analyzer 1's path
 // candidate. Only a strong anchor is accepted; the basename fallback was
-// already tried.
+// already tried. Custom-runtime detection reads every directory segment that
+// contributes to the accepted chain or identity, so a marker outside the
+// extracted chain (variants/PQ2_0-Q4_K_M/...) is not lost.
 func ggufV2ChainFromDirectory(f FileInfo, segs []string, start, end int) (ggufV2Descriptor, bool) {
 	dirSegs := ggufV2Segments(filepath.Dir(f.Path))
 	dirStart, dirEnd, strong := ggufV2QuantChain(dirSegs)
@@ -354,11 +357,13 @@ func ggufV2ChainFromDirectory(f FileInfo, segs []string, start, end int) (ggufV2
 	identitySegs := append([]string{}, dirSegs[:dirStart]...)
 	identitySegs = append(identitySegs, segs[:start]...)
 	identitySegs = append(identitySegs, segs[end:]...)
+	chain := ggufV2NormalizeChain(dirSegs[dirStart:dirEnd])
 	return ggufV2Descriptor{
-		Identity: ggufV2Identity(identitySegs),
-		Chain:    ggufV2NormalizeChain(dirSegs[dirStart:dirEnd]),
-		MTP:      hasMTPMarker(f.Name),
-		strong:   true,
+		Identity:      ggufV2Identity(identitySegs),
+		Chain:         chain,
+		MTP:           hasMTPMarker(f.Name),
+		strong:        true,
+		customRuntime: ggufV2CustomRuntime(segs) || ggufV2CustomRuntime(dirSegs[:dirEnd]),
 	}, true
 }
 
@@ -393,7 +398,6 @@ func parseGGUFV2Descriptor(f FileInfo) ggufV2Descriptor {
 	start, end, strong := ggufV2QuantChain(segs)
 	if !strong {
 		if desc, ok := ggufV2ChainFromDirectory(f, segs, start, end); ok {
-			desc.customRuntime = customRuntime
 			return desc
 		}
 	}
@@ -645,14 +649,15 @@ func ggufV2Quantization(desc ggufV2Descriptor, files []FileInfo) GGUFQuantizatio
 	}
 }
 
-// ggufV2CustomRuntime reports whether artifact stem segments carry a
-// delimiter-bounded custom-runtime packing base (the PrismML PTQ*/PQ* ternary
-// families). It reads the complete stem, not the extracted chain: chain
-// extraction may drop the marker (model-PQ2_0-FAST-Q4_K_M yields FAST_Q4_K_M)
-// while the artifact still needs the custom llama.cpp fork. The display label
-// stays exactly as parsed.
-func ggufV2CustomRuntime(stemSegments []string) bool {
-	for _, seg := range stemSegments {
+// ggufV2CustomRuntime reports whether segments carry a delimiter-bounded
+// custom-runtime packing base (the PrismML PTQ*/PQ* ternary families). It
+// reads the complete artifact stem, not the extracted chain: chain extraction
+// may drop the marker (model-PQ2_0-FAST-Q4_K_M yields FAST_Q4_K_M) while the
+// artifact still needs the custom llama.cpp fork. The same shape check applies
+// to the directory segments contributing to a directory-derived chain or
+// identity. The display label stays exactly as parsed.
+func ggufV2CustomRuntime(segments []string) bool {
+	for _, seg := range segments {
 		s := strings.ToUpper(seg)
 		for _, family := range []string{"PTQ", "PQ"} {
 			if strings.HasPrefix(s, family) && len(s) > len(family) && s[len(family)] >= '0' && s[len(family)] <= '9' {
@@ -700,6 +705,17 @@ func ggufV2WeightExtension(ext string) bool {
 		return true
 	}
 	return false
+}
+
+// ggufV2GroupKey identifies the structural group of a descriptor. Every
+// per-file descriptor property is included so one file's parse cannot decide
+// another file's label, evidence state or custom-runtime state.
+func ggufV2GroupKey(desc ggufV2Descriptor) string {
+	return desc.Identity + "\x00" +
+		strings.Join(desc.Chain, "\x00") + "\x00" +
+		strconv.FormatBool(desc.MTP) + "\x00" +
+		strconv.FormatBool(desc.strong) + "\x00" +
+		strconv.FormatBool(desc.customRuntime)
 }
 
 // analyzeGGUFV2 is the Analyzer 2 counterpart of analyzeGGUF: a pure function
@@ -773,7 +789,7 @@ func analyzeGGUFV2(files []FileInfo) *GGUFInfo {
 	groups := make(map[string]*quantGroup)
 	for _, f := range llmFiles {
 		desc := parseGGUFV2Descriptor(f)
-		key := desc.Identity + "\x00" + desc.Label() + "\x00" + strconv.FormatBool(desc.MTP)
+		key := ggufV2GroupKey(desc)
 		g := groups[key]
 		if g == nil {
 			g = &quantGroup{desc: desc}

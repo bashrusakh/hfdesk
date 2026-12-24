@@ -813,10 +813,11 @@ func autoRecommendable(q *GGUFQuantization) bool {
 //
 // Exactly one auto-recommendable quantization artifact is Recommended when
 // recommendedQuantIndex finds a suitable one, following that deterministic
-// rule; a repository whose artifacts are all MTP or custom-runtime packings has
-// no recommended quant row. A configured RAM budget does not change this build
-// step: ApplyGGUFRAMBudget re-picks the recommended row afterwards for callers
-// whose setting is set. When the repo contains mmproj vision-encoder files
+// rule; a repository whose artifacts are all MTP variants, custom-runtime
+// packings or evidence-free labels has no recommended quant row. A configured
+// RAM budget does not change this build step: ApplyGGUFRAMBudget re-picks the
+// recommended row afterwards for callers whose setting is set. When the repo
+// contains mmproj vision-encoder files
 // (multimodal models), an additional SelectableItem with
 // Category="vision_encoder" is emitted for the preferred mmproj file. It is
 // Recommended only when a quant row is also Recommended (or the repository has

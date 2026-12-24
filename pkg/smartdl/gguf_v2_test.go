@@ -128,9 +128,10 @@ func ggufV2TestShards(dir string, sizes ...int64) []FileInfo {
 }
 
 // TestGGUFV2MirrorIdentityPartitionsArtifacts covers the mirror-identity rule:
-// only files with equal (basename, size) are interchangeable copies. A shard
-// set with a conflicting size for the same basename stays a separate row,
-// while an exact mirror collapses into one row that publishes exactly one
+// cross-directory candidates merge only when every file carries a SHA256 and
+// the sorted identities match. Copies without a digest stay separate rows, a
+// shard set with a conflicting size for the same basename stays a separate
+// row, and an exact mirror collapses into one row that publishes exactly one
 // representative path per unique shard.
 func TestGGUFV2MirrorIdentityPartitionsArtifacts(t *testing.T) {
 	t.Run("same basename different size stays two rows", func(t *testing.T) {
@@ -1019,6 +1020,113 @@ func TestGGUFV2CustomRuntimeFromStem(t *testing.T) {
 	}
 	if got := recommendedQuantIndex(info.Quantizations, 1<<40); got != -1 {
 		t.Fatalf("recommended index = %d, want -1 for a custom-runtime packing", got)
+	}
+}
+
+// TestGGUFV2DirectoryCustomRuntimeNeverAutoRecommended covers split shards
+// whose custom-runtime packing marker lives in the containing directory: every
+// directory segment contributing to the accepted chain or identity still marks
+// CustomRuntime, so the artifact stays an explicit choice instead of becoming
+// the recommended download.
+func TestGGUFV2DirectoryCustomRuntimeNeverAutoRecommended(t *testing.T) {
+	for _, tc := range []struct {
+		dir         string
+		label       string
+		wantQuality int
+	}{
+		{"variants/PTQ1_0_FAST", "PTQ1_0_FAST", 2},
+		{"variants/PQ2_0", "PQ2_0", 2},
+		{"variants/PQ2_0-Q4_K_M", "Q4_K_M", 4},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			files := []FileInfo{
+				{Name: "shard-00001-of-00002.gguf", Path: tc.dir + "/shard-00001-of-00002.gguf", Size: 100},
+				{Name: "shard-00002-of-00002.gguf", Path: tc.dir + "/shard-00002-of-00002.gguf", Size: 200},
+			}
+			info := analyzeGGUFV2(files)
+			if info == nil || len(info.Quantizations) != 1 {
+				t.Fatalf("got %+v, want one row", info)
+			}
+			q := info.Quantizations[0]
+			if got := q.Name; got != tc.label {
+				t.Fatalf("label = %q, want %q", got, tc.label)
+			}
+			if got := q.Quality; got != tc.wantQuality {
+				t.Fatalf("quality = %d, want %d for %q", got, tc.wantQuality, q.Name)
+			}
+			if got := q.File.Size; got != 300 {
+				t.Fatalf("size = %d, want the summed shard size 300", got)
+			}
+			if !q.CustomRuntime {
+				t.Fatalf("CustomRuntime = false for %q", q.Name)
+			}
+			if q.evidenceFree {
+				t.Fatalf("evidenceFree = true for directory-anchored chain %q", q.Name)
+			}
+			const budget = int64(1 << 40)
+			for _, limit := range []int64{0, budget} {
+				if got := recommendedQuantIndex(info.Quantizations, limit); got != -1 {
+					t.Fatalf("recommended index with budget %d = %d, want -1 for a custom-runtime packing", limit, got)
+				}
+			}
+			repo := &RepoInfo{Repo: "owner/repo", Type: TypeGGUF, GGUF: info, SelectableItems: GGUFToSelectableItems(info)}
+			ApplyGGUFRAMBudget(repo, budget)
+			for _, item := range repo.SelectableItems {
+				if item.Recommended {
+					t.Fatalf("custom-runtime row was recommended: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+// TestGGUFV2CustomRuntimeGroupOrderIndependent pins that grouping files by
+// structural identity does not let the first parsed file decide another file's
+// custom-runtime state: a stem-marked single file and directory-derived shards
+// sharing identity and label produce the same rows in either input order, all
+// marked CustomRuntime, with no recommendation without or with a RAM budget.
+func TestGGUFV2CustomRuntimeGroupOrderIndependent(t *testing.T) {
+	single := FileInfo{Name: "PQ2_0-Q4_K_M.gguf", Path: "PQ2_0-Q4_K_M.gguf", Size: 400}
+	shard1 := FileInfo{Name: "shard-00001-of-00002.gguf", Path: "PQ2_0-Q4_K_M-v2/shard-00001-of-00002.gguf", Size: 100}
+	shard2 := FileInfo{Name: "shard-00002-of-00002.gguf", Path: "PQ2_0-Q4_K_M-v2/shard-00002-of-00002.gguf", Size: 200}
+	wantRows := []string{
+		"Q4_K_M|custom=true|evidenceFree=false|parts=1|size=400|files=PQ2_0-Q4_K_M.gguf",
+		"Q4_K_M|custom=true|evidenceFree=false|parts=2|size=300|files=PQ2_0-Q4_K_M-v2/shard-00001-of-00002.gguf,PQ2_0-Q4_K_M-v2/shard-00002-of-00002.gguf",
+	}
+	const budget = int64(1 << 40)
+	for _, tc := range []struct {
+		name  string
+		files []FileInfo
+	}{
+		{"single first", []FileInfo{single, shard1, shard2}},
+		{"directory shards first", []FileInfo{shard1, shard2, single}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := analyzeGGUFV2(tc.files)
+			if info == nil {
+				t.Fatal("analyzeGGUFV2 returned nil")
+			}
+			var rows []string
+			for _, q := range info.Quantizations {
+				rows = append(rows, fmt.Sprintf("%s|custom=%t|evidenceFree=%t|parts=%d|size=%d|files=%s",
+					q.Name, q.CustomRuntime, q.evidenceFree, q.Parts, q.File.Size, strings.Join(q.Files, ",")))
+			}
+			if got, want := strings.Join(rows, "\n"), strings.Join(wantRows, "\n"); got != want {
+				t.Fatalf("rows =\n%s\nwant\n%s", got, want)
+			}
+			for _, limit := range []int64{0, budget} {
+				if got := recommendedQuantIndex(info.Quantizations, limit); got != -1 {
+					t.Fatalf("recommended index with budget %d = %d, want -1", limit, got)
+				}
+			}
+			repo := &RepoInfo{Repo: "owner/repo", Type: TypeGGUF, GGUF: info, Files: tc.files, SelectableItems: GGUFV2ToSelectableItems(info, tc.files)}
+			ApplyGGUFRAMBudget(repo, budget)
+			for _, item := range repo.SelectableItems {
+				if item.Category == "quantization" && item.Recommended {
+					t.Fatalf("custom-runtime row was recommended: %+v", item)
+				}
+			}
+		})
 	}
 }
 
