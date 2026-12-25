@@ -5,9 +5,13 @@ User-visible changes, newest first. Long-form notes live in
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-25
+
+Long-form notes: [docs/releases/1.3.4.md](docs/releases/1.3.4.md).
+
 ### Fixed
 
-- Refreshing, switching analyzers, or toggling Analyzer 2 adapters/formats on the displayed Model Details view keeps the rendered analysis visible with a busy indicator until the new result arrives, instead of flashing the loading state.
+- Refreshing, switching analyzers, or toggling Analyzer 2 adapters/formats on the displayed Model Details view keeps the rendered analysis visible with a busy spinner and polite status announcement until the new result arrives, instead of flashing the loading state (#322, #323).
 
 ## [1.3.3] - 2026-12-25
 
