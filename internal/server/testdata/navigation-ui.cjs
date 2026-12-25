@@ -132,12 +132,10 @@ analyzeBtnNode.querySelector = selector =>
   selector === 'svg' && /<svg\b/.test(analyzeBtnHtml) ? analyzeBtnIcon() : null;
 
 // Persistent polite status region outside the replaceable analysis panels.
-// Track text assignments so tests can prove each state announces once.
+// Track text assignments so tests can prove each state announces once. The
+// shipped live-region attributes and class are pinned by
+// TestStaticLiveRegionMarkup in internal/assets/embed_test.go.
 const analysisLiveRegionNode = nodes.get('#analysisLiveRegion');
-analysisLiveRegionNode.setAttribute('role', 'status');
-analysisLiveRegionNode.setAttribute('aria-live', 'polite');
-analysisLiveRegionNode.setAttribute('aria-atomic', 'true');
-analysisLiveRegionNode.classList.add('visually-hidden');
 let analysisLiveText = '';
 const analysisLiveWrites = [];
 Object.defineProperty(analysisLiveRegionNode, 'textContent', {
@@ -1916,10 +1914,6 @@ async function testNavigationPreservesCommunityPanel() {
 
 async function testSameViewRefreshKeepsRenderedDetails() {
   resetTest();
-  eq(analysisLiveRegionNode.getAttribute('role'), 'status', 'analysis live region has status role');
-  eq(analysisLiveRegionNode.getAttribute('aria-live'), 'polite', 'analysis live region is polite');
-  eq(analysisLiveRegionNode.getAttribute('aria-atomic'), 'true', 'analysis live region is atomic');
-  ok(analysisLiveRegionNode.classList.contains('visually-hidden'), 'analysis live region is visually hidden');
   await ui.openRepositoryInDetails('owner/model', 'model', 'main', 'push');
   const overview = nodes.get('#modelsOverviewPanel');
   const initialHtml = overview.innerHTML;
